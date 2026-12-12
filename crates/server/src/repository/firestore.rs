@@ -18,8 +18,8 @@ use crate::repository::firestore_value::{
 };
 use crate::repository::{
     build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, BackupSnapshot,
-    CloudAttachment, CloudMemo, CloudRepository, DriveMonthState, MemoPushOutcome, PullPage,
-    SystemState,
+    CloudAttachment, CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome,
+    MemoPushOutcome, PullPage, SystemState,
 };
 
 const FIRESTORE_API_BASE: &str = "https://firestore.googleapis.com/v1";
@@ -376,6 +376,59 @@ impl FirestoreRepository {
         q
     }
 
+    /// Trash entries older than `cutoff_iso` that are not yet tombstones. Filtering `purged_at` in the
+    /// query (not after `limit`) matters: tombstones keep `deleted_at` forever and would otherwise fill
+    /// every page. Needs the composite index `(purged_at, deleted_at)`.
+    fn expired_trash_query(cutoff_iso: &str, limit: u32) -> Value {
+        json!({
+            "from": [{ "collectionId": "memos" }],
+            "select": { "fields": [{ "fieldPath": "purged_at" }, { "fieldPath": "deleted_at" }] },
+            "where": {
+                "compositeFilter": {
+                    "op": "AND",
+                    "filters": [
+                        { "unaryFilter": { "op": "IS_NULL", "field": { "fieldPath": "purged_at" } } },
+                        {
+                            "fieldFilter": {
+                                "field": { "fieldPath": "deleted_at" },
+                                "op": "LESS_THAN_OR_EQUAL",
+                                "value": fs_timestamp(cutoff_iso)
+                            }
+                        }
+                    ]
+                }
+            },
+            "orderBy": [{ "field": { "fieldPath": "deleted_at" }, "direction": "ASCENDING" }],
+            "limit": limit as i64
+        })
+    }
+
+    /// Deleted attachments whose Drive files have not been removed yet. Already-processed ones are
+    /// excluded in the query so they can never crowd out new work. Needs the composite index
+    /// `(drive_deleted_at, deleted_at)`.
+    fn pending_drive_deletions_query(limit: u32) -> Value {
+        json!({
+            "from": [{ "collectionId": "attachments" }],
+            "where": {
+                "compositeFilter": {
+                    "op": "AND",
+                    "filters": [
+                        { "unaryFilter": { "op": "IS_NULL", "field": { "fieldPath": "drive_deleted_at" } } },
+                        {
+                            "fieldFilter": {
+                                "field": { "fieldPath": "deleted_at" },
+                                "op": "GREATER_THAN",
+                                "value": fs_timestamp("1970-01-01T00:00:00.000Z")
+                            }
+                        }
+                    ]
+                }
+            },
+            "orderBy": [{ "field": { "fieldPath": "deleted_at" }, "direction": "ASCENDING" }],
+            "limit": limit as i64
+        })
+    }
+
     /// Smoke-test write/read/delete against Firestore REST v1 (used by `verify-gcp` CLI).
     pub async fn smoke_test_connection(&self) -> ServerResult<String> {
         let test_id = format!("smoke_{}", core_rs::time::next_ulid());
@@ -539,6 +592,12 @@ impl CloudRepository for FirestoreRepository {
                 writes.push(self.build_dirty_month_write(&ym, &now_iso));
             }
 
+            let server_memo = if transition.updated_memo.is_none() {
+                existing.as_ref().map(|m| m.remote.clone())
+            } else {
+                None
+            };
+
             if writes.is_empty() {
                 self.rollback_transaction(&tx).await;
                 return Ok(MemoPushOutcome {
@@ -551,6 +610,7 @@ impl CloudRepository for FirestoreRepository {
                         conflict_copy_id: None,
                     },
                     conflict_copy: None,
+                    server_memo,
                 });
             }
 
@@ -571,6 +631,7 @@ impl CloudRepository for FirestoreRepository {
                             conflict_copy_id,
                         },
                         conflict_copy,
+                        server_memo,
                     });
                 }
                 Err(ServerError::Conflict(_)) if attempt < 2 => {
@@ -586,7 +647,10 @@ impl CloudRepository for FirestoreRepository {
         ))
     }
 
-    async fn upsert_tag(&self, mutation: &PushMutation) -> ServerResult<PushItemResult> {
+    async fn upsert_tag(
+        &self,
+        mutation: &PushMutation,
+    ) -> ServerResult<EntityPushOutcome<RemoteTag>> {
         let path = mutation
             .payload
             .get("path")
@@ -615,13 +679,16 @@ impl CloudRepository for FirestoreRepository {
         if let Some(ref ext) = existing {
             if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
                 self.rollback_transaction(&tx).await;
-                return Ok(PushItemResult {
-                    local_seq: mutation.local_seq,
-                    entity_type: "tags".into(),
-                    entity_id: path,
-                    status: PushItemStatus::SkippedStale,
-                    server_updated_at: Some(ext.server_updated_at.clone()),
-                    conflict_copy_id: None,
+                return Ok(EntityPushOutcome {
+                    result: PushItemResult {
+                        local_seq: mutation.local_seq,
+                        entity_type: "tags".into(),
+                        entity_id: path,
+                        status: PushItemStatus::SkippedStale,
+                        server_updated_at: Some(ext.server_updated_at.clone()),
+                        conflict_copy_id: None,
+                    },
+                    server_record: Some(ext.clone()),
                 });
             }
         }
@@ -653,17 +720,23 @@ impl CloudRepository for FirestoreRepository {
         });
 
         let commit_time = self.commit_writes(vec![write], Some(&tx)).await?;
-        Ok(PushItemResult {
-            local_seq: mutation.local_seq,
-            entity_type: "tags".into(),
-            entity_id: path,
-            status: PushItemStatus::Applied,
-            server_updated_at: Some(commit_time),
-            conflict_copy_id: None,
+        Ok(EntityPushOutcome {
+            result: PushItemResult {
+                local_seq: mutation.local_seq,
+                entity_type: "tags".into(),
+                entity_id: path,
+                status: PushItemStatus::Applied,
+                server_updated_at: Some(commit_time),
+                conflict_copy_id: None,
+            },
+            server_record: None,
         })
     }
 
-    async fn upsert_setting(&self, mutation: &PushMutation) -> ServerResult<PushItemResult> {
+    async fn upsert_setting(
+        &self,
+        mutation: &PushMutation,
+    ) -> ServerResult<EntityPushOutcome<RemoteSetting>> {
         let key = mutation
             .payload
             .get("key")
@@ -696,13 +769,16 @@ impl CloudRepository for FirestoreRepository {
         if let Some(ref ext) = existing {
             if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
                 self.rollback_transaction(&tx).await;
-                return Ok(PushItemResult {
-                    local_seq: mutation.local_seq,
-                    entity_type: "settings".into(),
-                    entity_id: key,
-                    status: PushItemStatus::SkippedStale,
-                    server_updated_at: Some(ext.server_updated_at.clone()),
-                    conflict_copy_id: None,
+                return Ok(EntityPushOutcome {
+                    result: PushItemResult {
+                        local_seq: mutation.local_seq,
+                        entity_type: "settings".into(),
+                        entity_id: key,
+                        status: PushItemStatus::SkippedStale,
+                        server_updated_at: Some(ext.server_updated_at.clone()),
+                        conflict_copy_id: None,
+                    },
+                    server_record: Some(ext.clone()),
                 });
             }
         }
@@ -723,14 +799,27 @@ impl CloudRepository for FirestoreRepository {
 
         let commit_time = self.commit_writes(vec![write], Some(&tx)).await?;
 
-        Ok(PushItemResult {
-            local_seq: mutation.local_seq,
-            entity_type: "settings".into(),
-            entity_id: key,
-            status: PushItemStatus::Applied,
-            server_updated_at: Some(commit_time),
-            conflict_copy_id: None,
+        Ok(EntityPushOutcome {
+            result: PushItemResult {
+                local_seq: mutation.local_seq,
+                entity_type: "settings".into(),
+                entity_id: key,
+                status: PushItemStatus::Applied,
+                server_updated_at: Some(commit_time),
+                conflict_copy_id: None,
+            },
+            server_record: None,
         })
+    }
+
+    async fn get_memo(&self, id: &str) -> ServerResult<Option<CloudMemo>> {
+        match self.get_document("memos", id, None).await? {
+            Some((doc_id, mut map)) => {
+                map.entry("id".to_string()).or_insert(Value::String(doc_id));
+                Ok(Some(map_to_cloud_memo(map)?))
+            }
+            None => Ok(None),
+        }
     }
 
     async fn pull_memos(
@@ -973,20 +1062,9 @@ impl CloudRepository for FirestoreRepository {
     }
 
     async fn list_expired_trash(&self, cutoff_iso: &str, limit: u32) -> ServerResult<Vec<String>> {
-        let q = json!({
-            "from": [{ "collectionId": "memos" }],
-            "select": { "fields": [{ "fieldPath": "purged_at" }, { "fieldPath": "deleted_at" }] },
-            "where": {
-                "fieldFilter": {
-                    "field": { "fieldPath": "deleted_at" },
-                    "op": "LESS_THAN_OR_EQUAL",
-                    "value": fs_timestamp(cutoff_iso)
-                }
-            },
-            "orderBy": [{ "field": { "fieldPath": "deleted_at" }, "direction": "ASCENDING" }],
-            "limit": (limit as i64) * 3
-        });
-        let rows = self.run_query(q).await?;
+        let rows = self
+            .run_query(Self::expired_trash_query(cutoff_iso, limit))
+            .await?;
         let mut out = Vec::new();
         for (doc_id, map) in rows {
             let is_purged = map
@@ -1020,25 +1098,9 @@ impl CloudRepository for FirestoreRepository {
         &self,
         limit: u32,
     ) -> ServerResult<Vec<CloudAttachment>> {
-        let q = json!({
-            "from": [{ "collectionId": "attachments" }],
-            "where": {
-                "compositeFilter": {
-                    "op": "AND",
-                    "filters": [
-                        {
-                            "fieldFilter": {
-                                "field": { "fieldPath": "deleted_at" },
-                                "op": "GREATER_THAN",
-                                "value": fs_timestamp("1970-01-01T00:00:00.000Z")
-                            }
-                        }
-                    ]
-                }
-            },
-            "limit": (limit as i64) * 4
-        });
-        let rows = self.run_query(q).await?;
+        let rows = self
+            .run_query(Self::pending_drive_deletions_query(limit))
+            .await?;
         let mut out = Vec::new();
         for (_doc_id, map) in rows {
             let att = map_to_cloud_attachment(map)?;
@@ -1558,6 +1620,20 @@ mod tests {
         let q2 = repo.build_pull_query("memos", &rewound, 500, Some(MEMO_PULL_FIELDS));
         assert_eq!(q2["startAt"]["before"], json!(true));
         assert_eq!(q2["startAt"]["values"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn flush_queries_filter_processed_rows_before_limit() {
+        let trash = FirestoreRepository::expired_trash_query("2026-11-12T00:00:00.000Z", 100);
+        let filters = trash["where"]["compositeFilter"]["filters"].as_array().unwrap();
+        assert_eq!(filters[0]["unaryFilter"]["op"], json!("IS_NULL"));
+        assert_eq!(filters[0]["unaryFilter"]["field"]["fieldPath"], json!("purged_at"));
+        assert_eq!(trash["limit"], json!(100));
+
+        let drive = FirestoreRepository::pending_drive_deletions_query(100);
+        let filters = drive["where"]["compositeFilter"]["filters"].as_array().unwrap();
+        assert_eq!(filters[0]["unaryFilter"]["field"]["fieldPath"], json!("drive_deleted_at"));
+        assert_eq!(drive["limit"], json!(100));
     }
 
     #[test]

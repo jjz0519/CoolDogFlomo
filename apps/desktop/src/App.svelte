@@ -100,7 +100,6 @@
   let tagTree = $state<TagTreeNode[]>([]);
   let dailyReview = $state<DailyReviewResult | null>(null);
   let settings = $state<SettingsBundle>({
-    display_timezone: getLocalDisplayTimezone(),
     review_rule: {
       daily_count: 6,
       range: "all",
@@ -114,7 +113,8 @@
     device_name: "",
     has_sync_token: false,
   });
-  let displayTimezone = $derived(getLocalDisplayTimezone() || settings.display_timezone);
+  // Card times are shown in the device's own timezone; bucketing is fixed to Pacific/Auckland in core-rs.
+  const displayTimezone = getLocalDisplayTimezone();
   let syncStatus = $state<SyncStatusSnapshot>({
     status: "unconfigured",
     enabled: false,
@@ -211,7 +211,11 @@
   async function handleTriggerSync() {
     try {
       const report = await api.triggerSyncNow();
-      if (report.conflict_copies_created > 0) {
+      if (report.failed_uploads > 0) {
+        showToast(
+          `同步完成，但 ${report.failed_uploads} 张图片上传失败：${report.upload_error ?? "未知错误"}`
+        );
+      } else if (report.conflict_copies_created > 0) {
         showToast(`同步完成：检测到冲突并生成 ${report.conflict_copies_created} 条冲突副本`);
       } else if (
         report.pushed_mutations > 0 ||

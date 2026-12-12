@@ -5,12 +5,15 @@ use std::sync::{Arc, Mutex};
 use cooldog_server::auth::OidcVerifier;
 use cooldog_server::config::{SecretBundle, ServerConfig, StorageBackend};
 use cooldog_server::drive::memory::MemoryDriveStorage;
+use cooldog_server::drive::DriveStorage;
 use cooldog_server::repository::memory::MemoryRepository;
+use cooldog_server::repository::CloudRepository;
 use cooldog_server::routes::{build_router, AppState};
 use cooldog_server::service::backup::{export_backup_jsonl_gz, restore_backup_jsonl_gz};
 use core_rs::{
-    CoolDogStore, CreateMemoInput, FlushSummary, ListMemosQuery, MemoSource, ReviewRule,
-    SyncClient, SyncClientConfig, UpdateMemoInput, WebhookMemoRequest, WebhookMemoResponse,
+    CoolDogStore, CreateMemoInput, FlushSummary, ListMemosQuery, MemoSource, PushItemStatus,
+    ReviewRule, SyncClient, SyncClientConfig, SyncCursor, SyncPushResponse, UpdateMemoInput,
+    WebhookMemoRequest, WebhookMemoResponse,
 };
 use flate2::read::GzDecoder;
 use image::{ImageBuffer, Rgba};
@@ -42,6 +45,7 @@ async fn spawn_test_server(allow_unauth_flush: bool) -> TestHarness {
             master_api_token: TEST_MASTER_TOKEN.into(),
             mcp_token: "test-mcp-token".into(),
             webhook_token: TEST_WEBHOOK_TOKEN.into(),
+            scheduler_service_account: Some("cooldog-scheduler@test.iam.gserviceaccount.com".into()),
             ..Default::default()
         },
     });
@@ -588,4 +592,137 @@ async fn webhook_idempotency_and_strict_token_isolation() {
     let fetched = store.lock().unwrap().get_memo(&w1.memo.id).unwrap();
     assert_eq!(fetched.memo.source, MemoSource::Api);
     assert_eq!(fetched.memo.content, "通过手机快捷指令写入 #收件箱");
+}
+
+/// Push the store's next outbox batch over raw HTTP (without acking), returning the server response.
+async fn raw_push(base_url: &str, store: &Mutex<CoolDogStore>) -> (SyncPushResponse, i64) {
+    let (req, seq) = store
+        .lock()
+        .unwrap()
+        .build_push_batch("Win-B", None)
+        .unwrap()
+        .expect("outbox should not be empty");
+    let resp = test_http()
+        .post(format!("{base_url}/api/v1/sync/push"))
+        .bearer_auth(TEST_MASTER_TOKEN)
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    (resp.json().await.unwrap(), seq)
+}
+
+#[tokio::test]
+async fn push_returns_untouched_records_and_conflict_retries_are_idempotent() {
+    let srv = spawn_test_server(true).await;
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let store_a = Mutex::new(CoolDogStore::open_in_memory(dir_a.path()).unwrap());
+    let store_b = Mutex::new(CoolDogStore::open_in_memory(dir_b.path()).unwrap());
+    let client_a = make_client(&srv.base_url, "Win-A");
+    let client_b = make_client(&srv.base_url, "Win-B");
+
+    let (purged_id, edited_id) = {
+        let sa = store_a.lock().unwrap();
+        let p = sa.create_memo(CreateMemoInput { content: "将被彻底删除".into(), ..Default::default() }).unwrap();
+        let e = sa.create_memo(CreateMemoInput { content: "双端同时编辑".into(), ..Default::default() }).unwrap();
+        (p.memo.id, e.memo.id)
+    };
+    client_a.sync_once(&store_a).await.unwrap();
+    client_b.sync_once(&store_b).await.unwrap();
+
+    // A purges one memo and rewrites the other; B (offline) stars the first and rewrites the second.
+    {
+        let sa = store_a.lock().unwrap();
+        sa.purge_memo(&purged_id).unwrap();
+        sa.update_memo(&edited_id, UpdateMemoInput { content: Some("A 的版本".into()), ..Default::default() }).unwrap();
+    }
+    client_a.sync_once(&store_a).await.unwrap();
+    {
+        let sb = store_b.lock().unwrap();
+        sb.toggle_star(&purged_id).unwrap();
+        sb.update_memo(&edited_id, UpdateMemoInput { content: Some("B 的版本".into()), ..Default::default() }).unwrap();
+    }
+
+    // The same batch delivered twice (e.g. the first response was lost).
+    let (first, _) = raw_push(&srv.base_url, &store_b).await;
+    let (second, seq) = raw_push(&srv.base_url, &store_b).await;
+
+    let tombstone_result = first.results.iter().find(|r| r.entity_id == purged_id).unwrap();
+    assert_eq!(tombstone_result.status, PushItemStatus::IgnoredTombstone);
+    let server_tombstone = first.server_memos.iter().find(|m| m.id == purged_id).unwrap();
+    assert!(server_tombstone.purged_at.is_some());
+
+    assert_eq!(first.conflict_copies.len(), 1);
+    assert_eq!(first.conflict_copies[0].id, second.conflict_copies[0].id);
+    let page = srv.repo.pull_memos(&SyncCursor::default(), 500).await.unwrap();
+    let copies = page.items.iter().filter(|m| m.content.contains("冲突副本")).count();
+    assert_eq!(copies, 1, "a retried push must not duplicate the conflict copy");
+
+    // B applies the tombstone straight from the push response.
+    let ack = store_b.lock().unwrap().ack_push_response(seq, &second).unwrap();
+    assert!(ack.server_records_applied >= 1);
+    assert!(store_b.lock().unwrap().get_memo(&purged_id).unwrap().memo.purged_at.is_some());
+}
+
+#[tokio::test]
+async fn upload_for_purged_memo_is_recorded_deleted_and_retries_reuse_drive_files() {
+    let srv = spawn_test_server(true).await;
+    let dir_a = TempDir::new().unwrap();
+    let store_a = Mutex::new(CoolDogStore::open_in_memory(dir_a.path()).unwrap());
+    let client_a = make_client(&srv.base_url, "Win-A");
+
+    // 1. The memo is purged on the server before its image upload arrives.
+    let (gone_memo, gone_att) = {
+        let sa = store_a.lock().unwrap();
+        let att = sa.stage_attachment(&sample_png_bytes(0, 0, 255)).unwrap();
+        let m = sa
+            .create_memo(CreateMemoInput {
+                content: "上传前已被删除".into(),
+                attachment_ids: vec![att.id.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        (m.memo.id, att.id)
+    };
+    let (_, seq) = raw_push(&srv.base_url, &store_a).await;
+    store_a.lock().unwrap().ack_push_response(seq, &SyncPushResponse::default()).unwrap();
+    srv.repo.purge_memo_server(&gone_memo, "2026-12-12T00:00:00.000Z").await.unwrap();
+
+    let rep = client_a.sync_once(&store_a).await.unwrap();
+    assert_eq!(rep.uploaded_attachments, 0);
+    assert_eq!(rep.failed_uploads, 0);
+    assert!(srv.drive.all_files().await.is_empty());
+    let server_att = srv.repo.get_attachment(&gone_att).await.unwrap().unwrap();
+    assert!(server_att.remote.deleted_at.is_some());
+    assert!(store_a.lock().unwrap().get_memo(&gone_memo).unwrap().memo.purged_at.is_some());
+
+    // 2. An earlier attempt already put the original on Drive but failed before recording it.
+    let att = store_a.lock().unwrap().stage_attachment(&sample_png_bytes(9, 9, 9)).unwrap();
+    let parts: Vec<&str> = att.drive_rel_path.split('/').collect();
+    let folder = srv
+        .drive
+        .ensure_folder_path(srv.repo.as_ref(), &["CoolDogFlomo", "Attachments", parts[1], parts[2]])
+        .await
+        .unwrap();
+    let orphan_id = srv
+        .drive
+        .upload_or_update_file(&folder, &format!("{}.webp", att.id), None, "image/webp", vec![1, 2, 3])
+        .await
+        .unwrap();
+    store_a
+        .lock()
+        .unwrap()
+        .create_memo(CreateMemoInput {
+            content: "重试上传".into(),
+            attachment_ids: vec![att.id.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    let rep = client_a.sync_once(&store_a).await.unwrap();
+    assert_eq!(rep.uploaded_attachments, 1);
+    let server_att = srv.repo.get_attachment(&att.id).await.unwrap().unwrap();
+    assert_eq!(server_att.remote.drive_file_id.as_deref(), Some(orphan_id.as_str()));
+    assert_eq!(srv.drive.all_files().await.len(), 2, "original reused, only the thumb is new");
 }

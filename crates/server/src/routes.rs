@@ -6,6 +6,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use core_rs::time::{now_utc_iso, utc_to_local_year_month, BUCKET_TIMEZONE};
 use core_rs::{
     AttachmentUploadMetadata, RemoteAttachment, SyncCursors, SyncPullRequest, SyncPullResponse,
     SyncPushRequest, SyncPushResponse, WebhookMemoRequest, SYNC_PULL_PAGE_LIMIT,
@@ -66,8 +67,10 @@ async fn sync_push(
         ));
     }
 
-    let mut results = Vec::with_capacity(req.mutations.len());
-    let mut conflict_copies = Vec::new();
+    let mut resp = SyncPushResponse {
+        results: Vec::with_capacity(req.mutations.len()),
+        ..Default::default()
+    };
 
     for mutation in &req.mutations {
         match mutation.entity_type.as_str() {
@@ -76,18 +79,19 @@ async fn sync_push(
                     .repo
                     .apply_memo_mutation(&req.device_name, mutation)
                     .await?;
-                results.push(outcome.result);
-                if let Some(copy) = outcome.conflict_copy {
-                    conflict_copies.push(copy);
-                }
+                resp.results.push(outcome.result);
+                resp.conflict_copies.extend(outcome.conflict_copy);
+                resp.server_memos.extend(outcome.server_memo);
             }
             "tags" => {
-                let res = state.repo.upsert_tag(mutation).await?;
-                results.push(res);
+                let outcome = state.repo.upsert_tag(mutation).await?;
+                resp.results.push(outcome.result);
+                resp.server_tags.extend(outcome.server_record);
             }
             "settings" => {
-                let res = state.repo.upsert_setting(mutation).await?;
-                results.push(res);
+                let outcome = state.repo.upsert_setting(mutation).await?;
+                resp.results.push(outcome.result);
+                resp.server_settings.extend(outcome.server_record);
             }
             other => {
                 return Err(ServerError::BadRequest(format!(
@@ -97,10 +101,7 @@ async fn sync_push(
         }
     }
 
-    Ok(Json(SyncPushResponse {
-        results,
-        conflict_copies,
-    }))
+    Ok(Json(resp))
 }
 
 async fn sync_pull(
@@ -197,14 +198,47 @@ async fn upload_attachment(
         return Err(ServerError::BadRequest("attachment id cannot be empty".into()));
     }
 
-    // Idempotent check: if this attachment ID with matching sha256 already has Drive IDs, reuse them.
     if let Some(existing) = state.repo.get_attachment(&meta.id).await? {
+        // Never resurrect an attachment the server already deleted; the client picks up the
+        // deleted record on its next pull and drops its local copy.
+        if existing.remote.deleted_at.is_some() {
+            return Ok(Json(existing.remote));
+        }
+        // Idempotent retry: this attachment ID with matching sha256 already has Drive IDs.
         if existing.remote.sha256 == meta.sha256
             && existing.remote.drive_file_id.is_some()
             && existing.remote.thumb_drive_file_id.is_some()
-            && existing.remote.deleted_at.is_none()
         {
             return Ok(Json(existing.remote));
+        }
+    }
+
+    // Only store images that still belong to their memo. An image whose memo was purged, or that
+    // another device removed before this upload arrived, is recorded as deleted without touching
+    // Drive (clients push the memo change before uploading, so a live image is always listed).
+    if let Some(memo) = state.repo.get_memo(&meta.memo_id).await? {
+        if memo.remote.purged_at.is_some() || !memo.remote.attachment_ids.contains(&meta.id) {
+            let now = now_utc_iso();
+            let rejected = CloudAttachment {
+                remote: RemoteAttachment {
+                    id: meta.id,
+                    memo_id: meta.memo_id,
+                    mime_type: meta.mime_type,
+                    width: meta.width,
+                    height: meta.height,
+                    size_bytes: meta.size_bytes,
+                    sha256: meta.sha256,
+                    drive_file_id: None,
+                    thumb_drive_file_id: None,
+                    drive_rel_path: meta.drive_rel_path,
+                    updated_at: now.clone(),
+                    server_updated_at: String::new(),
+                    deleted_at: Some(now.clone()),
+                },
+                drive_deleted_at: Some(now),
+            };
+            let saved = state.repo.save_attachment(rejected, false).await?;
+            return Ok(Json(saved.remote));
         }
     }
 
@@ -220,13 +254,28 @@ async fn upload_attachment(
     let main_name = format!("{}.webp", meta.id);
     let thumb_name = format!("{}_thumb.webp", meta.id);
 
+    // Reuse files left by an earlier attempt that failed midway, instead of creating duplicates.
+    let existing_main = state.drive.find_file_in_folder(&folder_id, &main_name).await?;
     let drive_file_id = state
         .drive
-        .upload_or_update_file(&folder_id, &main_name, None, &meta.mime_type, file_bytes)
+        .upload_or_update_file(
+            &folder_id,
+            &main_name,
+            existing_main.as_deref(),
+            &meta.mime_type,
+            file_bytes,
+        )
         .await?;
+    let existing_thumb = state.drive.find_file_in_folder(&folder_id, &thumb_name).await?;
     let thumb_drive_file_id = state
         .drive
-        .upload_or_update_file(&folder_id, &thumb_name, None, &meta.mime_type, thumb_bytes)
+        .upload_or_update_file(
+            &folder_id,
+            &thumb_name,
+            existing_thumb.as_deref(),
+            &meta.mime_type,
+            thumb_bytes,
+        )
         .await?;
 
     let cloud_att = CloudAttachment {
@@ -380,6 +429,8 @@ fn parse_rel_year_month(rel_path: &str) -> (String, String) {
     if parts.len() >= 3 && parts[0] == "Attachments" {
         return (parts[1].to_string(), parts[2].to_string());
     }
-    let now = chrono::Utc::now();
-    (now.format("%Y").to_string(), now.format("%m").to_string())
+    // Same bucket timezone as every other date-based folder.
+    let (year, month) = utc_to_local_year_month(&now_utc_iso(), BUCKET_TIMEZONE)
+        .unwrap_or((1970, 1));
+    (format!("{year:04}"), format!("{month:02}"))
 }

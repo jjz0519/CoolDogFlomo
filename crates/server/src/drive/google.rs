@@ -409,6 +409,55 @@ impl DriveStorage for GoogleDriveStorage {
             .await
     }
 
+    async fn find_file_in_folder(
+        &self,
+        folder_id: &str,
+        file_name: &str,
+    ) -> ServerResult<Option<String>> {
+        let token = self.get_access_token().await?;
+        let escaped_name = file_name.replace('\\', "\\\\").replace('\'', "\\'");
+        let escaped_folder = folder_id.replace('\'', "\\'");
+        let q = format!(
+            "name = '{escaped_name}' and '{escaped_folder}' in parents and trashed = false and mimeType != '{FOLDER_MIME}'"
+        );
+        let resp = self
+            .http
+            .get(format!("{DRIVE_API_BASE}/files"))
+            .bearer_auth(&token)
+            .query(&[
+                ("q", q.as_str()),
+                ("fields", "files(id)"),
+                ("pageSize", "1"),
+                ("spaces", "drive"),
+            ])
+            .send()
+            .await
+            .map_err(|e| ServerError::Upstream(format!("Drive file lookup failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ServerError::Upstream(format!(
+                "Drive file lookup HTTP {status}: {body}"
+            )));
+        }
+
+        #[derive(Deserialize)]
+        struct ListResp {
+            #[serde(default)]
+            files: Vec<IdOnly>,
+        }
+        #[derive(Deserialize)]
+        struct IdOnly {
+            id: String,
+        }
+        let parsed: ListResp = resp
+            .json()
+            .await
+            .map_err(|e| ServerError::Upstream(format!("invalid Drive list JSON: {e}")))?;
+        Ok(parsed.files.into_iter().next().map(|f| f.id))
+    }
+
     async fn download_file(&self, file_id: &str) -> ServerResult<(String, Vec<u8>)> {
         let token = self.get_access_token().await?;
         let resp = self

@@ -164,7 +164,6 @@ export interface DailyReviewResult {
 }
 
 export interface SettingsBundle {
-  display_timezone: string;
   review_rule: ReviewRule;
   auto_launch: boolean;
   minimize_to_tray: boolean;
@@ -186,11 +185,14 @@ export interface SyncStatusSnapshot {
 export interface SyncReport {
   pushed_mutations: number;
   uploaded_attachments: number;
+  failed_uploads: number;
+  upload_error?: string | null;
   pulled_memos: number;
   pulled_attachments: number;
   pulled_tags: number;
   pulled_settings: number;
   conflict_copies_created: number;
+  server_records_applied: number;
 }
 
 export const api = {

@@ -14,8 +14,8 @@ use tokio::sync::RwLock;
 use crate::error::ServerResult;
 use crate::repository::{
     build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, BackupSnapshot,
-    CloudAttachment, CloudMemo, CloudRepository, DriveMonthState, MemoPushOutcome, PullPage,
-    SystemState,
+    CloudAttachment, CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome,
+    MemoPushOutcome, PullPage, SystemState,
 };
 
 #[derive(Default)]
@@ -120,6 +120,12 @@ impl CloudRepository for MemoryRepository {
             tz,
         )?;
 
+        let server_memo = if transition.updated_memo.is_none() {
+            existing.as_ref().map(|m| m.remote.clone())
+        } else {
+            None
+        };
+
         if let Some(mut updated) = transition.updated_memo {
             updated.remote.server_updated_at = server_ts.clone();
             if transition.mark_primary_month_dirty {
@@ -164,10 +170,14 @@ impl CloudRepository for MemoryRepository {
                 conflict_copy_id: conflict_copy_remote.as_ref().map(|c| c.id.clone()),
             },
             conflict_copy: conflict_copy_remote,
+            server_memo,
         })
     }
 
-    async fn upsert_tag(&self, mutation: &PushMutation) -> ServerResult<PushItemResult> {
+    async fn upsert_tag(
+        &self,
+        mutation: &PushMutation,
+    ) -> ServerResult<EntityPushOutcome<RemoteTag>> {
         let mut guard = self.state.write().await;
         let path = mutation
             .payload
@@ -186,13 +196,16 @@ impl CloudRepository for MemoryRepository {
 
         if let Some(ext) = guard.tags.get(&doc_id) {
             if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
-                return Ok(PushItemResult {
-                    local_seq: mutation.local_seq,
-                    entity_type: "tags".into(),
-                    entity_id: path,
-                    status: PushItemStatus::SkippedStale,
-                    server_updated_at: Some(ext.server_updated_at.clone()),
-                    conflict_copy_id: None,
+                return Ok(EntityPushOutcome {
+                    result: PushItemResult {
+                        local_seq: mutation.local_seq,
+                        entity_type: "tags".into(),
+                        entity_id: path,
+                        status: PushItemStatus::SkippedStale,
+                        server_updated_at: Some(ext.server_updated_at.clone()),
+                        conflict_copy_id: None,
+                    },
+                    server_record: Some(ext.clone()),
                 });
             }
         }
@@ -219,17 +232,23 @@ impl CloudRepository for MemoryRepository {
             },
         );
 
-        Ok(PushItemResult {
-            local_seq: mutation.local_seq,
-            entity_type: "tags".into(),
-            entity_id: path,
-            status: PushItemStatus::Applied,
-            server_updated_at: Some(server_ts),
-            conflict_copy_id: None,
+        Ok(EntityPushOutcome {
+            result: PushItemResult {
+                local_seq: mutation.local_seq,
+                entity_type: "tags".into(),
+                entity_id: path,
+                status: PushItemStatus::Applied,
+                server_updated_at: Some(server_ts),
+                conflict_copy_id: None,
+            },
+            server_record: None,
         })
     }
 
-    async fn upsert_setting(&self, mutation: &PushMutation) -> ServerResult<PushItemResult> {
+    async fn upsert_setting(
+        &self,
+        mutation: &PushMutation,
+    ) -> ServerResult<EntityPushOutcome<RemoteSetting>> {
         let mut guard = self.state.write().await;
         let key = mutation
             .payload
@@ -252,13 +271,16 @@ impl CloudRepository for MemoryRepository {
 
         if let Some(ext) = guard.settings.get(&key) {
             if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
-                return Ok(PushItemResult {
-                    local_seq: mutation.local_seq,
-                    entity_type: "settings".into(),
-                    entity_id: key,
-                    status: PushItemStatus::SkippedStale,
-                    server_updated_at: Some(ext.server_updated_at.clone()),
-                    conflict_copy_id: None,
+                return Ok(EntityPushOutcome {
+                    result: PushItemResult {
+                        local_seq: mutation.local_seq,
+                        entity_type: "settings".into(),
+                        entity_id: key,
+                        status: PushItemStatus::SkippedStale,
+                        server_updated_at: Some(ext.server_updated_at.clone()),
+                        conflict_copy_id: None,
+                    },
+                    server_record: Some(ext.clone()),
                 });
             }
         }
@@ -273,14 +295,21 @@ impl CloudRepository for MemoryRepository {
             },
         );
 
-        Ok(PushItemResult {
-            local_seq: mutation.local_seq,
-            entity_type: "settings".into(),
-            entity_id: key,
-            status: PushItemStatus::Applied,
-            server_updated_at: Some(server_ts),
-            conflict_copy_id: None,
+        Ok(EntityPushOutcome {
+            result: PushItemResult {
+                local_seq: mutation.local_seq,
+                entity_type: "settings".into(),
+                entity_id: key,
+                status: PushItemStatus::Applied,
+                server_updated_at: Some(server_ts),
+                conflict_copy_id: None,
+            },
+            server_record: None,
         })
+    }
+
+    async fn get_memo(&self, id: &str) -> ServerResult<Option<CloudMemo>> {
+        Ok(self.state.read().await.memos.get(id).cloned())
     }
 
     async fn pull_memos(

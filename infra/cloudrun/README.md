@@ -32,6 +32,8 @@ gcloud secrets create cooldog-secrets --data-file=secrets.json --project <PROJEC
 ```
 Grant the Cloud Run runtime service account `roles/secretmanager.secretAccessor` and `roles/datastore.user`.
 
+`scheduler_service_account` and the three `drive_*` fields are required: the server refuses `/internal/flush` without the scheduler account (any Google account can mint a signed ID token), and refuses to start in Firestore mode without Drive credentials (instead of silently keeping uploads in memory).
+
 ## 4. Pre-Flight Verification (Rust -> Firestore & Drive REST API)
 Before deploying, verify Rust direct REST calls against your live Firestore and Drive:
 ```powershell

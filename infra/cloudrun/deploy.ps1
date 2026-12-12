@@ -19,8 +19,8 @@ Push-Location $RepoRoot
 try {
     gcloud builds submit `
         --project $ProjectId `
-        --tag $Image `
-        --file infra/cloudrun/Dockerfile `
+        --config infra/cloudrun/cloudbuild.yaml `
+        --substitutions "_IMAGE=$Image" `
         .
 } finally {
     Pop-Location

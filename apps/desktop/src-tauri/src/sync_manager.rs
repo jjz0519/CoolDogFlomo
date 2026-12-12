@@ -323,7 +323,17 @@ impl SyncManager {
 
         match res {
             Ok(report) => {
-                self.set_state("synced", Some(now_utc_iso()), None);
+                if report.failed_uploads > 0 {
+                    // Text sync succeeded; surface the image upload problem without hiding it.
+                    let msg = format!(
+                        "{} 张图片上传失败：{}",
+                        report.failed_uploads,
+                        report.upload_error.as_deref().unwrap_or("未知错误")
+                    );
+                    self.set_state("error", Some(now_utc_iso()), Some(msg));
+                } else {
+                    self.set_state("synced", Some(now_utc_iso()), None);
+                }
                 if report.has_remote_changes() {
                     let _ = self.app.emit(EVENT_SYNC_DATA_UPDATED, &report);
                 }

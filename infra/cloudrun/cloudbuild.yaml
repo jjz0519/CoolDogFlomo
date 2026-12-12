@@ -1,0 +1,8 @@
+# Cloud Build config: `gcloud builds submit --tag` only finds a Dockerfile at the source root,
+# so the image is built with an explicit `-f` from the repository root instead.
+#   gcloud builds submit --config infra/cloudrun/cloudbuild.yaml --substitutions _IMAGE=<image> .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "infra/cloudrun/Dockerfile", "-t", "${_IMAGE}", "."]
+images:
+  - "${_IMAGE}"

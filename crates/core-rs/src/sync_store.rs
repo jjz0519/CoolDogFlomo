@@ -3,21 +3,22 @@ use std::path::PathBuf;
 
 use chrono::Duration;
 use rusqlite::{params, OptionalExtension};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::error::CoreResult;
-use crate::models::{Attachment, MemoSource};
+use crate::models::{Attachment, Memo, MemoSource};
 use crate::parser::parse_content;
 use crate::store::{
-    bool_to_i32, delete_fts_tx, row_to_attachment, sync_memo_refs_tx, sync_memo_tags_tx,
-    upsert_fts_tx, CoolDogStore,
+    bool_to_i32, delete_fts_tx, enqueue_outbox_tx, load_memo_relations, row_to_attachment,
+    row_to_memo_base, sync_memo_refs_tx, sync_memo_tags_tx, upsert_fts_tx, CoolDogStore,
+    MEMO_COLUMNS,
 };
 use crate::sync::{
-    PullApplyStats, PushItemStatus, PushMutation, RemoteAttachment, RemoteMemo, RemoteSetting,
-    RemoteTag, SyncCursor, SyncCursors, SyncPullResponse, SyncPushRequest, SyncPushResponse,
-    SYNC_PUSH_BATCH_SIZE,
+    PullApplyStats, PushAckStats, PushItemStatus, PushMutation, RemoteAttachment, RemoteMemo,
+    RemoteSetting, RemoteTag, SyncCursor, SyncCursors, SyncPullResponse, SyncPushRequest,
+    SyncPushResponse, SYNC_PUSH_BATCH_SIZE,
 };
-use crate::time::{format_utc_iso, parse_utc_iso, utc_to_local_year_month};
+use crate::time::{format_utc_iso, now_utc_iso, parse_utc_iso, utc_to_local_year_month};
 
 impl CoolDogStore {
     /// Count pending local outbox mutations waiting to be pushed.
@@ -67,12 +68,13 @@ impl CoolDogStore {
     /// Acknowledge a push response using `local_seq` watermark protection:
     /// ONLY deletes outbox rows with `local_seq <= pushed_seq`, so edits made while the push HTTP
     /// request was in flight are preserved for the next batch.
-    /// Immediately persists any server-generated conflict copies into local SQLite.
+    /// Immediately persists any server-generated conflict copies into local SQLite, and applies the
+    /// server's current record for entities the server left untouched (unless edited again meanwhile).
     pub fn ack_push_response(
         &self,
         pushed_seq: i64,
         resp: &SyncPushResponse,
-    ) -> CoreResult<usize> {
+    ) -> CoreResult<PushAckStats> {
         let tx = self.conn.unchecked_transaction()?;
 
         // Watermark delete: never remove entries created after this batch was snapshotted.
@@ -119,11 +121,128 @@ impl CoolDogStore {
             upsert_remote_memo_tx(&tx, copy, &mut files_to_delete)?;
         }
 
+        // The pull that carried these records may have skipped them (pending outbox) while still
+        // advancing the cursor; apply them now so this device converges with the server.
+        let mut server_records_applied = 0usize;
+        for memo in &resp.server_memos {
+            if !has_pending_outbox_tx(&tx, "memos", &memo.id)? {
+                upsert_remote_memo_tx(&tx, memo, &mut files_to_delete)?;
+                server_records_applied += 1;
+            }
+        }
+        for tag in &resp.server_tags {
+            if !has_pending_outbox_tx(&tx, "tags", &tag.path)? {
+                upsert_remote_tag_tx(&tx, tag)?;
+                server_records_applied += 1;
+            }
+        }
+        for setting in &resp.server_settings {
+            if !has_pending_outbox_tx(&tx, "settings", &setting.key)? {
+                upsert_remote_setting_tx(&tx, setting)?;
+                server_records_applied += 1;
+            }
+        }
+
         tx.commit()?;
         for p in files_to_delete {
             let _ = fs::remove_file(p);
         }
-        Ok(resp.conflict_copies.len())
+        Ok(PushAckStats {
+            conflict_copies: resp.conflict_copies.len(),
+            server_records_applied,
+        })
+    }
+
+    /// Rebuild the outbox from the full local state so a (new) server receives every memo, tag and
+    /// setting, and reset cursors and upload markers. Used when the sync server URL changes.
+    /// Pending outbox entries are dropped: the snapshot already contains their effects.
+    /// Attachments are re-uploaded only where the original image is cached locally.
+    pub fn prepare_full_resync(&self) -> CoreResult<usize> {
+        let now = now_utc_iso();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM sync_outbox", [])?;
+        tx.execute("DELETE FROM sync_cursors", [])?;
+
+        let memos: Vec<Memo> = {
+            let mut stmt = tx.prepare(&format!("SELECT {MEMO_COLUMNS} FROM memos ORDER BY id ASC"))?;
+            let rows = stmt.query_map([], row_to_memo_base)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut relations = load_memo_relations(&tx, false)?;
+
+        let mut enqueued = 0usize;
+        for mut memo in memos {
+            if let Some(rel) = relations.remove(&memo.id) {
+                memo.tags = rel.tags;
+                memo.referenced_ids = rel.referenced_ids;
+                memo.attachment_ids = rel.attachment_ids;
+            }
+            let (op, payload) = if let Some(ref purged_at) = memo.purged_at {
+                ("purge", json!({ "purged_at": purged_at }))
+            } else {
+                (
+                    "create",
+                    json!({
+                        "content": memo.content,
+                        "content_hash": memo.content_hash,
+                        "tags": memo.tags,
+                        "referenced_ids": memo.referenced_ids,
+                        "annotation_of": memo.annotation_of,
+                        "add_attachment_ids": memo.attachment_ids,
+                        "is_pinned": memo.is_pinned,
+                        "is_starred": memo.is_starred,
+                        "review_excluded": memo.review_excluded,
+                        "flag_updated_at": memo.flag_updated_at,
+                        "deleted_at": memo.deleted_at,
+                        "last_reviewed_at": memo.last_reviewed_at,
+                        "source": memo.source,
+                        "created_at": memo.created_at,
+                        "updated_at": memo.updated_at,
+                    }),
+                )
+            };
+            enqueue_outbox_tx(&tx, "memos", &memo.id, op, &payload, None, &now)?;
+            enqueued += 1;
+        }
+
+        let tags: Vec<(String, i32, String, Option<String>)> = {
+            let mut stmt = tx.prepare("SELECT path, is_pinned, updated_at, deleted_at FROM tags")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (path, is_pinned, updated_at, deleted_at) in tags {
+            let op = if deleted_at.is_some() { "delete" } else { "upsert" };
+            let payload = json!({
+                "path": path,
+                "is_pinned": is_pinned != 0,
+                "updated_at": updated_at,
+                "deleted_at": deleted_at,
+            });
+            enqueue_outbox_tx(&tx, "tags", &path, op, &payload, None, &now)?;
+            enqueued += 1;
+        }
+
+        let settings: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare("SELECT key, value, updated_at FROM settings")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (key, value, updated_at) in settings {
+            let value: Value = serde_json::from_str(&value)?;
+            let payload = json!({ "key": key, "value": value, "updated_at": updated_at });
+            enqueue_outbox_tx(&tx, "settings", &key, "upsert", &payload, None, &now)?;
+            enqueued += 1;
+        }
+
+        tx.execute(
+            "UPDATE attachments SET drive_file_id = NULL, thumb_drive_file_id = NULL, server_updated_at = NULL
+             WHERE local_path IS NOT NULL AND deleted_at IS NULL",
+            [],
+        )?;
+        tx.execute("UPDATE memos SET server_updated_at = NULL", [])?;
+
+        tx.commit()?;
+        Ok(enqueued)
     }
 
     /// Load independent per-collection cursors.
@@ -206,11 +325,12 @@ impl CoolDogStore {
         Ok(stats)
     }
 
-    /// Return local attachments attached to active memos that have not yet been uploaded to Drive.
-    /// Also cancels and cleans up local files for unuploaded attachments whose memo was deleted/purged
-    /// before upload completed (Section 3.3.3).
+    /// Return local attachments of non-purged memos that have not yet been uploaded to Drive.
+    /// Memos sitting in the trash still upload, because the trash is restorable.
+    /// Also cancels and cleans up local files for unuploaded attachments whose memo was purged
+    /// (or that were removed from their memo) before upload completed (Section 3.3.3).
     pub fn list_pending_attachment_uploads(&self, limit: u32) -> CoreResult<Vec<Attachment>> {
-        // Cancel & clean up unuploaded attachments belonging to deleted/purged memos or marked deleted.
+        // Cancel & clean up unuploaded attachments that can never be shown again.
         let abandoned: Vec<(String, Option<String>, Option<String>)> = {
             let mut stmt = self.conn.prepare(
                 "SELECT a.id, a.local_path, a.local_thumb_path
@@ -221,7 +341,6 @@ impl CoolDogStore {
                    AND (
                        a.deleted_at IS NOT NULL
                        OR m.id IS NULL
-                       OR m.deleted_at IS NOT NULL
                        OR m.purged_at IS NOT NULL
                    )",
             )?;
@@ -256,9 +375,14 @@ impl CoolDogStore {
              JOIN memos m ON m.id = a.memo_id
              WHERE a.memo_id != ''
                AND a.deleted_at IS NULL
-               AND m.deleted_at IS NULL
                AND m.purged_at IS NULL
                AND (a.drive_file_id IS NULL OR a.thumb_drive_file_id IS NULL)
+               -- Upload only after the memo change that attaches it reached the server; the server
+               -- rejects images not listed in the memo's `attachment_ids`.
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_outbox o
+                   WHERE o.entity_type = 'memos' AND o.entity_id = a.memo_id
+               )
                AND a.local_path IS NOT NULL
              ORDER BY a.id ASC
              LIMIT ?1",

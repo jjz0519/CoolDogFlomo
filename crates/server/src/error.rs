@@ -33,7 +33,7 @@ pub type ServerResult<T> = Result<T, ServerError>;
 impl From<core_rs::CoreError> for ServerError {
     fn from(err: core_rs::CoreError) -> Self {
         match err {
-            core_rs::CoreError::InvalidArgument(m) | core_rs::CoreError::InvalidTimezone(m) => {
+            core_rs::CoreError::InvalidArgument(m) => {
                 ServerError::BadRequest(m)
             }
             core_rs::CoreError::NotFound(m) => ServerError::NotFound(m),

@@ -81,6 +81,15 @@ pub struct SyncPushResponse {
     pub results: Vec<PushItemResult>,
     #[serde(default)]
     pub conflict_copies: Vec<RemoteMemo>,
+    /// Current server records for pushed entities the server left untouched
+    /// (`IgnoredTombstone`, tombstone conflicts, `SkippedStale`). The client applies them directly,
+    /// because its pull cursor may already have moved past them while the push was pending.
+    #[serde(default)]
+    pub server_memos: Vec<RemoteMemo>,
+    #[serde(default)]
+    pub server_tags: Vec<RemoteTag>,
+    #[serde(default)]
+    pub server_settings: Vec<RemoteSetting>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -243,6 +252,12 @@ pub enum BackupLine {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PushAckStats {
+    pub conflict_copies: usize,
+    pub server_records_applied: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PullApplyStats {
     pub memos_applied: usize,
     pub attachments_applied: usize,
@@ -254,11 +269,19 @@ pub struct PullApplyStats {
 pub struct SyncReport {
     pub pushed_mutations: usize,
     pub uploaded_attachments: usize,
+    /// Attachments whose upload failed this cycle (text sync still completed).
+    #[serde(default)]
+    pub failed_uploads: usize,
+    #[serde(default)]
+    pub upload_error: Option<String>,
     pub pulled_memos: usize,
     pub pulled_attachments: usize,
     pub pulled_tags: usize,
     pub pulled_settings: usize,
     pub conflict_copies_created: usize,
+    /// Server records applied from the push response (see `SyncPushResponse::server_memos`).
+    #[serde(default)]
+    pub server_records_applied: usize,
 }
 
 impl SyncReport {
@@ -268,5 +291,6 @@ impl SyncReport {
             || self.pulled_tags > 0
             || self.pulled_settings > 0
             || self.conflict_copies_created > 0
+            || self.server_records_applied > 0
     }
 }

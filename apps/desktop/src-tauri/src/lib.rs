@@ -10,7 +10,7 @@ use std::sync::{
 
 use base64::Engine;
 use core_rs::{
-    detect_system_timezone, Attachment, CalendarStatsBundle, CoolDogStore, CreateMemoInput,
+    Attachment, CalendarStatsBundle, CoolDogStore, CreateMemoInput,
     DailyReviewResult, HeatmapDay, ListMemosQuery, MemoDetail, MonthStats, OverviewStats,
     ReviewRule, SyncClient, SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput,
 };
@@ -39,7 +39,6 @@ struct AppState {
 
 #[derive(Debug, Serialize)]
 struct SettingsBundle {
-    display_timezone: String,
     review_rule: ReviewRule,
     auto_launch: bool,
     minimize_to_tray: bool,
@@ -118,6 +117,10 @@ fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+fn normalize_server_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
 fn lock_store<'a>(
     state: &'a State<'a, AppState>,
 ) -> Result<std::sync::MutexGuard<'a, CoolDogStore>, String> {
@@ -127,14 +130,14 @@ fn lock_store<'a>(
         .map_err(|_| "store lock poisoned".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_memo(state: State<'_, AppState>, input: CreateMemoInput) -> Result<MemoDetail, String> {
     let res = lock_store(&state)?.create_memo(input).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn update_memo(
     state: State<'_, AppState>,
     id: String,
@@ -145,31 +148,31 @@ fn update_memo(
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_memo(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
     lock_store(&state)?.get_memo(&id).map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_memos(state: State<'_, AppState>, query: ListMemosQuery) -> Result<Vec<MemoDetail>, String> {
     lock_store(&state)?.list_memos(&query).map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn toggle_pin(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
     let res = lock_store(&state)?.toggle_pin(&id).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn toggle_star(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
     let res = lock_store(&state)?.toggle_star(&id).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_review_excluded(
     state: State<'_, AppState>,
     id: String,
@@ -182,35 +185,35 @@ fn set_review_excluded(
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn mark_reviewed(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
     let res = lock_store(&state)?.mark_reviewed(&id).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn soft_delete_memo(state: State<'_, AppState>, id: String) -> Result<(), String> {
     lock_store(&state)?.soft_delete_memo(&id).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_memo(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
     let res = lock_store(&state)?.restore_memo(&id).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn purge_memo(state: State<'_, AppState>, id: String) -> Result<(), String> {
     lock_store(&state)?.purge_memo(&id).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn empty_trash(state: State<'_, AppState>) -> Result<u32, String> {
     let count = lock_store(&state)?.empty_trash().map_err(map_err)?;
     if count > 0 {
@@ -219,18 +222,18 @@ fn empty_trash(state: State<'_, AppState>) -> Result<u32, String> {
     Ok(count)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stage_attachment_bytes(state: State<'_, AppState>, bytes: Vec<u8>) -> Result<Attachment, String> {
     lock_store(&state)?.stage_attachment(&bytes).map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stage_attachment_file(state: State<'_, AppState>, path: String) -> Result<Attachment, String> {
     let bytes = std::fs::read(&path).map_err(map_err)?;
     lock_store(&state)?.stage_attachment(&bytes).map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cancel_staged_attachment(state: State<'_, AppState>, id: String) -> Result<(), String> {
     lock_store(&state)?
         .cancel_staged_attachment(&id)
@@ -253,12 +256,12 @@ async fn get_attachment_data_url(
     Ok(format!("data:{mime};base64,{b64}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_tag_tree(state: State<'_, AppState>) -> Result<Vec<TagTreeNode>, String> {
     lock_store(&state)?.get_tag_tree().map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn suggest_tags(
     state: State<'_, AppState>,
     prefix: String,
@@ -269,14 +272,14 @@ fn suggest_tags(
         .map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn toggle_tag_pin(state: State<'_, AppState>, path: String) -> Result<bool, String> {
     let res = lock_store(&state)?.toggle_tag_pin(&path).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_tag(
     state: State<'_, AppState>,
     old_path: String,
@@ -289,7 +292,7 @@ fn rename_tag(
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clean_empty_tags(state: State<'_, AppState>) -> Result<u32, String> {
     let res = lock_store(&state)?.clean_empty_tags().map_err(map_err)?;
     if res > 0 {
@@ -298,36 +301,36 @@ fn clean_empty_tags(state: State<'_, AppState>) -> Result<u32, String> {
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_overview_stats(state: State<'_, AppState>) -> Result<OverviewStats, String> {
     lock_store(&state)?.get_overview_stats().map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_heatmap(state: State<'_, AppState>, days: Option<u32>) -> Result<Vec<HeatmapDay>, String> {
     lock_store(&state)?
         .get_heatmap(days.unwrap_or(91))
         .map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_current_month_heatmap(state: State<'_, AppState>) -> Result<MonthStats, String> {
     lock_store(&state)?
         .get_current_month_heatmap()
         .map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_calendar_stats(state: State<'_, AppState>) -> Result<CalendarStatsBundle, String> {
     lock_store(&state)?.get_calendar_stats().map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_daily_review(state: State<'_, AppState>) -> Result<DailyReviewResult, String> {
     lock_store(&state)?.get_daily_review().map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn random_walk_next(
     state: State<'_, AppState>,
     visited_ids: Vec<String>,
@@ -338,10 +341,9 @@ fn random_walk_next(
         .map_err(map_err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, String> {
     let store = lock_store(&state)?;
-    let display_timezone = detect_system_timezone();
     let review_rule = store.get_review_rule().map_err(map_err)?;
     let auto_launch = is_auto_launch_enabled().unwrap_or(false);
     let minimize_to_tray = state.minimize_to_tray.load(Ordering::Relaxed);
@@ -356,7 +358,6 @@ fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, Str
         prefs.device_name
     };
     Ok(SettingsBundle {
-        display_timezone,
         review_rule,
         auto_launch,
         minimize_to_tray,
@@ -367,14 +368,14 @@ fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, Str
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_review_rule(state: State<'_, AppState>, rule: ReviewRule) -> Result<(), String> {
     lock_store(&state)?.set_review_rule(&rule).map_err(map_err)?;
     state.sync.notify_local_write();
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_auto_launch_enabled(enabled: bool) -> Result<bool, String> {
     set_auto_launch(enabled)?;
     is_auto_launch_enabled()
@@ -402,12 +403,12 @@ fn set_minimize_to_tray(
 // Phase 2 Cloud Sync Commands
 // -----------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_sync_status(state: State<'_, AppState>) -> SyncStatusSnapshot {
     state.sync.status_snapshot()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_sync_config(
     state: State<'_, AppState>,
     sync_enabled: bool,
@@ -415,7 +416,7 @@ fn save_sync_config(
     device_name: String,
     master_token: Option<String>,
 ) -> Result<SyncStatusSnapshot, String> {
-    let clean_url = server_url.trim().trim_end_matches('/').to_string();
+    let clean_url = normalize_server_url(&server_url);
     let clean_device = if device_name.trim().is_empty() {
         default_device_name()
     } else {
@@ -436,7 +437,8 @@ fn save_sync_config(
     prefs.save(&state.data_dir)?;
 
     if url_changed {
-        let _ = lock_store(&state)?.reset_sync_cursors();
+        // A different server knows nothing about this library: push everything again.
+        lock_store(&state)?.prepare_full_resync().map_err(map_err)?;
     }
 
     let effective_token = credentials::load_master_token()?;
@@ -449,7 +451,7 @@ fn save_sync_config(
     Ok(snap)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_sync_token(state: State<'_, AppState>) -> Result<SyncStatusSnapshot, String> {
     credentials::delete_master_token()?;
     let mut prefs = DesktopPrefs::load(&state.data_dir);
@@ -467,14 +469,23 @@ fn clear_sync_token(state: State<'_, AppState>) -> Result<SyncStatusSnapshot, St
 
 #[tauri::command]
 async fn test_sync_connection(
+    state: State<'_, AppState>,
     server_url: String,
     master_token: Option<String>,
     device_name: Option<String>,
 ) -> Result<(), String> {
     let token = match master_token.filter(|s| !s.trim().is_empty()) {
         Some(t) => t,
-        None => credentials::load_master_token()?
-            .ok_or_else(|| "请先输入 MASTER_API_TOKEN".to_string())?,
+        None => {
+            // The stored token may only ever be sent to the server it was saved for; otherwise any
+            // script running in the webview could exfiltrate it to a URL of its choosing.
+            let saved_url = DesktopPrefs::load(&state.data_dir).server_url;
+            if saved_url.is_empty() || normalize_server_url(&server_url) != saved_url {
+                return Err("测试新的服务器地址时请重新输入 MASTER_API_TOKEN".to_string());
+            }
+            credentials::load_master_token()?
+                .ok_or_else(|| "请先输入 MASTER_API_TOKEN".to_string())?
+        }
     };
     let client = SyncClient::new(SyncClientConfig {
         server_url,
@@ -495,7 +506,7 @@ fn trigger_focus_sync(state: State<'_, AppState>) {
     state.sync.request_focus_sync();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reset_sync_cursors(state: State<'_, AppState>) -> Result<(), String> {
     lock_store(&state)?.reset_sync_cursors().map_err(map_err)?;
     state.sync.request_focus_sync();
@@ -506,30 +517,33 @@ fn reset_sync_cursors(state: State<'_, AppState>) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .register_uri_scheme_protocol("cooldog-media", |ctx, request| {
-            let app = ctx.app_handle();
-            let state = app.state::<AppState>();
+        // Asynchronous: a cache miss downloads from Cloud Run, which must never block the UI thread.
+        .register_asynchronous_uri_scheme_protocol("cooldog-media", |ctx, request, responder| {
+            let not_found = || Response::builder().status(404).body(Vec::new()).unwrap();
+            let Some(state) = ctx.app_handle().try_state::<AppState>() else {
+                responder.respond(not_found());
+                return;
+            };
+            let sync = Arc::clone(&state.sync);
             let uri = request.uri();
-            let path = uri.path().trim_start_matches('/');
+            let id = uri.path().trim_start_matches('/').to_string();
             let thumb = uri
                 .query()
                 .map(|q| q.contains("thumb=1") || q.contains("thumb=true"))
                 .unwrap_or(false);
 
-            let result = state.sync.get_or_fetch_attachment_bytes(path, thumb);
-
-            match result {
-                Ok((mime, bytes)) => Response::builder()
-                    .status(200)
-                    .header("Content-Type", mime)
-                    .header("Cache-Control", "public, max-age=31536000")
-                    .body(bytes)
-                    .unwrap(),
-                Err(_) => Response::builder()
-                    .status(404)
-                    .body(Vec::new())
-                    .unwrap(),
-            }
+            tauri::async_runtime::spawn_blocking(move || {
+                let response = match sync.get_or_fetch_attachment_bytes(&id, thumb) {
+                    Ok((mime, bytes)) => Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Cache-Control", "public, max-age=31536000")
+                        .body(bytes)
+                        .unwrap(),
+                    Err(_) => not_found(),
+                };
+                responder.respond(response);
+            });
         })
         .setup(|app| {
             let data_dir = app

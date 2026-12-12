@@ -101,6 +101,13 @@ impl OidcVerifier {
         if config.allow_unauthenticated_flush {
             return Ok(());
         }
+        // Fail closed: any Google account can mint a Google-signed ID token, so the signature alone
+        // proves nothing. Only the configured Cloud Scheduler service account may call flush.
+        let Some(expected_sa) = config.secrets.scheduler_service_account.as_deref() else {
+            return Err(ServerError::Internal(
+                "scheduler_service_account (SCHEDULER_SERVICE_ACCOUNT) is not configured; refusing /internal/flush".into(),
+            ));
+        };
 
         let token = extract_bearer(headers)?;
         let header = jsonwebtoken::decode_header(token)
@@ -132,14 +139,12 @@ impl OidcVerifier {
         let decoded = jsonwebtoken::decode::<GoogleOidcClaims>(token, &decoding_key, &validation)
             .map_err(|e| ServerError::Unauthorized(format!("OIDC JWT verification failed: {e}")))?;
 
-        if let Some(ref expected_sa) = config.secrets.scheduler_service_account {
-            let actual_email = decoded.claims.email.as_deref().unwrap_or("");
-            let verified = decoded.claims.email_verified.unwrap_or(false);
-            if !verified || !actual_email.eq_ignore_ascii_case(expected_sa) {
-                return Err(ServerError::Forbidden(format!(
-                    "OIDC principal '{actual_email}' is not authorized to invoke /internal/flush"
-                )));
-            }
+        let actual_email = decoded.claims.email.as_deref().unwrap_or("");
+        let verified = decoded.claims.email_verified.unwrap_or(false);
+        if !verified || !actual_email.eq_ignore_ascii_case(expected_sa) {
+            return Err(ServerError::Forbidden(format!(
+                "OIDC principal '{actual_email}' is not authorized to invoke /internal/flush"
+            )));
         }
 
         Ok(())
@@ -196,5 +201,49 @@ impl OidcVerifier {
         let mut guard = self.jwks_cache.write().await;
         *guard = Some((Instant::now(), map));
         Ok(pair)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{SecretBundle, StorageBackend};
+
+    fn config(scheduler_sa: Option<&str>) -> ServerConfig {
+        ServerConfig {
+            port: 0,
+            storage_backend: StorageBackend::Memory,
+            gcp_project_id: String::new(),
+            firestore_database: "(default)".into(),
+            drive_root_folder: "CoolDogFlomo".into(),
+            backup_retention_count: 1,
+            trash_retention_days: 30,
+            allow_unauthenticated_flush: false,
+            secrets: SecretBundle {
+                scheduler_service_account: scheduler_sa.map(String::from),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_auth_fails_closed_without_scheduler_service_account() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer any-google-signed-token".parse().unwrap(),
+        );
+        let err = OidcVerifier::new()
+            .verify_scheduler_request(&headers, &config(None))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServerError::Internal(_)));
+
+        // With the account configured, a non-JWT bearer is rejected before any network call.
+        let err = OidcVerifier::new()
+            .verify_scheduler_request(&headers, &config(Some("sa@p.iam.gserviceaccount.com")))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServerError::Unauthorized(_)));
     }
 }

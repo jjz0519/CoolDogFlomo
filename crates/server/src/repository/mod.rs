@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono_tz::Tz;
 use core_rs::time::{
-    format_local_datetime, next_ulid, now_utc_iso, parse_utc_iso, utc_to_local_year_month_str,
+    deterministic_ulid, format_local_datetime, next_ulid, now_utc_iso, parse_utc_iso,
+    utc_to_local_year_month_str,
 };
 use core_rs::{
     content_hash, parse_content, FlagUpdatedAt, MemoSource, PushItemResult, PushItemStatus,
@@ -74,6 +75,16 @@ pub struct PullPage<T> {
 pub struct MemoPushOutcome {
     pub result: PushItemResult,
     pub conflict_copy: Option<RemoteMemo>,
+    /// The server's current record when the mutation left the memo untouched
+    /// (tombstone protection), so the client can converge even if its pull skipped it.
+    pub server_memo: Option<RemoteMemo>,
+}
+
+/// Result of a tag/setting push; `server_record` is set when the server kept its newer value.
+#[derive(Debug, Clone)]
+pub struct EntityPushOutcome<T> {
+    pub result: PushItemResult,
+    pub server_record: Option<T>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,9 +103,15 @@ pub trait CloudRepository: Send + Sync {
         mutation: &PushMutation,
     ) -> ServerResult<MemoPushOutcome>;
 
-    async fn upsert_tag(&self, mutation: &PushMutation) -> ServerResult<PushItemResult>;
+    async fn upsert_tag(&self, mutation: &PushMutation)
+        -> ServerResult<EntityPushOutcome<RemoteTag>>;
 
-    async fn upsert_setting(&self, mutation: &PushMutation) -> ServerResult<PushItemResult>;
+    async fn upsert_setting(
+        &self,
+        mutation: &PushMutation,
+    ) -> ServerResult<EntityPushOutcome<RemoteSetting>>;
+
+    async fn get_memo(&self, id: &str) -> ServerResult<Option<CloudMemo>>;
 
     async fn pull_memos(
         &self,
@@ -234,6 +251,7 @@ pub fn compute_memo_transition(
                 if !client_content.trim().is_empty() {
                     let copy = build_conflict_copy(
                         device_name,
+                        mutation,
                         client_content,
                         "原卡片已彻底删除",
                         now_iso,
@@ -458,6 +476,7 @@ pub fn compute_memo_transition(
             // Content conflict! Keep server version, create conflict copy for client version.
             conflict_copy = Some(build_conflict_copy(
                 device_name,
+                mutation,
                 new_content,
                 "内容并发冲突",
                 now_iso,
@@ -580,14 +599,27 @@ pub fn compute_memo_transition(
     })
 }
 
+/// Build the conflict copy for a client edit that could not be applied.
+///
+/// The copy's ID and timestamps derive only from the mutation (device, memo, `local_seq`, content,
+/// client `updated_at`), so a retried push batch overwrites the same copy instead of adding another.
 pub fn build_conflict_copy(
     device_name: &str,
+    mutation: &PushMutation,
     client_content: &str,
     reason: &str,
     now_iso: &str,
     tz: Tz,
 ) -> CloudMemo {
-    let local_time = format_local_datetime(now_iso, tz).unwrap_or_else(|_| now_iso.to_string());
+    let edited_at = mutation
+        .payload
+        .get("updated_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_utc_iso(s).ok())
+        .or_else(|| parse_utc_iso(now_iso).ok())
+        .unwrap_or_else(chrono::Utc::now);
+    let edited_iso = core_rs::time::format_utc_iso(edited_at);
+    let local_time = format_local_datetime(&edited_iso, tz).unwrap_or_else(|_| edited_iso.clone());
     let dev = if device_name.trim().is_empty() {
         "未知设备"
     } else {
@@ -597,7 +629,13 @@ pub fn build_conflict_copy(
     let full_content = format!("{header}\n\n{client_content}");
     let hash = content_hash(&full_content);
     let parsed = parse_content(&full_content);
-    let id = next_ulid();
+    let seed = format!(
+        "{dev}\u{1f}{}\u{1f}{}\u{1f}{}",
+        mutation.entity_id,
+        mutation.local_seq,
+        content_hash(client_content)
+    );
+    let id = deterministic_ulid(edited_at.timestamp_millis().max(0) as u64, seed.as_bytes());
 
     CloudMemo {
         remote: RemoteMemo {
@@ -613,8 +651,8 @@ pub fn build_conflict_copy(
             review_excluded: false,
             flag_updated_at: FlagUpdatedAt::default(),
             last_reviewed_at: None,
-            created_at: now_iso.to_string(),
-            updated_at: now_iso.to_string(),
+            created_at: edited_iso.clone(),
+            updated_at: edited_iso,
             server_updated_at: now_iso.to_string(),
             deleted_at: None,
             purged_at: None,

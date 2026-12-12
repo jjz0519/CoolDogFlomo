@@ -25,7 +25,7 @@ impl From<CoreError> for FfiError {
         match err {
             CoreError::Database(e) => FfiError::Database { msg: e.to_string() },
             CoreError::NotFound(msg) => FfiError::NotFound { msg },
-            CoreError::InvalidArgument(msg) | CoreError::InvalidTimezone(msg) => {
+            CoreError::InvalidArgument(msg) => {
                 FfiError::InvalidArgument { msg }
             }
             other => FfiError::Internal {

@@ -592,7 +592,7 @@ impl CoolDogStore {
             }
         }
 
-        // Date filter in user timezone
+        // Date filter in the bucket timezone (Pacific/Auckland)
         if let Some(ref date) = query.date {
             let (start_utc, end_utc) = local_day_utc_bounds(date, tz)?;
             where_clauses.push("m.created_at >= ? AND m.created_at < ?".into());
@@ -1065,7 +1065,7 @@ impl CoolDogStore {
     }
 
     // -------------------------------------------------------------------------
-    // Stats & Heatmap (User Timezone)
+    // Stats & Heatmap (bucket timezone: Pacific/Auckland)
     // -------------------------------------------------------------------------
 
     pub fn get_overview_stats(&self) -> CoreResult<OverviewStats> {
@@ -1114,7 +1114,7 @@ impl CoolDogStore {
         })
     }
 
-    /// Return daily counts for the trailing `days` calendar days (inclusive of today) in the user's timezone.
+    /// Return daily counts for the trailing `days` calendar days (inclusive of today) in the bucket timezone.
     pub fn get_heatmap(&self, days: u32) -> CoreResult<Vec<HeatmapDay>> {
         let tz = BUCKET_TIMEZONE;
         let days = days.clamp(7, 366);
@@ -1160,7 +1160,7 @@ impl CoolDogStore {
         Ok(out)
     }
 
-    /// Return calendar heatmap & stats for ONLY the current calendar month in user timezone.
+    /// Return calendar heatmap & stats for ONLY the current calendar month in the bucket timezone.
     pub fn get_current_month_heatmap(&self) -> CoreResult<MonthStats> {
         let tz = BUCKET_TIMEZONE;
         let today = today_in_tz(tz);
@@ -1385,7 +1385,7 @@ impl CoolDogStore {
             }
         }
 
-        // Deterministic PRNG seeded by user-timezone today date
+        // Deterministic PRNG seeded by today's date in the bucket timezone
         let mut rng = DeterministicRng::from_seed_str(&format!("cooldog-review-{today_str}"));
         rng.shuffle(&mut on_this_day);
         rng.shuffle(&mut spaced);
@@ -1727,25 +1727,74 @@ impl CoolDogStore {
         Ok(paths)
     }
 
+    /// Load every active memo with its relations using a fixed number of queries
+    /// (instead of three per memo), so review and random walk stay fast on large libraries.
     fn load_active_review_candidates(&self) -> CoreResult<Vec<Memo>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, content, content_hash, annotation_of,
-                    is_pinned, is_starred, review_excluded, flag_updated_at,
-                    last_reviewed_at, created_at, updated_at, server_updated_at,
-                    deleted_at, purged_at, source
-             FROM memos
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MEMO_COLUMNS} FROM memos
              WHERE deleted_at IS NULL AND purged_at IS NULL
-             ORDER BY created_at DESC",
-        )?;
+             ORDER BY created_at DESC"
+        ))?;
         let rows = stmt.query_map([], row_to_memo_base)?;
+        let mut relations = load_memo_relations(&self.conn, true)?;
         let mut memos = Vec::new();
         for r in rows {
             let mut m = r?;
-            self.populate_memo_relations(&mut m)?;
+            if let Some(rel) = relations.remove(&m.id) {
+                m.tags = rel.tags;
+                m.referenced_ids = rel.referenced_ids;
+                m.attachment_ids = rel.attachment_ids;
+            }
             memos.push(m);
         }
         Ok(memos)
     }
+}
+
+pub(crate) const MEMO_COLUMNS: &str = "id, content, content_hash, annotation_of,
+    is_pinned, is_starred, review_excluded, flag_updated_at,
+    last_reviewed_at, created_at, updated_at, server_updated_at,
+    deleted_at, purged_at, source";
+
+#[derive(Default)]
+pub(crate) struct MemoRelations {
+    pub tags: Vec<String>,
+    pub referenced_ids: Vec<String>,
+    pub attachment_ids: Vec<String>,
+}
+
+/// Bulk-load tags, references and ordered attachment IDs keyed by memo ID
+/// (same ordering as `populate_memo_relations`).
+pub(crate) fn load_memo_relations(
+    conn: &Connection,
+    active_only: bool,
+) -> CoreResult<HashMap<String, MemoRelations>> {
+    let filter = if active_only {
+        "WHERE x.memo_id IN (SELECT id FROM memos WHERE deleted_at IS NULL AND purged_at IS NULL)"
+    } else {
+        ""
+    };
+    let mut out: HashMap<String, MemoRelations> = HashMap::new();
+
+    let queries = [
+        format!("SELECT x.memo_id, x.tag FROM memo_tags x {filter} ORDER BY x.memo_id, x.tag"),
+        format!("SELECT x.memo_id, x.target_id FROM memo_references x {filter} ORDER BY x.memo_id, x.rowid"),
+        format!("SELECT x.memo_id, x.attachment_id FROM memo_attachments x {filter} ORDER BY x.memo_id, x.sort_order"),
+    ];
+    for (kind, sql) in queries.iter().enumerate() {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (memo_id, value) = row?;
+            let rel = out.entry(memo_id).or_default();
+            match kind {
+                0 => rel.tags.push(value),
+                1 => rel.referenced_ids.push(value),
+                _ => rel.attachment_ids.push(value),
+            }
+        }
+    }
+    Ok(out)
 }
 
 // -----------------------------------------------------------------------------
@@ -1769,7 +1818,7 @@ fn count_non_ws_chars(content: &str) -> u64 {
     content.chars().filter(|c| !c.is_whitespace()).count() as u64
 }
 
-fn row_to_memo_base(row: &Row<'_>) -> rusqlite::Result<Memo> {
+pub(crate) fn row_to_memo_base(row: &Row<'_>) -> rusqlite::Result<Memo> {
     let flags_str: String = row.get(7)?;
     let flag_updated_at: FlagUpdatedAt = serde_json::from_str(&flags_str).unwrap_or_default();
     let source_str: String = row.get(14)?;
@@ -1867,7 +1916,7 @@ pub(crate) fn delete_fts_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str) -> Co
     Ok(())
 }
 
-fn enqueue_outbox_tx(
+pub(crate) fn enqueue_outbox_tx(
     tx: &rusqlite::Transaction<'_>,
     entity_type: &str,
     entity_id: &str,

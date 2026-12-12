@@ -1,5 +1,5 @@
 import type { JSONContent } from "@tiptap/core";
-import { marked } from "marked";
+import { Marked, type Tokens } from "marked";
 import type { MemoSummary } from "./api";
 import { parseContent } from "./syntax";
 
@@ -31,8 +31,9 @@ export function markdownToTiptapDoc(
   while (i < lines.length) {
     const line = lines[i];
 
-    // Skip blank lines between blocks
+    // Blank lines become empty paragraphs so they survive the round trip back to Markdown.
     if (line.trim() === "") {
+      blocks.push({ type: "paragraph" });
       i++;
       continue;
     }
@@ -115,8 +116,9 @@ export function markdownToTiptapDoc(
       continue;
     }
 
-    // 4. Ordered list (`1. item`)
+    // 4. Ordered list (`1. item`), keeping its start number
     if (/^\d+\.\s+/.test(line)) {
+      const start = parseInt(line, 10);
       const items: JSONContent[] = [];
       while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
         const text = lines[i].replace(/^\d+\.\s+/, "");
@@ -126,7 +128,11 @@ export function markdownToTiptapDoc(
         });
         i++;
       }
-      blocks.push({ type: "orderedList", content: items });
+      blocks.push({
+        type: "orderedList",
+        attrs: start !== 1 ? { start } : undefined,
+        content: items,
+      });
       continue;
     }
 
@@ -327,15 +333,39 @@ function parseInlineMarkdown(
 export function tiptapDocToMarkdown(doc: JSONContent): string {
   const blocks = doc.content ?? [];
   const out: string[] = [];
+  let prev: JSONContent | null = null;
 
   for (const node of blocks) {
     const serialized = serializeBlock(node);
-    if (serialized !== null) {
-      out.push(serialized);
+    if (serialized === null) continue;
+    if (prev && needsBlankLineBetween(prev, node)) {
+      out.push("");
     }
+    out.push(serialized);
+    prev = node;
   }
 
   return out.join("\n").replace(/\n+$/, "");
+}
+
+/** Blocks that swallow directly following text (list item / blockquote lazy continuation, extra table row). */
+const ABSORBING_BLOCKS = new Set(["bulletList", "orderedList", "table", "blockquote"]);
+
+function isEmptyParagraph(node: JSONContent): boolean {
+  return node.type === "paragraph" && (node.content ?? []).length === 0;
+}
+
+/**
+ * Whether two adjacent blocks need a blank line between them so Markdown renders them as separate
+ * blocks again. Fences, headings, quotes and lists interrupt the previous block on their own; plain
+ * text, table rows and an ordered list not starting at 1 do not.
+ */
+function needsBlankLineBetween(prev: JSONContent, next: JSONContent): boolean {
+  if (isEmptyParagraph(prev) || isEmptyParagraph(next)) return false;
+  const lateOrderedList = next.type === "orderedList" && Number(next.attrs?.start ?? 1) !== 1;
+  const absorbable = next.type === "paragraph" || next.type === "table" || lateOrderedList;
+  if (!absorbable) return false;
+  return ABSORBING_BLOCKS.has(prev.type ?? "") || (lateOrderedList && prev.type === "paragraph");
 }
 
 function serializeBlock(node: JSONContent): string | null {
@@ -475,6 +505,37 @@ function serializeInline(nodes: JSONContent[]): string {
   return out;
 }
 
+/** Only these link schemes are rendered as clickable; anything else (e.g. `javascript:`) is neutralized. */
+const SAFE_URL_SCHEMES = new Set(["http", "https", "mailto"]);
+
+function isSafeUrl(href: string): boolean {
+  const compact = href.replace(/[\u0000-\u0020]/g, "");
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact);
+  return !scheme || SAFE_URL_SCHEMES.has(scheme[1].toLowerCase());
+}
+
+/**
+ * Markdown renderer for the read-only card stream. Memo text also arrives from other devices, the
+ * Webhook and MCP clients, so raw HTML is displayed as text and unsafe link schemes are dropped:
+ * the result goes into `{@html}` inside a webview that can call privileged Tauri commands.
+ */
+const cardMarked = new Marked({
+  gfm: true,
+  breaks: true,
+  async: false,
+  renderer: {
+    html(token: Tokens.HTML | Tokens.Tag) {
+      const escaped = escapeHtml(token.text);
+      return token.block ? `<p>${escaped}</p>` : escaped;
+    },
+  },
+  walkTokens(token) {
+    if ((token.type === "link" || token.type === "image") && !isSafeUrl(token.href)) {
+      token.href = "#";
+    }
+  },
+});
+
 function escapeHtml(s: string): string {
   return s
     .replace(/&/g, "&amp;")
@@ -542,11 +603,7 @@ export function renderMemoCardHtml(
   }
 
   // Convert ==highlight== outside code spans/fences via safe placeholder pass
-  const htmlRaw = marked.parse(preprocessed, {
-    gfm: true,
-    breaks: true,
-    async: false,
-  }) as string;
+  const htmlRaw = cardMarked.parse(preprocessed) as string;
 
   // Replace ==text== in rendered HTML text nodes (outside <code>/<pre>)
   let html = htmlRaw.replace(

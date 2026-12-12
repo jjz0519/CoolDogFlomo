@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -12,6 +13,10 @@ use crate::sync::{
     SyncPullResponse, SyncPushResponse, SyncReport, SYNC_CURSOR_REWIND_SECS, SYNC_PULL_PAGE_LIMIT,
     SYNC_PUSH_BATCH_SIZE,
 };
+
+/// How many pending uploads to scan per round, so attachments that failed earlier in the cycle
+/// cannot starve the ones queued behind them.
+const PENDING_UPLOAD_SCAN_LIMIT: u32 = 200;
 
 #[derive(Debug, Clone)]
 pub struct SyncClientConfig {
@@ -156,29 +161,37 @@ impl SyncClient {
                 .await
                 .map_err(|e| CoreError::Sync(format!("解析推送响应失败: {e}")))?;
 
-            let conflicts = {
+            let ack = {
                 let guard = lock_store(store)?;
                 guard.ack_push_response(pushed_seq, &push_resp)?
             };
             report.pushed_mutations += batch_len;
-            report.conflict_copies_created += conflicts;
+            report.conflict_copies_created += ack.conflict_copies;
+            report.server_records_applied += ack.server_records_applied;
         }
 
-        // 2. Upload pending attachments (original + thumb)
+        // 2. Upload pending attachments (original + thumb). A failed upload is recorded and skipped
+        //    for the rest of this cycle, so it never blocks the pull below (images use their own queue).
+        let mut failed_ids: HashSet<String> = HashSet::new();
         for _ in 0..50 {
-            let pending = {
+            let pending: Vec<_> = {
                 let guard = lock_store(store)?;
-                guard.list_pending_attachment_uploads(10)?
-            };
+                guard.list_pending_attachment_uploads(PENDING_UPLOAD_SCAN_LIMIT)?
+            }
+            .into_iter()
+            .filter(|a| !failed_ids.contains(&a.id))
+            .take(10)
+            .collect();
             if pending.is_empty() {
                 break;
             }
-            let mut uploaded_any = false;
             for att in pending {
                 let Some(local_path) = att.local_path.as_deref() else {
+                    failed_ids.insert(att.id.clone());
                     continue;
                 };
                 let Ok(file_bytes) = fs::read(local_path) else {
+                    failed_ids.insert(att.id.clone());
                     continue;
                 };
                 let thumb_bytes = att
@@ -198,9 +211,18 @@ impl SyncClient {
                     drive_rel_path: att.drive_rel_path.clone(),
                     updated_at: att.updated_at.clone(),
                 };
-                let uploaded = self
+                let uploaded = match self
                     .upload_attachment_multipart(&meta, file_bytes, thumb_bytes)
-                    .await?;
+                    .await
+                {
+                    Ok(u) => u,
+                    Err(e) => {
+                        failed_ids.insert(att.id.clone());
+                        report.failed_uploads += 1;
+                        report.upload_error = Some(e.to_string());
+                        continue;
+                    }
+                };
 
                 if let (Some(fid), Some(tid)) =
                     (uploaded.drive_file_id.as_deref(), uploaded.thumb_drive_file_id.as_deref())
@@ -213,11 +235,11 @@ impl SyncClient {
                         Some(&uploaded.server_updated_at),
                     )?;
                     report.uploaded_attachments += 1;
-                    uploaded_any = true;
+                } else {
+                    // The server refused to store it (e.g. memo purged / image removed meanwhile);
+                    // the pull below brings the deleted attachment record.
+                    failed_ids.insert(att.id.clone());
                 }
-            }
-            if !uploaded_any {
-                break;
             }
         }
 

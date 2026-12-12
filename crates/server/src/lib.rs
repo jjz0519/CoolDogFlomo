@@ -14,7 +14,7 @@ use crate::config::{ServerConfig, StorageBackend};
 use crate::drive::google::GoogleDriveStorage;
 use crate::drive::memory::MemoryDriveStorage;
 use crate::drive::DriveStorage;
-use crate::error::ServerResult;
+use crate::error::{ServerError, ServerResult};
 use crate::gcp_auth::GcpAccessTokenProvider;
 use crate::repository::firestore::FirestoreRepository;
 use crate::repository::memory::MemoryRepository;
@@ -38,18 +38,18 @@ pub fn build_app_state(config: ServerConfig) -> ServerResult<AppState> {
                     &config.firestore_database,
                     token_provider,
                 )?;
-                let drive: Arc<dyn DriveStorage> = if config.has_drive_credentials() {
-                    Arc::new(GoogleDriveStorage::new(
-                        config.secrets.drive_client_id.clone(),
-                        config.secrets.drive_client_secret.clone(),
-                        config.secrets.drive_refresh_token.clone(),
-                    )?)
-                } else {
-                    tracing::warn!(
-                        "Drive OAuth2 credentials not configured; falling back to in-memory DriveStorage"
-                    );
-                    Arc::new(MemoryDriveStorage::new())
-                };
+                // No silent in-memory fallback here: uploads would "succeed" and vanish when the
+                // instance is recycled.
+                if !config.has_drive_credentials() {
+                    return Err(ServerError::Internal(
+                        "Google Drive OAuth2 credentials (drive_client_id / drive_client_secret / drive_refresh_token) are required when STORAGE_BACKEND=firestore".into(),
+                    ));
+                }
+                let drive: Arc<dyn DriveStorage> = Arc::new(GoogleDriveStorage::new(
+                    config.secrets.drive_client_id.clone(),
+                    config.secrets.drive_client_secret.clone(),
+                    config.secrets.drive_refresh_token.clone(),
+                )?);
                 (Arc::new(fs), drive)
             }
         };

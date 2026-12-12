@@ -20,9 +20,6 @@ pub enum CoreError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
-    #[error("invalid timezone: {0}")]
-    InvalidTimezone(String),
-
     #[error("sync error: {0}")]
     Sync(String),
 }

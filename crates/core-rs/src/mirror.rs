@@ -12,7 +12,7 @@ use crate::time::format_local_datetime;
 /// Follows DESIGN.md sections 2.3 and 3.3.3:
 /// - Header: `# YYYY-MM`
 /// - Memos sorted descending by `created_at` (then `id` descending)
-/// - Section header: `## YYYY-MM-DD HH:MM:SS <!-- id:<ULID> -->` (timestamp in user's `tz`)
+/// - Section header: `## YYYY-MM-DD HH:MM:SS <!-- id:<ULID> -->` (timestamp in the bucket timezone `tz`)
 /// - Raw Markdown content preserved verbatim; optional HTML comment summaries appended for `@memo:<ULID>` refs
 /// - Attachment links use `../../{attachment.drive_rel_path}` from attachment metadata (never hardcoded from memo date)
 /// - Memos separated by `---`

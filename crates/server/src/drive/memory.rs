@@ -147,6 +147,19 @@ impl DriveStorage for MemoryDriveStorage {
         Ok(id)
     }
 
+    async fn find_file_in_folder(
+        &self,
+        folder_id: &str,
+        file_name: &str,
+    ) -> ServerResult<Option<String>> {
+        let guard = self.state.read().await;
+        Ok(guard
+            .files
+            .values()
+            .find(|f| f.folder_id == folder_id && f.name == file_name)
+            .map(|f| f.id.clone()))
+    }
+
     async fn download_file(&self, file_id: &str) -> ServerResult<(String, Vec<u8>)> {
         let guard = self.state.read().await;
         let f = guard

@@ -158,7 +158,7 @@ pub struct ListMemosQuery {
     /// Multi-tag AND filter (matches memos containing ALL specified tags).
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Local calendar date filter `YYYY-MM-DD` (in user timezone).
+    /// Local calendar date filter `YYYY-MM-DD` (in the bucket timezone, Pacific/Auckland).
     pub date: Option<String>,
     /// Optional start local date `YYYY-MM-DD` (inclusive).
     pub date_from: Option<String>,
@@ -195,7 +195,7 @@ pub struct OverviewStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeatmapDay {
-    /// Local calendar date `YYYY-MM-DD` in user timezone.
+    /// Local calendar date `YYYY-MM-DD` in the bucket timezone (Pacific/Auckland).
     pub date: String,
     pub count: u32,
     /// Color level: 0 (0), 1 (1-2), 2 (3-5), 3 (6+).

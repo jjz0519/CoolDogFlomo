@@ -74,6 +74,46 @@ describe("bidirectional Markdown <-> Tiptap serializer", () => {
     expect(out).toBe(src);
   });
 
+  it("keeps blank lines and ordered list start numbers through a round trip", () => {
+    const src = ["段落一", "", "段落二", "", "", "3. 第三步", "4. 第四步"].join("\n");
+    expect(tiptapDocToMarkdown(markdownToTiptapDoc(src))).toBe(src);
+  });
+
+  it("separates text typed after a list, table or quote so it is not swallowed", () => {
+    const table = {
+      type: "table",
+      content: [
+        { type: "tableRow", content: [{ type: "tableHeader", content: [{ type: "paragraph", content: [{ type: "text", text: "h" }] }] }] },
+        { type: "tableRow", content: [{ type: "tableCell", content: [{ type: "paragraph", content: [{ type: "text", text: "1" }] }] }] },
+      ],
+    };
+    const para = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
+    const list = {
+      type: "bulletList",
+      content: [{ type: "listItem", content: [para("项")] }],
+    };
+    const md = tiptapDocToMarkdown({ type: "doc", content: [list, para("列表后"), table, para("表格后")] });
+    expect(md).toBe(["- 项", "", "列表后", "| h |", "| --- |", "| 1 |", "", "表格后"].join("\n"));
+
+    const html = renderMemoCardHtml(md);
+    expect(html).toContain("<li>项</li>");
+    expect(html).toContain("<p>列表后</p>");
+    expect(html).not.toContain("<td>表格后</td>");
+    // Stable on a second round trip.
+    expect(tiptapDocToMarkdown(markdownToTiptapDoc(md))).toBe(md);
+  });
+
+  it("shows raw HTML as text and neutralizes unsafe link schemes", () => {
+    const html = renderMemoCardHtml(
+      '<img src=x onerror="alert(1)"> 和 <script>alert(2)</script>\n\n[点我](javascript:alert(3)) [官网](https://example.com)'
+    );
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<script");
+    expect(html).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
+    expect(html).not.toContain("javascript:");
+    expect(html).toContain('href="https://example.com"');
+  });
+
   it("renders tags, memo refs, and highlight in card HTML while skipping code", () => {
     const html = renderMemoCardHtml(
       "==重点== #工作/A `@memo:01ARZ3NDEKTSV4RRFFQ69G5FAV` @memo:01ARZ3NDEKTSV4RRFFQ69G5FAV",

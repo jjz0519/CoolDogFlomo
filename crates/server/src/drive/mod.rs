@@ -36,6 +36,14 @@ pub trait DriveStorage: Send + Sync {
         bytes: Vec<u8>,
     ) -> ServerResult<String>;
 
+    /// Find a non-trashed file named `file_name` directly inside `folder_id` (used to reuse a file
+    /// from an earlier, partially failed upload instead of creating a same-named duplicate).
+    async fn find_file_in_folder(
+        &self,
+        folder_id: &str,
+        file_name: &str,
+    ) -> ServerResult<Option<String>>;
+
     /// Download raw file bytes from Google Drive by `file_id`.
     async fn download_file(&self, file_id: &str) -> ServerResult<(String, Vec<u8>)>;
 

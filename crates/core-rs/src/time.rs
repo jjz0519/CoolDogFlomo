@@ -10,17 +10,6 @@ use crate::error::{CoreError, CoreResult};
 pub const BUCKET_TIMEZONE_NAME: &str = "Pacific/Auckland";
 pub const BUCKET_TIMEZONE: Tz = chrono_tz::Pacific::Auckland;
 
-/// Detect the OS system IANA timezone (e.g., "Pacific/Auckland", "Asia/Shanghai") for UI display,
-/// falling back to `BUCKET_TIMEZONE_NAME` if unavailable or unrecognized.
-pub fn detect_system_timezone() -> String {
-    if let Ok(name) = iana_time_zone::get_timezone() {
-        if name.parse::<Tz>().is_ok() {
-            return name;
-        }
-    }
-    BUCKET_TIMEZONE_NAME.to_string()
-}
-
 /// Number of calendar days in `(year, month)` where `month` is 1..=12.
 pub fn days_in_month(year: i32, month: u32) -> u32 {
     let next = if month == 12 {
@@ -45,6 +34,16 @@ pub fn next_ulid() -> String {
     }
 }
 
+/// Build a ULID whose time part is `timestamp_ms` and whose random part is derived from `seed`,
+/// so the same inputs always yield the same ID (used to make server-side conflict copies idempotent).
+pub fn deterministic_ulid(timestamp_ms: u64, seed: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(seed);
+    let mut random = [0u8; 16];
+    random.copy_from_slice(&digest[..16]);
+    Ulid::from_parts(timestamp_ms, u128::from_be_bytes(random)).to_string()
+}
+
 /// Current UTC timestamp formatted in RFC 3339 with millisecond precision (lexicographically sortable).
 pub fn now_utc_iso() -> String {
     format_utc_iso(Utc::now())
@@ -60,19 +59,13 @@ pub fn parse_utc_iso(s: &str) -> CoreResult<DateTime<Utc>> {
         .map_err(|e| CoreError::InvalidArgument(format!("invalid timestamp '{s}': {e}")))
 }
 
-pub fn parse_timezone(tz_name: &str) -> CoreResult<Tz> {
-    tz_name
-        .parse::<Tz>()
-        .map_err(|_| CoreError::InvalidTimezone(tz_name.to_string()))
-}
-
-/// Convert a UTC timestamp string into a YYYY-MM-DD date string in the user's timezone.
+/// Convert a UTC timestamp string into a local calendar date in `tz`.
 pub fn utc_to_local_date(utc_iso: &str, tz: Tz) -> CoreResult<NaiveDate> {
     let dt = parse_utc_iso(utc_iso)?;
     Ok(dt.with_timezone(&tz).date_naive())
 }
 
-/// Convert a UTC timestamp string into a YYYY-MM string in the user's timezone.
+/// Convert a UTC timestamp string into a `(year, month)` pair in `tz`.
 pub fn utc_to_local_year_month(utc_iso: &str, tz: Tz) -> CoreResult<(i32, u32)> {
     let d = utc_to_local_date(utc_iso, tz)?;
     Ok((
@@ -81,13 +74,13 @@ pub fn utc_to_local_year_month(utc_iso: &str, tz: Tz) -> CoreResult<(i32, u32)> 
     ))
 }
 
-/// Convert a UTC timestamp string into a `YYYY-MM` bucket key in the user's timezone.
+/// Convert a UTC timestamp string into a `YYYY-MM` bucket key in `tz`.
 pub fn utc_to_local_year_month_str(utc_iso: &str, tz: Tz) -> CoreResult<String> {
     let (y, m) = utc_to_local_year_month(utc_iso, tz)?;
     Ok(format!("{y:04}-{m:02}"))
 }
 
-/// Format a UTC timestamp string as `YYYY-MM-DD HH:MM:SS` in the user's timezone.
+/// Format a UTC timestamp string as `YYYY-MM-DD HH:MM:SS` in `tz`.
 pub fn format_local_datetime(utc_iso: &str, tz: Tz) -> CoreResult<String> {
     let dt = parse_utc_iso(utc_iso)?;
     Ok(dt.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S").to_string())
@@ -159,12 +152,12 @@ pub fn local_day_utc_bounds(date_str: &str, tz: Tz) -> CoreResult<(String, Strin
     Ok((format_utc_iso(start_utc), format_utc_iso(end_utc)))
 }
 
-/// Return today's date in user timezone.
+/// Return today's date in `tz`.
 pub fn today_in_tz(tz: Tz) -> NaiveDate {
     Utc::now().with_timezone(&tz).date_naive()
 }
 
-/// Return the UTC start of today (00:00:00 in user timezone).
+/// Return the UTC start of today (00:00:00 in `tz`).
 pub fn today_start_utc(tz: Tz) -> DateTime<Utc> {
     let today = today_in_tz(tz);
     let naive = today.and_hms_opt(0, 0, 0).unwrap();

@@ -45,6 +45,7 @@ fn outbox_local_seq_watermark_preserves_inflight_edits() {
             conflict_copy_id: None,
         }],
         conflict_copies: vec![],
+        ..Default::default()
     };
     store.ack_push_response(pushed_seq, &ack_resp).unwrap();
 
@@ -194,4 +195,179 @@ fn monthly_markdown_mirror_format_and_cross_month_attachment_path() {
     // Must use attachment.drive_rel_path (2027/01), NOT memo's created_at month (2026/12)!
     assert!(md.contains(&format!("![img](../../Attachments/2027/01/{att_id}.webp)")));
     assert!(md.contains("\n---\n\n## 2026-12-12 10:57:00 <!-- id:01JFMEMO000000000000000001 -->\n"));
+}
+
+fn sample_png() -> Vec<u8> {
+    use image::{ImageBuffer, Rgba};
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_fn(64, 48, |x, y| Rgba([(x * 3) as u8, (y * 5) as u8, 90, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// Simulate the server accepting every pending outbox entry.
+fn ack_all(store: &CoolDogStore) {
+    while let Some((_, seq)) = store.build_push_batch("Win-A", None).unwrap() {
+        store.ack_push_response(seq, &SyncPushResponse::default()).unwrap();
+    }
+}
+
+fn remote_tombstone(id: &str) -> RemoteMemo {
+    RemoteMemo {
+        id: id.to_string(),
+        content: String::new(),
+        content_hash: String::new(),
+        tags: vec![],
+        referenced_ids: vec![],
+        annotation_of: None,
+        attachment_ids: vec![],
+        is_pinned: false,
+        is_starred: false,
+        review_excluded: false,
+        flag_updated_at: FlagUpdatedAt::default(),
+        last_reviewed_at: None,
+        created_at: "2026-12-01T00:00:00.000Z".into(),
+        updated_at: "2026-12-12T09:00:00.000Z".into(),
+        server_updated_at: "2026-12-12T09:00:00.000Z".into(),
+        deleted_at: Some("2026-12-12T09:00:00.000Z".into()),
+        purged_at: Some("2026-12-12T09:00:00.000Z".into()),
+        source: MemoSource::Manual,
+    }
+}
+
+#[test]
+fn trashed_memo_keeps_unuploaded_attachment_until_purged() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+    let att = store.stage_attachment(&sample_png()).unwrap();
+    let memo = store
+        .create_memo(CreateMemoInput {
+            content: "带图卡片 #trash".into(),
+            attachment_ids: vec![att.id.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    let local = att.local_path.clone().unwrap();
+    // Not uploadable until the memo that attaches it has been pushed.
+    assert!(store.list_pending_attachment_uploads(10).unwrap().is_empty());
+
+    // Moving to the trash must neither delete the local image nor cancel its upload.
+    store.soft_delete_memo(&memo.memo.id).unwrap();
+    ack_all(&store);
+    let pending = store.list_pending_attachment_uploads(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(std::path::Path::new(&local).exists());
+
+    // After restoring, the image is still there and still queued.
+    store.restore_memo(&memo.memo.id).unwrap();
+    ack_all(&store);
+    assert_eq!(store.list_pending_attachment_uploads(10).unwrap().len(), 1);
+    assert!(store.read_attachment_bytes(&att.id, false).is_ok());
+
+    // Only purging abandons the upload.
+    store.purge_memo(&memo.memo.id).unwrap();
+    assert!(store.list_pending_attachment_uploads(10).unwrap().is_empty());
+    assert!(!std::path::Path::new(&local).exists());
+}
+
+#[test]
+fn push_ack_applies_untouched_server_records_unless_edited_again() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+    let a = store
+        .create_memo(CreateMemoInput { content: "另一端已彻底删除".into(), ..Default::default() })
+        .unwrap()
+        .memo
+        .id;
+    let b = store
+        .create_memo(CreateMemoInput { content: "推送期间又被编辑".into(), ..Default::default() })
+        .unwrap()
+        .memo
+        .id;
+    let (_, pushed_seq) = store.build_push_batch("Win-B", None).unwrap().unwrap();
+    // Edit `b` while the push is in flight.
+    store.toggle_star(&b).unwrap();
+
+    let ignored = |id: &str| PushItemResult {
+        local_seq: pushed_seq,
+        entity_type: "memos".into(),
+        entity_id: id.to_string(),
+        status: PushItemStatus::IgnoredTombstone,
+        server_updated_at: Some("2026-12-12T09:00:00.000Z".into()),
+        conflict_copy_id: None,
+    };
+    let resp = SyncPushResponse {
+        results: vec![ignored(&a), ignored(&b)],
+        server_memos: vec![remote_tombstone(&a), remote_tombstone(&b)],
+        ..Default::default()
+    };
+    let ack = store.ack_push_response(pushed_seq, &resp).unwrap();
+
+    assert_eq!(ack.server_records_applied, 1);
+    assert!(store.get_memo(&a).unwrap().memo.purged_at.is_some());
+    // `b` has a newer pending edit: the next push resolves it against the tombstone.
+    assert!(store.get_memo(&b).unwrap().memo.purged_at.is_none());
+    assert_eq!(store.count_pending_outbox().unwrap(), 1);
+}
+
+#[test]
+fn full_resync_rebuilds_outbox_from_local_state() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+    let att = store.stage_attachment(&sample_png()).unwrap();
+    let active = store
+        .create_memo(CreateMemoInput {
+            content: "保留的卡片 #迁移".into(),
+            attachment_ids: vec![att.id.clone()],
+            created_at: Some("2026-11-02T03:04:05.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .memo
+        .id;
+    let purged = store
+        .create_memo(CreateMemoInput { content: "已删除".into(), ..Default::default() })
+        .unwrap()
+        .memo
+        .id;
+    store.purge_memo(&purged).unwrap();
+    store.toggle_tag_pin("迁移").unwrap();
+    store.set_setting("review.daily_count", &serde_json::json!(8)).unwrap();
+    store
+        .mark_attachment_uploaded(&att.id, "old-fid", "old-tid", Some("2026-12-01T00:00:00.000Z"))
+        .unwrap();
+    ack_all(&store);
+    assert!(store.list_pending_attachment_uploads(10).unwrap().is_empty());
+
+    let enqueued = store.prepare_full_resync().unwrap();
+    assert_eq!(enqueued, 4);
+
+    let outbox = store.list_outbox(100).unwrap();
+    let find = |id: &str| outbox.iter().find(|e| e.entity_id == id).unwrap();
+    let create = find(&active);
+    assert_eq!(create.op_type, "create");
+    let payload: serde_json::Value = serde_json::from_str(&create.payload_json).unwrap();
+    assert_eq!(payload["created_at"], "2026-11-02T03:04:05.000Z");
+    assert_eq!(payload["add_attachment_ids"], serde_json::json!([att.id.clone()]));
+    assert_eq!(find(&purged).op_type, "purge");
+    assert_eq!(find("迁移").entity_type, "tags");
+    assert_eq!(find("review.daily_count").entity_type, "settings");
+
+    // Uploaded images with a local copy are re-uploaded to the new server (after their memo is
+    // pushed); cursors start over.
+    assert!(store.get_attachment(&att.id).unwrap().drive_file_id.is_none());
+    ack_all(&store);
+    assert_eq!(store.list_pending_attachment_uploads(10).unwrap().len(), 1);
+    assert_eq!(store.get_sync_cursors(0).unwrap(), SyncCursors::default());
+}
+
+#[test]
+fn deterministic_ulid_is_stable_per_seed() {
+    use core_rs::time::deterministic_ulid;
+    let a = deterministic_ulid(1_765_500_000_000, b"device|memo|7");
+    assert_eq!(a, deterministic_ulid(1_765_500_000_000, b"device|memo|7"));
+    assert_ne!(a, deterministic_ulid(1_765_500_000_000, b"device|memo|8"));
+    assert_eq!(a.len(), 26);
+    assert!(core_rs::parse_content(&format!("@memo:{a}")).referenced_ids == vec![a.clone()]);
 }

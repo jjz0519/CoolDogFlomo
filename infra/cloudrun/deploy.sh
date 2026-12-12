@@ -13,7 +13,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 IMAGE="gcr.io/${PROJECT_ID}/${SERVICE_NAME}:latest"
 
 echo "==> [1/3] Building image via Cloud Build: ${IMAGE}"
-(cd "$REPO_ROOT" && gcloud builds submit --project "$PROJECT_ID" --tag "$IMAGE" --file infra/cloudrun/Dockerfile .)
+(cd "$REPO_ROOT" && gcloud builds submit --project "$PROJECT_ID" --config infra/cloudrun/cloudbuild.yaml --substitutions "_IMAGE=${IMAGE}" .)
 
 echo "==> [2/3] Deploying Cloud Run service: ${SERVICE_NAME}"
 gcloud run deploy "$SERVICE_NAME" \
