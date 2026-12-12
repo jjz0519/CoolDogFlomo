@@ -84,7 +84,8 @@ select {
 /* Tiptap editor content styles */
 .ProseMirror {
   outline: none;
-  min-height: 76px;
+  min-height: 100%;
+  padding-bottom: 28px;
   font-size: 14px;
   line-height: 1.7;
   color: var(--text-primary);

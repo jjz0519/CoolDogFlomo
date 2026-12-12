@@ -604,6 +604,8 @@
   }
 
   .topbar {
+    position: relative;
+    z-index: 50;
     height: 54px;
     flex-shrink: 0;
     padding: 0 24px;
@@ -737,14 +739,14 @@
   .popover-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 40;
+    z-index: 60;
   }
 
   .filter-popover {
     position: absolute;
     top: 36px;
     right: 0;
-    z-index: 41;
+    z-index: 61;
     width: 220px;
     background: #fff;
     border-radius: 10px;

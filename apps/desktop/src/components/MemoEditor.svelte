@@ -30,6 +30,7 @@
     Trash2,
     Rows3,
     Columns3,
+    CornerDownLeft,
   } from "lucide-svelte";
 
   import {
@@ -45,6 +46,7 @@
     SingleLineTableHeader,
     SyntaxHighlightExtension,
     TableSingleLineGuard,
+    TrailingParagraphExtension,
   } from "../lib/tiptap-extensions";
 
   interface Props {
@@ -83,6 +85,16 @@
   let isDragOver = $state(false);
   let showFormatBar = $state(false);
   let isInTable = $state(false);
+
+  // Resizable editor height state
+  let editorHeight = $state(120);
+  let isResizing = $state(false);
+  let resizeStartY = 0;
+  let resizeStartHeight = 120;
+
+  $effect(() => {
+    editorHeight = compact ? 88 : 120;
+  });
 
   // Active formatting flags
   let activeBold = $state(false);
@@ -152,6 +164,7 @@
         SingleLineTableCell,
         SingleLineTableHeader,
         TableSingleLineGuard,
+        TrailingParagraphExtension,
         SyntaxHighlightExtension,
       ],
       content: markdownToTiptapDoc(initialContent),
@@ -226,6 +239,7 @@
   });
 
   onDestroy(() => {
+    stopResize();
     editor?.destroy();
   });
 
@@ -366,14 +380,77 @@
     if (sourceMode) {
       rawMarkdown +=
         (rawMarkdown && !rawMarkdown.endsWith("\n") ? "\n" : "") +
-        "| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n";
+        "| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n\n";
       return;
+    }
+    if (editorHeight < 196) {
+      editorHeight = 196;
     }
     editor
       ?.chain()
       .focus()
       .insertTable({ rows: 2, cols: 3, withHeaderRow: true })
       .run();
+  }
+
+  function exitTableToBelow() {
+    if (!editor) return;
+    const { state } = editor;
+    const lastNode = state.doc.lastChild;
+    if (lastNode && (lastNode.type.name === "table" || lastNode.type.name === "codeBlock")) {
+      const endPos = state.doc.content.size;
+      editor
+        .chain()
+        .focus()
+        .insertContentAt(endPos, { type: "paragraph" })
+        .focus("end")
+        .run();
+    } else {
+      editor.commands.focus("end");
+    }
+  }
+
+  function handleEditorSurfaceMouseDown(e: MouseEvent) {
+    if (!editor || sourceMode) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    // If clicking directly on the empty container or below the last block in ProseMirror,
+    // place cursor at the trailing paragraph so users can always type after tables/code blocks.
+    const pm = editorEl?.querySelector(".ProseMirror");
+    if (!pm) return;
+    const lastChild = pm.lastElementChild;
+    const clickedEmptyWrapper = target === editorEl || target === pm;
+    const clickedBelowLastBlock =
+      lastChild !== null && e.clientY > lastChild.getBoundingClientRect().bottom;
+    if (clickedEmptyWrapper || clickedBelowLastBlock) {
+      e.preventDefault();
+      exitTableToBelow();
+    }
+  }
+
+  function startResize(e: PointerEvent) {
+    e.preventDefault();
+    isResizing = true;
+    resizeStartY = e.clientY;
+    resizeStartHeight = editorHeight;
+    window.addEventListener("pointermove", onResizeMove);
+    window.addEventListener("pointerup", stopResize);
+  }
+
+  function onResizeMove(e: PointerEvent) {
+    if (!isResizing) return;
+    const delta = e.clientY - resizeStartY;
+    editorHeight = Math.max(80, Math.min(620, Math.round(resizeStartHeight + delta)));
+  }
+
+  function stopResize() {
+    isResizing = false;
+    window.removeEventListener("pointermove", onResizeMove);
+    window.removeEventListener("pointerup", stopResize);
+  }
+
+  function resetResizeHeight() {
+    editorHeight = compact ? 88 : 120;
   }
 
   function triggerHash() {
@@ -548,21 +625,44 @@
       <button type="button" class="danger" title="删除整表" onclick={() => editor?.chain().focus().deleteTable().run()}>
         <Trash2 size={13} /> 删表
       </button>
+      <span class="bar-sep"></span>
+      <button type="button" title="跳到表格下方继续输入" onclick={exitTableToBelow}>
+        <CornerDownLeft size={13} /> 表后输入
+      </button>
     </div>
   {/if}
 
-  <!-- Editor surface -->
-  <div class="editor-body" class:hidden={sourceMode} bind:this={editorEl}></div>
+  <!-- Resizable editor surface -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="editor-body"
+    class:hidden={sourceMode}
+    style="height: {editorHeight}px"
+    bind:this={editorEl}
+    onmousedown={handleEditorSurfaceMouseDown}
+  ></div>
 
   {#if sourceMode}
     <textarea
       class="source-textarea"
+      style="height: {editorHeight}px"
       bind:value={rawMarkdown}
       {placeholder}
-      rows={compact ? 3 : 5}
       onkeydown={handleSourceKeydown}
     ></textarea>
   {/if}
+
+  <!-- Vertical height drag-resize handle -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="resize-handle"
+    class:resizing={isResizing}
+    title="上下拖拽调节输入框高度（双击重置）"
+    onpointerdown={startResize}
+    ondblclick={resetResizeHeight}
+  >
+    <span class="resize-grip"></span>
+  </div>
 
   <!-- Autocomplete Popup (`#` Tag or `@` Memo Ref) -->
   {#if popupKind === "tag" && tagSuggestions.length > 0}
@@ -800,6 +900,12 @@
     padding: 10px 12px 8px;
   }
 
+  .editor-body {
+    overflow-y: auto;
+    padding-right: 4px;
+    cursor: text;
+  }
+
   .editor-body.hidden {
     display: none;
   }
@@ -808,14 +914,39 @@
     width: 100%;
     border: none;
     outline: none;
-    resize: vertical;
+    resize: none;
     font-family: var(--font-mono);
     font-size: 13px;
     line-height: 1.65;
     background: #fafbfc;
     border-radius: 6px;
     padding: 8px 10px;
-    min-height: 82px;
+    overflow-y: auto;
+  }
+
+  .resize-handle {
+    height: 10px;
+    margin: 4px -4px -2px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: ns-resize;
+    user-select: none;
+    touch-action: none;
+  }
+
+  .resize-grip {
+    width: 34px;
+    height: 3px;
+    border-radius: 99px;
+    background: #e1e5e9;
+    transition: background 0.14s ease, width 0.14s ease;
+  }
+
+  .resize-handle:hover .resize-grip,
+  .resize-handle.resizing .resize-grip {
+    width: 52px;
+    background: var(--accent);
   }
 
   .table-floating-bar {
