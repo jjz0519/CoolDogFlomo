@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use core_rs::{
     parse_content, rewrite_tag_in_content, CoolDogStore, CreateMemoInput, ListMemosQuery,
-    MemoViewFilter, ReviewRule, UpdateMemoInput,
+    MemoSortOrder, MemoSource, MemoViewFilter, ReviewRule, UpdateMemoInput,
 };
 use image::{ImageBuffer, Rgba};
 use serde::Deserialize;
@@ -433,5 +433,191 @@ fn daily_review_same_day_stability_and_random_walk() {
         .random_walk_next(&visited, current.as_deref())
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn memo_sorting_source_filtering_and_v1_migration() {
+    let dir = TempDir::new().unwrap();
+
+    // Simulate an existing v1 database without `source` column
+    {
+        let db_path = dir.path().join("cooldog.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE memos (
+                id TEXT PRIMARY KEY,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                annotation_of TEXT,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                is_starred INTEGER NOT NULL DEFAULT 0,
+                review_excluded INTEGER NOT NULL DEFAULT 0,
+                flag_updated_at TEXT NOT NULL DEFAULT '{}',
+                last_reviewed_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                server_updated_at TEXT,
+                deleted_at TEXT,
+                purged_at TEXT
+            );
+            INSERT INTO memos (
+                id, content, content_hash, created_at, updated_at
+            ) VALUES (
+                '01LEGACY000000000000000001',
+                '旧版本存量卡片',
+                'legacyhash',
+                '2026-01-01T00:00:00.000Z',
+                '2026-01-01T00:00:00.000Z'
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Re-open with CoolDogStore -> should auto-migrate and default legacy rows to `manual`
+    let store = CoolDogStore::open(dir.path()).unwrap();
+    let legacy = store.get_memo("01LEGACY000000000000000001").unwrap();
+    assert_eq!(legacy.memo.source, MemoSource::Manual);
+
+    // Create memos with distinct sources and created_at timestamps
+    let m_ai = store
+        .create_memo(CreateMemoInput {
+            content: "AI 生成卡片".into(),
+            source: MemoSource::Ai,
+            created_at: Some("2026-02-01T00:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let m_api = store
+        .create_memo(CreateMemoInput {
+            content: "API 写入卡片".into(),
+            source: MemoSource::Api,
+            created_at: Some("2026-03-01T00:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let m_excerpt = store
+        .create_memo(CreateMemoInput {
+            content: "摘录卡片".into(),
+            source: MemoSource::Excerpt,
+            created_at: Some("2026-04-01T00:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Update `m_ai` so its updated_at becomes the newest
+    store
+        .update_memo(
+            &m_ai.memo.id,
+            UpdateMemoInput {
+                content: Some("AI 生成卡片（已编辑）".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1. CreatedDesc (default)
+    let created_desc: Vec<String> = store
+        .list_memos(&ListMemosQuery {
+            sort: MemoSortOrder::CreatedDesc,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|d| d.memo.id)
+        .collect();
+    assert_eq!(
+        created_desc,
+        vec![
+            m_excerpt.memo.id.clone(),
+            m_api.memo.id.clone(),
+            m_ai.memo.id.clone(),
+            legacy.memo.id.clone(),
+        ]
+    );
+
+    // 2. CreatedAsc
+    let created_asc: Vec<String> = store
+        .list_memos(&ListMemosQuery {
+            sort: MemoSortOrder::CreatedAsc,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|d| d.memo.id)
+        .collect();
+    assert_eq!(
+        created_asc,
+        vec![
+            legacy.memo.id.clone(),
+            m_ai.memo.id.clone(),
+            m_api.memo.id.clone(),
+            m_excerpt.memo.id.clone(),
+        ]
+    );
+
+    // 3. UpdatedDesc -> m_ai was just edited, so it comes first
+    let updated_desc: Vec<String> = store
+        .list_memos(&ListMemosQuery {
+            sort: MemoSortOrder::UpdatedDesc,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|d| d.memo.id)
+        .collect();
+    assert_eq!(updated_desc[0], m_ai.memo.id);
+    assert_eq!(updated_desc[3], legacy.memo.id);
+
+    // 4. UpdatedAsc -> legacy is oldest updated, m_ai is newest updated
+    let updated_asc: Vec<String> = store
+        .list_memos(&ListMemosQuery {
+            sort: MemoSortOrder::UpdatedAsc,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|d| d.memo.id)
+        .collect();
+    assert_eq!(updated_asc[0], legacy.memo.id);
+    assert_eq!(updated_asc[3], m_ai.memo.id);
+
+    // 5. Source filtering
+    let only_ai = store
+        .list_memos(&ListMemosQuery {
+            source: Some(MemoSource::Ai),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(only_ai.len(), 1);
+    assert_eq!(only_ai[0].memo.id, m_ai.memo.id);
+
+    let only_api = store
+        .list_memos(&ListMemosQuery {
+            source: Some(MemoSource::Api),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(only_api.len(), 1);
+    assert_eq!(only_api[0].memo.id, m_api.memo.id);
+
+    let only_excerpt = store
+        .list_memos(&ListMemosQuery {
+            source: Some(MemoSource::Excerpt),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(only_excerpt.len(), 1);
+    assert_eq!(only_excerpt[0].memo.id, m_excerpt.memo.id);
+
+    let only_manual = store
+        .list_memos(&ListMemosQuery {
+            source: Some(MemoSource::Manual),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(only_manual.len(), 1);
+    assert_eq!(only_manual[0].memo.id, legacy.memo.id);
 }
 

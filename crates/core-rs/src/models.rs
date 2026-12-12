@@ -41,6 +41,46 @@ pub struct MemoSummary {
     pub is_purged: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoSource {
+    #[default]
+    Manual,
+    Ai,
+    Api,
+    Excerpt,
+}
+
+impl MemoSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemoSource::Manual => "manual",
+            MemoSource::Ai => "ai",
+            MemoSource::Api => "api",
+            MemoSource::Excerpt => "excerpt",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ai" => MemoSource::Ai,
+            "api" => MemoSource::Api,
+            "excerpt" => MemoSource::Excerpt,
+            _ => MemoSource::Manual,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoSortOrder {
+    #[default]
+    CreatedDesc,
+    CreatedAsc,
+    UpdatedDesc,
+    UpdatedAsc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memo {
     pub id: String,
@@ -64,6 +104,8 @@ pub struct Memo {
     pub server_updated_at: Option<String>,
     pub deleted_at: Option<String>,
     pub purged_at: Option<String>,
+    #[serde(default)]
+    pub source: MemoSource,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +129,8 @@ pub struct CreateMemoInput {
     pub is_pinned: bool,
     #[serde(default)]
     pub is_starred: bool,
+    #[serde(default)]
+    pub source: MemoSource,
     /// Optional explicit UTC timestamp (mainly for imports/tests).
     pub created_at: Option<String>,
 }
@@ -123,6 +167,9 @@ pub struct ListMemosQuery {
     pub has_attachments: Option<bool>,
     pub is_starred: Option<bool>,
     pub is_pinned: Option<bool>,
+    pub source: Option<MemoSource>,
+    #[serde(default)]
+    pub sort: MemoSortOrder,
     /// Keyword search query (uses FTS5 trigram >=3 chars + LIKE <3 chars).
     pub search: Option<String>,
     pub limit: Option<u32>,

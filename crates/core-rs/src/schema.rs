@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::error::CoreResult;
 
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 pub fn init_schema(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
@@ -30,10 +30,12 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
             updated_at TEXT NOT NULL,
             server_updated_at TEXT,
             deleted_at TEXT,
-            purged_at TEXT
+            purged_at TEXT,
+            source TEXT NOT NULL DEFAULT 'manual'
         );
 
         CREATE INDEX IF NOT EXISTS idx_memos_created_at ON memos(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_memos_updated_at ON memos(updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_memos_annotation_of ON memos(annotation_of);
         CREATE INDEX IF NOT EXISTS idx_memos_deleted_purged ON memos(deleted_at, purged_at);
 
@@ -121,9 +123,41 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
         "#,
     )?;
 
+    migrate_schema(conn)?;
+
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
         [SCHEMA_VERSION.to_string()],
+    )?;
+
+    Ok(())
+}
+
+fn migrate_schema(conn: &Connection) -> CoreResult<()> {
+    let has_source_col = {
+        let mut stmt = conn.prepare("PRAGMA table_info(memos)")?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "source" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+
+    if !has_source_col {
+        conn.execute(
+            "ALTER TABLE memos ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+            [],
+        )?;
+    }
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memos_source ON memos(source)",
+        [],
     )?;
 
     Ok(())

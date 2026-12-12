@@ -9,6 +9,11 @@
     Trash2,
     Calendar,
     Hash,
+    ChevronDown,
+    ChevronRight,
+    ArrowUpDown,
+    Filter,
+    Check,
   } from "lucide-svelte";
 
   import {
@@ -17,6 +22,8 @@
     type CalendarStatsBundle,
     type DailyReviewResult,
     type MemoDetail,
+    type MemoSortOrder,
+    type MemoSource,
     type MonthStats,
     type OverviewStats,
     type SettingsBundle,
@@ -32,12 +39,48 @@
   import SettingsModal from "./components/SettingsModal.svelte";
   import StatsModal from "./components/StatsModal.svelte";
 
+  const SORT_OPTIONS: { value: MemoSortOrder; label: string }[] = [
+    { value: "created_desc", label: "创建时间，从新到旧" },
+    { value: "created_asc", label: "创建时间，从旧到新" },
+    { value: "updated_desc", label: "更新时间，从新到旧" },
+    { value: "updated_asc", label: "更新时间，从旧到新" },
+  ];
+
+  const SOURCE_OPTIONS: { value: MemoSource | null; label: string }[] = [
+    { value: null, label: "全部" },
+    { value: "ai", label: "AI" },
+    { value: "api", label: "API" },
+    { value: "excerpt", label: "摘录" },
+    { value: "manual", label: "手动创建" },
+  ];
+
+  function loadSavedSortOrder(): MemoSortOrder {
+    try {
+      const saved = localStorage.getItem("cooldog.sortOrder");
+      if (
+        saved === "created_desc" ||
+        saved === "created_asc" ||
+        saved === "updated_desc" ||
+        saved === "updated_asc"
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return "created_desc";
+  }
+
   let activeView = $state<NavView>("all");
   let selectedTags = $state<string[]>([]);
   let selectedDate = $state<string | null>(null);
   let filterStarred = $state(false);
   let filterHasImages = $state(false);
+  let filterSource = $state<MemoSource | null>(null);
+  let sortOrder = $state<MemoSortOrder>(loadSavedSortOrder());
   let filterMenuOpen = $state(false);
+  let titleMenuOpen = $state(false);
+  let activeSubmenu = $state<"sort" | "source" | null>(null);
   let highlightKeyword = $state("");
   let focusedMemoId = $state<string | null>(null);
 
@@ -108,11 +151,24 @@
     }
   });
 
+  let supportsTitleMenu = $derived(
+    activeView === "all" || activeView === "pinned_starred"
+  );
+
+  let currentSortLabel = $derived(
+    SORT_OPTIONS.find((o) => o.value === sortOrder)?.label ?? "创建时间，从新到旧"
+  );
+
+  let currentSourceLabel = $derived(
+    SOURCE_OPTIONS.find((o) => o.value === filterSource)?.label ?? "全部"
+  );
+
   let hasActiveFilters = $derived(
     selectedTags.length > 0 ||
       selectedDate !== null ||
       filterStarred ||
       filterHasImages ||
+      filterSource !== null ||
       highlightKeyword.length > 0
   );
 
@@ -160,9 +216,35 @@
       date: selectedDate,
       is_starred: filterStarred ? true : null,
       has_attachments: filterHasImages ? true : null,
+      source: filterSource,
+      sort: sortOrder,
       search: highlightKeyword || null,
       limit: 200,
     });
+  }
+
+  function handleSelectSort(next: MemoSortOrder) {
+    sortOrder = next;
+    try {
+      localStorage.setItem("cooldog.sortOrder", next);
+    } catch {
+      // ignore
+    }
+    titleMenuOpen = false;
+    activeSubmenu = null;
+    void loadCurrentViewData();
+  }
+
+  function handleSelectSource(next: MemoSource | null) {
+    filterSource = next;
+    titleMenuOpen = false;
+    activeSubmenu = null;
+    void loadCurrentViewData();
+  }
+
+  function closeTitleMenu() {
+    titleMenuOpen = false;
+    activeSubmenu = null;
   }
 
   onMount(() => {
@@ -173,6 +255,9 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       searchOpen = !searchOpen;
+    } else if (e.key === "Escape") {
+      if (titleMenuOpen) closeTitleMenu();
+      if (filterMenuOpen) filterMenuOpen = false;
     }
   }
 
@@ -182,7 +267,9 @@
     selectedDate = null;
     filterStarred = false;
     filterHasImages = false;
+    filterSource = null;
     highlightKeyword = "";
+    closeTitleMenu();
     void loadCurrentViewData();
   }
 
@@ -219,6 +306,7 @@
     selectedDate = null;
     filterStarred = false;
     filterHasImages = false;
+    filterSource = null;
     highlightKeyword = "";
     void loadCurrentViewData();
   }
@@ -281,6 +369,7 @@
     selectedDate = null;
     filterStarred = false;
     filterHasImages = false;
+    filterSource = null;
     await loadCurrentViewData();
 
     focusedMemoId = id;
@@ -324,7 +413,114 @@
     <!-- Top Workspace Header -->
     <header class="topbar">
       <div class="topbar-left">
-        <h1 class="view-title">{viewTitle}</h1>
+        {#if supportsTitleMenu}
+          <div class="title-menu-wrap">
+            <button
+              type="button"
+              class="title-menu-trigger"
+              class:open={titleMenuOpen}
+              onclick={() => {
+                titleMenuOpen = !titleMenuOpen;
+                if (!titleMenuOpen) activeSubmenu = null;
+              }}
+            >
+              <h1 class="view-title">{viewTitle}</h1>
+              <ChevronDown size={15} class="title-chevron" />
+            </button>
+
+            {#if titleMenuOpen}
+              <div
+                class="popover-backdrop"
+                role="presentation"
+                onclick={closeTitleMenu}
+              ></div>
+              <div class="title-menu-popover">
+                <div
+                  class="menu-item-wrap"
+                  role="presentation"
+                  onmouseenter={() => (activeSubmenu = "sort")}
+                >
+                  <button
+                    type="button"
+                    class="title-menu-item"
+                    class:active={activeSubmenu === "sort"}
+                    onclick={() =>
+                      (activeSubmenu = activeSubmenu === "sort" ? null : "sort")
+                    }
+                  >
+                    <span class="menu-item-icon"><ArrowUpDown size={15} /></span>
+                    <span class="menu-item-text">
+                      <span class="menu-item-label">排序方式</span>
+                      <span class="menu-item-sub">{currentSortLabel}</span>
+                    </span>
+                    <ChevronRight size={14} class="menu-item-arrow" />
+                  </button>
+
+                  {#if activeSubmenu === "sort"}
+                    <div class="title-submenu">
+                      {#each SORT_OPTIONS as opt (opt.value)}
+                        <button
+                          type="button"
+                          class="submenu-item"
+                          class:selected={sortOrder === opt.value}
+                          onclick={() => handleSelectSort(opt.value)}
+                        >
+                          <span>{opt.label}</span>
+                          {#if sortOrder === opt.value}
+                            <Check size={14} class="submenu-check" />
+                          {/if}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div
+                  class="menu-item-wrap"
+                  role="presentation"
+                  onmouseenter={() => (activeSubmenu = "source")}
+                >
+                  <button
+                    type="button"
+                    class="title-menu-item"
+                    class:active={activeSubmenu === "source"}
+                    onclick={() =>
+                      (activeSubmenu =
+                        activeSubmenu === "source" ? null : "source")
+                    }
+                  >
+                    <span class="menu-item-icon"><Filter size={15} /></span>
+                    <span class="menu-item-text">
+                      <span class="menu-item-label">笔记来源</span>
+                      <span class="menu-item-sub">{currentSourceLabel}</span>
+                    </span>
+                    <ChevronRight size={14} class="menu-item-arrow" />
+                  </button>
+
+                  {#if activeSubmenu === "source"}
+                    <div class="title-submenu">
+                      {#each SOURCE_OPTIONS as opt (opt.label)}
+                        <button
+                          type="button"
+                          class="submenu-item"
+                          class:selected={filterSource === opt.value}
+                          onclick={() => handleSelectSource(opt.value)}
+                        >
+                          <span>{opt.label}</span>
+                          {#if filterSource === opt.value}
+                            <Check size={14} class="submenu-check" />
+                          {/if}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          </div>
+        {:else}
+          <h1 class="view-title">{viewTitle}</h1>
+        {/if}
 
         {#if hasActiveFilters}
           <div class="active-chips">
@@ -374,6 +570,21 @@
                   type="button"
                   onclick={() => {
                     filterHasImages = false;
+                    void loadCurrentViewData();
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            {/if}
+
+            {#if filterSource !== null}
+              <span class="chip">
+                <Filter size={11} /> {currentSourceLabel}
+                <button
+                  type="button"
+                  onclick={() => {
+                    filterSource = null;
                     void loadCurrentViewData();
                   }}
                 >
@@ -449,7 +660,6 @@
                 >
                   <ImageIcon size={13} /> 仅看含图片卡片
                 </button>
-                <div class="filter-hint">提示：按住 Ctrl 点击左侧多个标签可组合筛选</div>
               </div>
             {/if}
           </div>
@@ -491,7 +701,7 @@
           {#if activeView !== "trash"}
             <section class="capture-section">
               <MemoEditor
-                placeholder="现在的想法是...（支持 #多级标签、@引用卡片、表格、粘贴截图，Ctrl+Enter 发送）"
+                placeholder="现在的想法是..."
                 timezone={settings.timezone}
                 onSubmit={handleCreateMemo}
               />
@@ -649,7 +859,162 @@
     gap: 10px;
     min-width: 0;
     flex: 1;
+    overflow: visible;
+  }
+
+  .title-menu-wrap {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .title-menu-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: none;
+    background: transparent;
+    padding: 4px 8px 4px 6px;
+    margin-left: -6px;
+    border-radius: 8px;
+    color: var(--text-primary);
+    transition: background-color 0.14s ease;
+  }
+  .title-menu-trigger:hover,
+  .title-menu-trigger.open {
+    background: rgba(15, 23, 42, 0.055);
+  }
+  .title-menu-trigger :global(.title-chevron) {
+    color: var(--text-secondary);
+    transition: transform 0.16s ease;
+  }
+  .title-menu-trigger.open :global(.title-chevron) {
+    transform: rotate(180deg);
+  }
+
+  .title-menu-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: 62;
+    width: 214px;
+    background: #fff;
+    border-radius: 12px;
+    border: 1px solid rgba(15, 23, 42, 0.06);
+    box-shadow: var(--shadow-popover);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .menu-item-wrap {
+    position: relative;
+  }
+
+  .title-menu-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    border-radius: 8px;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    text-align: left;
+    color: var(--text-primary);
+    transition: background-color 0.12s ease;
+  }
+  .title-menu-item:hover,
+  .title-menu-item.active {
+    background: var(--bg-subtle);
+  }
+
+  .menu-item-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .menu-item-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .menu-item-label {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    line-height: 1.25;
+  }
+
+  .menu-item-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.2;
+    white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .title-menu-item :global(.menu-item-arrow) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .title-submenu {
+    position: absolute;
+    top: -6px;
+    left: calc(100% + 8px);
+    z-index: 63;
+    min-width: 196px;
+    background: #fff;
+    border-radius: 12px;
+    border: 1px solid rgba(15, 23, 42, 0.06);
+    box-shadow: var(--shadow-popover);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .title-submenu::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -12px;
+    width: 12px;
+  }
+
+  .submenu-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 13.5px;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    text-align: left;
+    white-space: nowrap;
+    transition: background-color 0.12s ease;
+  }
+  .submenu-item:hover {
+    background: var(--bg-subtle);
+  }
+  .submenu-item.selected {
+    font-weight: 500;
+  }
+  .submenu-item :global(.submenu-check) {
+    color: var(--accent);
+    flex-shrink: 0;
   }
 
   .view-title {
@@ -664,6 +1029,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
     overflow-x: auto;
     padding: 2px 0;
   }
@@ -803,14 +1169,6 @@
     font-weight: 500;
   }
 
-  .filter-hint {
-    font-size: 11px;
-    color: var(--text-muted);
-    padding: 6px 8px 3px;
-    border-top: 1px solid #f2f4f6;
-    margin-top: 2px;
-  }
-
   .empty-trash-btn {
     display: inline-flex;
     align-items: center;
@@ -827,12 +1185,11 @@
   .content-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 20px 24px 48px;
+    padding: 16px 24px 48px;
   }
 
   .content-column {
-    max-width: 740px;
-    margin: 0 auto;
+    width: 100%;
     display: flex;
     flex-direction: column;
     gap: 16px;

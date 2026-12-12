@@ -59,6 +59,24 @@
   let copied = $state(false);
   let thumbFallbacks = $state<Record<string, string>>({});
 
+  const SOURCE_LABELS: Record<string, string> = {
+    ai: "AI",
+    api: "API",
+    excerpt: "摘录",
+  };
+
+  let sourceBadge = $derived(
+    memo.source && memo.source !== "manual"
+      ? (SOURCE_LABELS[memo.source] ?? null)
+      : null
+  );
+
+  let timeTitle = $derived(
+    memo.updated_at && memo.updated_at !== memo.created_at
+      ? `更新于 ${formatMemoTimestamp(memo.updated_at, timezone)}`
+      : undefined
+  );
+
   let renderedHtml = $derived(
     renderMemoCardHtml(memo.content, memo.references, highlightKeyword)
   );
@@ -196,7 +214,12 @@
     <!-- Header -->
     <div class="card-header">
       <div class="card-meta">
-        <span class="card-time">{formatMemoTimestamp(memo.created_at, timezone)}</span>
+        <span class="card-time" title={timeTitle}
+          >{formatMemoTimestamp(memo.created_at, timezone)}</span
+        >
+        {#if sourceBadge}
+          <span class="badge source-badge">{sourceBadge}</span>
+        {/if}
         {#if memo.is_pinned && !isTrash}
           <span class="badge pin-badge"><Pin size={11} /> 置顶</span>
         {/if}
@@ -476,6 +499,11 @@
   .pin-badge {
     background: var(--accent-soft);
     color: var(--accent-deep);
+  }
+
+  .source-badge {
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
   }
 
   .trash-badge {

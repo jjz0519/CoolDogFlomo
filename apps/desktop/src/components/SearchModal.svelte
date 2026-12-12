@@ -92,7 +92,7 @@
         bind:this={inputEl}
         type="text"
         bind:value={keyword}
-        placeholder="搜索笔记关键词（支持中文分词 / 多词空格交集）..."
+        placeholder="搜索笔记关键词..."
         oninput={scheduleSearch}
       />
       <span class="mode-pill">本地 FTS5</span>

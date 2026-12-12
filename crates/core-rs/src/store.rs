@@ -11,9 +11,9 @@ use crate::error::{CoreError, CoreResult};
 use crate::media::process_and_save_image;
 use crate::models::{
     content_hash, make_preview, Attachment, CalendarStatsBundle, CreateMemoInput, DailyReviewItem,
-    DailyReviewResult, FlagUpdatedAt, HeatmapDay, ListMemosQuery, Memo, MemoDetail, MemoSummary,
-    MemoViewFilter, MonthStats, OverviewStats, ReviewRule, SyncOutboxEntry, TagTreeNode,
-    UpdateMemoInput, YearStats,
+    DailyReviewResult, FlagUpdatedAt, HeatmapDay, ListMemosQuery, Memo, MemoDetail, MemoSortOrder,
+    MemoSource, MemoSummary, MemoViewFilter, MonthStats, OverviewStats, ReviewRule,
+    SyncOutboxEntry, TagTreeNode, UpdateMemoInput, YearStats,
 };
 use crate::parser::{normalize_tag, parse_content, rewrite_tag_in_content};
 use crate::schema::init_schema;
@@ -190,6 +190,7 @@ impl CoolDogStore {
             }
             None => now.clone(),
         };
+        let updated_at = created_at.clone();
         let hash = content_hash(&input.content);
         let parsed = parse_content(&input.content);
 
@@ -208,8 +209,8 @@ impl CoolDogStore {
             "INSERT INTO memos (
                 id, content, content_hash, annotation_of,
                 is_pinned, is_starred, review_excluded, flag_updated_at,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)",
+                created_at, updated_at, source
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
             params![
                 id,
                 input.content,
@@ -219,7 +220,8 @@ impl CoolDogStore {
                 bool_to_i32(input.is_starred),
                 flags_json,
                 created_at,
-                now
+                updated_at,
+                input.source.as_str()
             ],
         )?;
 
@@ -253,8 +255,9 @@ impl CoolDogStore {
                 "add_attachment_ids": input.attachment_ids,
                 "is_pinned": input.is_pinned,
                 "is_starred": input.is_starred,
+                "source": input.source,
                 "created_at": created_at,
-                "updated_at": now,
+                "updated_at": updated_at,
             }),
             None,
             &now,
@@ -670,6 +673,11 @@ impl CoolDogStore {
             sql_params.push(rusqlite::types::Value::Integer(bool_to_i32(pinned) as i64));
         }
 
+        if let Some(source) = query.source {
+            where_clauses.push("m.source = ?".into());
+            sql_params.push(rusqlite::types::Value::Text(source.as_str().to_string()));
+        }
+
         // Hybrid local search: per whitespace-separated term,
         // >= 3 chars -> FTS5 trigram MATCH, < 3 chars -> LIKE with escaped % and _
         if let Some(ref raw_search) = query.search {
@@ -691,7 +699,12 @@ impl CoolDogStore {
 
         let order_by = match query.view {
             MemoViewFilter::Trash => "m.deleted_at DESC, m.id DESC",
-            _ => "m.is_pinned DESC, m.created_at DESC, m.id DESC",
+            _ => match query.sort {
+                MemoSortOrder::CreatedDesc => "m.is_pinned DESC, m.created_at DESC, m.id DESC",
+                MemoSortOrder::CreatedAsc => "m.is_pinned DESC, m.created_at ASC, m.id ASC",
+                MemoSortOrder::UpdatedDesc => "m.is_pinned DESC, m.updated_at DESC, m.id DESC",
+                MemoSortOrder::UpdatedAsc => "m.is_pinned DESC, m.updated_at ASC, m.id ASC",
+            },
         };
 
         let limit = query.limit.unwrap_or(200) as i64;
@@ -701,7 +714,7 @@ impl CoolDogStore {
             "SELECT m.id, m.content, m.content_hash, m.annotation_of,
                     m.is_pinned, m.is_starred, m.review_excluded, m.flag_updated_at,
                     m.last_reviewed_at, m.created_at, m.updated_at, m.server_updated_at,
-                    m.deleted_at, m.purged_at
+                    m.deleted_at, m.purged_at, m.source
              FROM memos m
              WHERE {}
              ORDER BY {}
@@ -1606,7 +1619,7 @@ impl CoolDogStore {
                 "SELECT id, content, content_hash, annotation_of,
                         is_pinned, is_starred, review_excluded, flag_updated_at,
                         last_reviewed_at, created_at, updated_at, server_updated_at,
-                        deleted_at, purged_at
+                        deleted_at, purged_at, source
                  FROM memos WHERE id = ?1",
                 [id],
                 row_to_memo_base,
@@ -1759,7 +1772,7 @@ impl CoolDogStore {
             "SELECT id, content, content_hash, annotation_of,
                     is_pinned, is_starred, review_excluded, flag_updated_at,
                     last_reviewed_at, created_at, updated_at, server_updated_at,
-                    deleted_at, purged_at
+                    deleted_at, purged_at, source
              FROM memos
              WHERE deleted_at IS NULL AND purged_at IS NULL
              ORDER BY created_at DESC",
@@ -1799,6 +1812,7 @@ fn count_non_ws_chars(content: &str) -> u64 {
 fn row_to_memo_base(row: &Row<'_>) -> rusqlite::Result<Memo> {
     let flags_str: String = row.get(7)?;
     let flag_updated_at: FlagUpdatedAt = serde_json::from_str(&flags_str).unwrap_or_default();
+    let source_str: String = row.get(14)?;
     Ok(Memo {
         id: row.get(0)?,
         content: row.get(1)?,
@@ -1817,6 +1831,7 @@ fn row_to_memo_base(row: &Row<'_>) -> rusqlite::Result<Memo> {
         server_updated_at: row.get(11)?,
         deleted_at: row.get(12)?,
         purged_at: row.get(13)?,
+        source: MemoSource::from_str_lossy(&source_str),
     })
 }
 

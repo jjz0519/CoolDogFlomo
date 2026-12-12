@@ -33,6 +33,14 @@ export interface MemoSummary {
   is_purged: boolean;
 }
 
+export type MemoSource = "manual" | "ai" | "api" | "excerpt";
+
+export type MemoSortOrder =
+  | "created_desc"
+  | "created_asc"
+  | "updated_desc"
+  | "updated_asc";
+
 export interface MemoDetail {
   id: string;
   content: string;
@@ -51,6 +59,7 @@ export interface MemoDetail {
   server_updated_at?: string | null;
   deleted_at?: string | null;
   purged_at?: string | null;
+  source: MemoSource;
   attachments: Attachment[];
   annotation_parent?: MemoSummary | null;
   annotations: MemoSummary[];
@@ -64,6 +73,7 @@ export interface CreateMemoInput {
   attachment_ids?: string[];
   is_pinned?: boolean;
   is_starred?: boolean;
+  source?: MemoSource;
 }
 
 export interface UpdateMemoInput {
@@ -83,6 +93,8 @@ export interface ListMemosQuery {
   has_attachments?: boolean | null;
   is_starred?: boolean | null;
   is_pinned?: boolean | null;
+  source?: MemoSource | null;
+  sort?: MemoSortOrder;
   search?: string | null;
   limit?: number;
   offset?: number;
@@ -167,6 +179,7 @@ export const api = {
         attachment_ids: input.attachment_ids ?? [],
         is_pinned: input.is_pinned ?? false,
         is_starred: input.is_starred ?? false,
+        source: input.source ?? "manual",
       },
     }),
 
@@ -193,6 +206,8 @@ export const api = {
         has_attachments: query.has_attachments ?? null,
         is_starred: query.is_starred ?? null,
         is_pinned: query.is_pinned ?? null,
+        source: query.source ?? null,
+        sort: query.sort ?? "created_desc",
         search: query.search ?? null,
         limit: query.limit ?? 200,
         offset: query.offset ?? 0,
