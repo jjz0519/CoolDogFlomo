@@ -168,6 +168,8 @@ export interface SettingsBundle {
   system_timezone: string;
   using_system_timezone: boolean;
   review_rule: ReviewRule;
+  auto_launch: boolean;
+  minimize_to_tray: boolean;
 }
 
 export const api = {
@@ -257,6 +259,10 @@ export const api = {
   getSettingsBundle: () => invoke<SettingsBundle>("get_settings_bundle"),
   setTimezone: (timezone: string) => invoke<void>("set_timezone", { timezone }),
   setReviewRule: (rule: ReviewRule) => invoke<void>("set_review_rule", { rule }),
+  setAutoLaunch: (enabled: boolean) =>
+    invoke<boolean>("set_auto_launch_enabled", { enabled }),
+  setMinimizeToTray: (enabled: boolean) =>
+    invoke<boolean>("set_minimize_to_tray", { enabled }),
 };
 
 export function attachmentMediaUrl(id: string, thumb = false): string {

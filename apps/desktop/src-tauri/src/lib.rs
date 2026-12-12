@@ -1,4 +1,10 @@
-use std::sync::{Arc, Mutex};
+mod desktop_prefs;
+
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use base64::Engine;
 use core_rs::{
@@ -6,11 +12,22 @@ use core_rs::{
     DailyReviewResult, HeatmapDay, ListMemosQuery, MemoDetail, MonthStats, OverviewStats,
     ReviewRule, TagTreeNode, UpdateMemoInput,
 };
+use desktop_prefs::{is_auto_launch_enabled, is_launched_from_autostart, set_auto_launch, DesktopPrefs};
 use serde::Serialize;
-use tauri::{http::Response, Manager, State};
+use tauri::{
+    http::Response,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, State, WindowEvent,
+};
+
+const TRAY_ID: &str = "cooldog-main-tray";
 
 struct AppState {
     store: Arc<Mutex<CoolDogStore>>,
+    data_dir: PathBuf,
+    minimize_to_tray: AtomicBool,
+    is_quitting: AtomicBool,
 }
 
 #[derive(Debug, Serialize)]
@@ -19,6 +36,73 @@ struct SettingsBundle {
     system_timezone: String,
     using_system_timezone: bool,
     review_rule: ReviewRule,
+    auto_launch: bool,
+    minimize_to_tray: bool,
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn sync_tray_icon(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    if !enabled {
+        if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {
+            let _ = tray.set_visible(false);
+        }
+        return Ok(());
+    }
+
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_visible(true);
+        return Ok(());
+    }
+
+    let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)
+        .map_err(map_err)?;
+    let separator = PredefinedMenuItem::separator(app).map_err(map_err)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 CoolDogFlomo", true, None::<&str>)
+        .map_err(map_err)?;
+    let menu = Menu::with_items(app, &[&show_item, &separator, &quit_item]).map_err(map_err)?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("CoolDogFlomo")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_show" => show_main_window(app),
+            "tray_quit" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.is_quitting.store(true, Ordering::SeqCst);
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app).map_err(map_err)?;
+    Ok(())
 }
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
@@ -217,11 +301,15 @@ fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, Str
     let using_system_timezone = store.is_using_system_timezone().map_err(map_err)?;
     let system_timezone = detect_system_timezone();
     let review_rule = store.get_review_rule().map_err(map_err)?;
+    let auto_launch = is_auto_launch_enabled().unwrap_or(false);
+    let minimize_to_tray = state.minimize_to_tray.load(Ordering::Relaxed);
     Ok(SettingsBundle {
         timezone,
         system_timezone,
         using_system_timezone,
         review_rule,
+        auto_launch,
+        minimize_to_tray,
     })
 }
 
@@ -233,6 +321,31 @@ fn set_timezone(state: State<'_, AppState>, timezone: String) -> Result<(), Stri
 #[tauri::command]
 fn set_review_rule(state: State<'_, AppState>, rule: ReviewRule) -> Result<(), String> {
     lock_store(&state)?.set_review_rule(&rule).map_err(map_err)
+}
+
+#[tauri::command]
+fn set_auto_launch_enabled(enabled: bool) -> Result<bool, String> {
+    set_auto_launch(enabled)?;
+    is_auto_launch_enabled()
+}
+
+#[tauri::command]
+fn set_minimize_to_tray(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let previous = state.minimize_to_tray.load(Ordering::Relaxed);
+    sync_tray_icon(&app, enabled)?;
+    let prefs = DesktopPrefs {
+        minimize_to_tray: enabled,
+    };
+    if let Err(err) = prefs.save(&state.data_dir) {
+        let _ = sync_tray_icon(&app, previous);
+        return Err(err);
+    }
+    state.minimize_to_tray.store(enabled, Ordering::SeqCst);
+    Ok(enabled)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -276,10 +389,41 @@ pub fn run() {
             let store = CoolDogStore::open(&data_dir).expect("failed to open CoolDogStore");
             // Auto-purge trash items older than 30 days on startup
             let _ = store.purge_expired_trash(30);
+            let desktop_prefs = DesktopPrefs::load(&data_dir);
+            let minimize_to_tray = desktop_prefs.minimize_to_tray;
+
             app.manage(AppState {
                 store: Arc::new(Mutex::new(store)),
+                data_dir,
+                minimize_to_tray: AtomicBool::new(minimize_to_tray),
+                is_quitting: AtomicBool::new(false),
             });
+
+            if minimize_to_tray {
+                if let Err(err) = sync_tray_icon(app.handle(), true) {
+                    eprintln!("failed to initialize system tray: {err}");
+                } else if is_launched_from_autostart() {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                }
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    let keep_in_tray = state.minimize_to_tray.load(Ordering::Relaxed);
+                    let quitting = state.is_quitting.load(Ordering::Relaxed);
+                    if keep_in_tray && !quitting {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             create_memo,
@@ -312,6 +456,8 @@ pub fn run() {
             get_settings_bundle,
             set_timezone,
             set_review_rule,
+            set_auto_launch_enabled,
+            set_minimize_to_tray,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CoolDogFlomo desktop");

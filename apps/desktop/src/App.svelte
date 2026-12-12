@@ -105,6 +105,8 @@
       tag_whitelist: [],
       tag_blacklist: [],
     },
+    auto_launch: false,
+    minimize_to_tray: false,
   });
 
   // Modals & Lightbox & Rename dialog
@@ -192,6 +194,15 @@
   async function openStatsModal() {
     statsModalOpen = true;
     calendarStats = await api.getCalendarStats();
+  }
+
+  async function openSettings() {
+    settingsOpen = true;
+    try {
+      settings = await api.getSettingsBundle();
+    } catch {
+      // Keep last known settings if refresh fails
+    }
   }
 
   async function loadCurrentViewData() {
@@ -405,7 +416,7 @@
     onToggleTagPin={handleToggleTagPin}
     onRenameTag={(path) => (renameState = { oldPath: path, newPath: path })}
     onCleanEmptyTags={handleCleanEmptyTags}
-    onOpenSettings={() => (settingsOpen = true)}
+    onOpenSettings={openSettings}
     onOpenStatsModal={openStatsModal}
   />
 
@@ -680,7 +691,7 @@
           <DailyReviewView
             review={dailyReview}
             timezone={settings.timezone}
-            onOpenSettings={() => (settingsOpen = true)}
+            onOpenSettings={openSettings}
             onTagClick={(tag) => handleSelectTag(tag, false)}
             onJumpMemo={handleJumpMemo}
             onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
@@ -764,6 +775,10 @@
     {settings}
     onClose={() => (settingsOpen = false)}
     onSaved={loadAll}
+    onDesktopPrefChanged={(patch) => {
+      if (patch.auto_launch !== undefined) settings.auto_launch = patch.auto_launch;
+      if (patch.minimize_to_tray !== undefined) settings.minimize_to_tray = patch.minimize_to_tray;
+    }}
     onToast={showToast}
   />
 {/if}
