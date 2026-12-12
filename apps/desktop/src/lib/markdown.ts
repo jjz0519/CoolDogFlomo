@@ -3,12 +3,23 @@ import { marked } from "marked";
 import type { MemoSummary } from "./api";
 import { parseContent } from "./syntax";
 
+export interface MemoRefMeta {
+  date?: string;
+  preview: string;
+  deleted?: boolean;
+}
+
+const INLINE_MEMO_REF_RE = /^@memo:([0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26})(?![A-Za-z0-9])/;
+
 /**
  * Convert Markdown text into Tiptap ProseMirror JSONContent.
  * Preserves unsupported Markdown syntax (such as `# Heading` or `> quote`) as literal paragraph text
  * so round-trip editing never silently drops content (DESIGN.md 2.1).
  */
-export function markdownToTiptapDoc(markdown: string): JSONContent {
+export function markdownToTiptapDoc(
+  markdown: string,
+  refMetaMap?: Map<string, MemoRefMeta>
+): JSONContent {
   if (!markdown || !markdown.trim()) {
     return { type: "doc", content: [{ type: "paragraph" }] };
   }
@@ -73,7 +84,7 @@ export function markdownToTiptapDoc(markdown: string): JSONContent {
         type: "tableRow",
         content: normalizeCells(headerCells, colCount).map((cell) => ({
           type: "tableHeader",
-          content: [{ type: "paragraph", content: parseInlineMarkdown(cell) }],
+          content: [{ type: "paragraph", content: parseInlineMarkdown(cell, refMetaMap) }],
         })),
       });
       for (const row of bodyRows) {
@@ -81,7 +92,7 @@ export function markdownToTiptapDoc(markdown: string): JSONContent {
           type: "tableRow",
           content: normalizeCells(row, colCount).map((cell) => ({
             type: "tableCell",
-            content: [{ type: "paragraph", content: parseInlineMarkdown(cell) }],
+            content: [{ type: "paragraph", content: parseInlineMarkdown(cell, refMetaMap) }],
           })),
         });
       }
@@ -96,7 +107,7 @@ export function markdownToTiptapDoc(markdown: string): JSONContent {
         const text = lines[i].replace(/^[-*+]\s+/, "");
         items.push({
           type: "listItem",
-          content: [{ type: "paragraph", content: parseInlineMarkdown(text) }],
+          content: [{ type: "paragraph", content: parseInlineMarkdown(text, refMetaMap) }],
         });
         i++;
       }
@@ -111,7 +122,7 @@ export function markdownToTiptapDoc(markdown: string): JSONContent {
         const text = lines[i].replace(/^\d+\.\s+/, "");
         items.push({
           type: "listItem",
-          content: [{ type: "paragraph", content: parseInlineMarkdown(text) }],
+          content: [{ type: "paragraph", content: parseInlineMarkdown(text, refMetaMap) }],
         });
         i++;
       }
@@ -120,7 +131,7 @@ export function markdownToTiptapDoc(markdown: string): JSONContent {
     }
 
     // 5. Paragraph (including preserved unknown syntax like `# Heading`, `> quote`, etc.)
-    const inlineContent = parseInlineMarkdown(line);
+    const inlineContent = parseInlineMarkdown(line, refMetaMap);
     blocks.push({
       type: "paragraph",
       content: inlineContent.length > 0 ? inlineContent : undefined,
@@ -175,10 +186,13 @@ function normalizeCells(cells: string[], colCount: number): string[] {
 }
 
 /**
- * Parse inline Markdown (`code`, **bold**, *italic*, ~~strike~~, ==highlight==, [text](url), bare URLs)
+ * Parse inline Markdown (`code`, **bold**, *italic*, ~~strike~~, ==highlight==, [text](url), @memo:<ULID>)
  * into Tiptap inline JSONContent nodes.
  */
-function parseInlineMarkdown(text: string): JSONContent[] {
+function parseInlineMarkdown(
+  text: string,
+  refMetaMap?: Map<string, MemoRefMeta>
+): JSONContent[] {
   if (!text) return [];
   const nodes: JSONContent[] = [];
 
@@ -199,6 +213,29 @@ function parseInlineMarkdown(text: string): JSONContent[] {
   };
 
   while (i < text.length) {
+    // 0. Memo reference chip: `@memo:<26-char ULID>`
+    if (
+      text[i] === "@" &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1]))
+    ) {
+      const m = text.slice(i).match(INLINE_MEMO_REF_RE);
+      if (m) {
+        flushPlain();
+        const id = m[1].toUpperCase();
+        const meta = refMetaMap?.get(id);
+        nodes.push({
+          type: "memoRef",
+          attrs: {
+            id,
+            date: meta?.date ?? "",
+            preview: meta?.preview ?? "",
+            deleted: meta?.deleted ?? false,
+          },
+        });
+        i += m[0].length;
+        continue;
+      }
+    }
     // 1. Inline code: `...`
     if (text[i] === "`") {
       let ticks = 0;

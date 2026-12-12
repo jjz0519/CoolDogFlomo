@@ -50,6 +50,30 @@ describe("bidirectional Markdown <-> Tiptap serializer", () => {
     expect(out).toBe(src);
   });
 
+  it("parses @memo:<ULID> into memoRef chip nodes and round-trips losslessly", () => {
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const src = `关联思考 @memo:${id} 与代码 \`@memo:${id}\``;
+    const metaMap = new Map([
+      [id, { date: "12-12", preview: "历史卡片摘要", deleted: false }],
+    ]);
+
+    const doc = markdownToTiptapDoc(src, metaMap);
+    const para = doc.content?.[0]?.content ?? [];
+    const chip = para.find((n) => n.type === "memoRef");
+    expect(chip).toBeDefined();
+    expect(chip?.attrs).toEqual({
+      id,
+      date: "12-12",
+      preview: "历史卡片摘要",
+      deleted: false,
+    });
+    // Inline code must NOT become a memoRef node
+    expect(para.filter((n) => n.type === "memoRef").length).toBe(1);
+
+    const out = tiptapDocToMarkdown(doc);
+    expect(out).toBe(src);
+  });
+
   it("renders tags, memo refs, and highlight in card HTML while skipping code", () => {
     const html = renderMemoCardHtml(
       "==重点== #工作/A `@memo:01ARZ3NDEKTSV4RRFFQ69G5FAV` @memo:01ARZ3NDEKTSV4RRFFQ69G5FAV",

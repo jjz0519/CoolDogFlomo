@@ -184,6 +184,7 @@
     <MemoEditor
       initialContent={memo.content}
       initialAttachments={memo.attachments}
+      initialReferences={memo.references}
       submitLabel="保存"
       showCancel={true}
       compact={true}

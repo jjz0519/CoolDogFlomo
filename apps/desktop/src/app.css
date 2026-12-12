@@ -218,6 +218,61 @@ select {
   font-size: 12px;
 }
 
+/* Inline rich Memo Reference chip inside Tiptap editor */
+.editor-memo-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  padding: 1px 7px 1px 6px;
+  margin: 0 2px;
+  border-radius: 6px;
+  border: 1px solid #d5e6ff;
+  background: #f0f6ff;
+  color: #1d4ed8;
+  font-size: 12.5px;
+  line-height: 1.45;
+  vertical-align: baseline;
+  user-select: none;
+  cursor: default;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.editor-memo-ref-chip .emr-at {
+  font-weight: 600;
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.editor-memo-ref-chip .emr-date {
+  font-size: 11px;
+  color: #3b82f6;
+  background: rgba(59, 130, 246, 0.1);
+  padding: 0 4px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.editor-memo-ref-chip .emr-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-memo-ref-chip.deleted {
+  border-color: var(--border-light);
+  background: #f3f4f6;
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.ProseMirror-selectednode.editor-memo-ref-chip {
+  border-color: #2563eb;
+  background: #dbeafe;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+}
+
 /* Rendered Markdown inside Memo Cards */
 .memo-markdown p {
   margin: 0 0 6px 0;

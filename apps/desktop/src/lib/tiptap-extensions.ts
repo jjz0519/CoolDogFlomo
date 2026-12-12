@@ -1,9 +1,90 @@
-import { Extension } from "@tiptap/core";
+import { Extension, Node, mergeAttributes } from "@tiptap/core";
 import TableCell from "@tiptap/extension-table-cell";
 import TableHeader from "@tiptap/extension-table-header";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { parseContent } from "./syntax";
+
+/**
+ * Inline atomic chip node for `@memo:<26-char ULID>` references inside the Tiptap editor.
+ * Displays a compact date + summary chip instead of the raw ULID, while serializing cleanly
+ * back to `@memo:<ULID>` in Markdown (DESIGN.md 2.3).
+ */
+export const MemoRefNode = Node.create({
+  name: "memoRef",
+  group: "inline",
+  inline: true,
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      id: { default: "" },
+      date: { default: "" },
+      preview: { default: "" },
+      deleted: { default: false },
+    };
+  },
+
+  parseHTML() {
+    return [
+      {
+        tag: "span[data-memo-ref]",
+        getAttrs: (el) => {
+          if (!(el instanceof HTMLElement)) return false;
+          return {
+            id: el.dataset.memoRef ?? "",
+            date: el.dataset.memoDate ?? "",
+            preview: el.dataset.memoPreview ?? "",
+            deleted: el.dataset.memoDeleted === "true",
+          };
+        },
+      },
+    ];
+  },
+
+  renderHTML({ node, HTMLAttributes }) {
+    const id = String(node.attrs.id ?? "");
+    const date = String(node.attrs.date ?? "");
+    const preview = String(node.attrs.preview ?? "");
+    const deleted = Boolean(node.attrs.deleted);
+
+    const displayText = deleted
+      ? "原卡片已删除"
+      : preview || (id ? `卡片 ${id.slice(-6)}` : "引用卡片");
+
+    const titleText = deleted
+      ? "原卡片已删除"
+      : [date, preview].filter(Boolean).join(" · ") || `@memo:${id}`;
+
+    const children: Array<string | [string, Record<string, string>, string]> = [
+      ["span", { class: "emr-at" }, "@"],
+    ];
+    if (date && !deleted) {
+      children.push(["span", { class: "emr-date" }, date]);
+    }
+    children.push(["span", { class: "emr-text" }, displayText]);
+
+    return [
+      "span",
+      mergeAttributes(HTMLAttributes, {
+        class: deleted ? "editor-memo-ref-chip deleted" : "editor-memo-ref-chip",
+        "data-memo-ref": id,
+        "data-memo-date": date,
+        "data-memo-preview": preview,
+        "data-memo-deleted": deleted ? "true" : "false",
+        contenteditable: "false",
+        title: titleText,
+      }),
+      ...children,
+    ];
+  },
+
+  renderText({ node }) {
+    const id = String(node.attrs.id ?? "");
+    return id ? `@memo:${id}` : "";
+  },
+});
 
 /**
  * Single-line GFM TableCell: restricts content to a single paragraph so cells

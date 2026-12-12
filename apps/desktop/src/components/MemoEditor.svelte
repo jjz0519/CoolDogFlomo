@@ -39,9 +39,15 @@
     formatMemoTimestamp,
     type Attachment,
     type MemoDetail,
+    type MemoSummary,
   } from "../lib/api";
-  import { markdownToTiptapDoc, tiptapDocToMarkdown } from "../lib/markdown";
   import {
+    markdownToTiptapDoc,
+    tiptapDocToMarkdown,
+    type MemoRefMeta,
+  } from "../lib/markdown";
+  import {
+    MemoRefNode,
     SingleLineTableCell,
     SingleLineTableHeader,
     SyntaxHighlightExtension,
@@ -52,6 +58,7 @@
   interface Props {
     initialContent?: string;
     initialAttachments?: Attachment[];
+    initialReferences?: MemoSummary[];
     placeholder?: string;
     submitLabel?: string;
     showCancel?: boolean;
@@ -68,6 +75,7 @@
   let {
     initialContent = "",
     initialAttachments = [],
+    initialReferences = [],
     placeholder = "现在的想法是...",
     submitLabel = "发送",
     showCancel = false,
@@ -122,6 +130,86 @@
   let popupIndex = $state(0);
   let popupPos = $state<{ top: number; left: number }>({ top: 44, left: 16 });
   let containerEl = $state<HTMLDivElement | null>(null);
+  const refMetaCache = new Map<string, MemoRefMeta>();
+
+  function shortDateLabel(isoUtc: string): string {
+    if (!isoUtc) return "";
+    const full = formatMemoTimestamp(isoUtc, timezone);
+    // Show "MM-DD" for current year, "YYYY-MM-DD" for earlier years
+    const curYear = String(new Date().getFullYear());
+    const datePart = full.slice(0, 10);
+    return datePart.startsWith(`${curYear}-`) ? datePart.slice(5) : datePart;
+  }
+
+  function makeRefPreview(content: string): string {
+    const clean = content
+      .replace(/@memo:[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}/g, "[引用]")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean) return "图片卡片";
+    return clean.length > 26 ? `${clean.slice(0, 26)}…` : clean;
+  }
+
+  async function hydrateUnresolvedRefs(ed: Editor) {
+    const missingIds = new Set<string>();
+    ed.state.doc.descendants((node) => {
+      if (node.type.name === "memoRef") {
+        const id = String(node.attrs.id ?? "").toUpperCase();
+        const hasPreview = Boolean(node.attrs.preview) || Boolean(node.attrs.deleted);
+        if (id && !hasPreview) {
+          missingIds.add(id);
+        }
+      }
+      return true;
+    });
+    if (missingIds.size === 0) return;
+
+    for (const id of missingIds) {
+      if (!refMetaCache.has(id)) {
+        try {
+          const detail = await api.getMemo(id);
+          const isDel = Boolean(detail.deleted_at || detail.purged_at);
+          refMetaCache.set(id, {
+            date: shortDateLabel(detail.created_at),
+            preview: isDel ? "原卡片已删除" : makeRefPreview(detail.content),
+            deleted: isDel,
+          });
+        } catch {
+          refMetaCache.set(id, {
+            date: "",
+            preview: "原卡片已删除",
+            deleted: true,
+          });
+        }
+      }
+    }
+
+    // Apply resolved metadata without polluting undo history
+    const { state, view } = ed;
+    let tr = state.tr;
+    let modified = false;
+    state.doc.descendants((node, pos) => {
+      if (node.type.name === "memoRef") {
+        const id = String(node.attrs.id ?? "").toUpperCase();
+        const meta = refMetaCache.get(id);
+        if (meta && (!node.attrs.preview || node.attrs.deleted !== Boolean(meta.deleted))) {
+          tr = tr.setNodeMarkup(pos, undefined, {
+            ...node.attrs,
+            id,
+            date: meta.date ?? "",
+            preview: meta.preview,
+            deleted: Boolean(meta.deleted),
+          });
+          modified = true;
+        }
+      }
+      return true;
+    });
+    if (modified) {
+      tr.setMeta("addToHistory", false);
+      view.dispatch(tr);
+    }
+  }
 
   function syncToolbarState(ed: Editor) {
     activeBold = ed.isActive("bold");
@@ -138,6 +226,16 @@
     rawMarkdown = initialContent;
     attachments = [...initialAttachments];
     initialAttachmentIdSet = new Set(initialAttachments.map((a) => a.id));
+
+    for (const refItem of initialReferences) {
+      const id = refItem.id.toUpperCase();
+      const isDel = refItem.is_deleted || refItem.is_purged;
+      refMetaCache.set(id, {
+        date: shortDateLabel(refItem.created_at),
+        preview: isDel ? "原卡片已删除" : makeRefPreview(refItem.content_preview),
+        deleted: isDel,
+      });
+    }
 
     const ed = new Editor({
       element: editorEl!,
@@ -165,9 +263,10 @@
         SingleLineTableHeader,
         TableSingleLineGuard,
         TrailingParagraphExtension,
+        MemoRefNode,
         SyntaxHighlightExtension,
       ],
-      content: markdownToTiptapDoc(initialContent),
+      content: markdownToTiptapDoc(initialContent, refMetaCache),
       editorProps: {
         handleKeyDown: (_view, event) => {
           // Ctrl+Enter submits immediately
@@ -221,6 +320,39 @@
             void stageFiles(imageFiles);
             return true;
           }
+          // Convert pasted `@memo:<26-char ULID>` straight into rich memoRef chips
+          const pastedText = event.clipboardData?.getData("text/plain") ?? "";
+          if (
+            pastedText &&
+            !ed.isActive("codeBlock") &&
+            !ed.isActive("code") &&
+            /@memo:[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}/.test(pastedText)
+          ) {
+            event.preventDefault();
+            const parts = pastedText.split(/(@memo:[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26})/);
+            const nodes = parts
+              .filter(Boolean)
+              .map((part) => {
+                const m = part.match(/^@memo:([0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26})$/);
+                if (m) {
+                  const id = m[1].toUpperCase();
+                  const meta = refMetaCache.get(id);
+                  return {
+                    type: "memoRef",
+                    attrs: {
+                      id,
+                      date: meta?.date ?? "",
+                      preview: meta?.preview ?? "",
+                      deleted: meta?.deleted ?? false,
+                    },
+                  };
+                }
+                return { type: "text", text: part };
+              });
+            ed.chain().focus().insertContent(nodes).run();
+            void hydrateUnresolvedRefs(ed);
+            return true;
+          }
           return false;
         },
       },
@@ -236,6 +368,7 @@
 
     editor = ed;
     syncToolbarState(ed);
+    void hydrateUnresolvedRefs(ed);
   });
 
   onDestroy(() => {
@@ -348,11 +481,22 @@
 
   function applyRefSuggestion(memo: MemoDetail) {
     if (!editor || !popupTriggerRange) return;
+    const id = memo.id.toUpperCase();
+    const date = shortDateLabel(memo.created_at);
+    const preview = makeRefPreview(memo.content);
+    refMetaCache.set(id, { date, preview, deleted: false });
+
     editor
       .chain()
       .focus()
       .deleteRange(popupTriggerRange)
-      .insertContent(`@memo:${memo.id} `)
+      .insertContent([
+        {
+          type: "memoRef",
+          attrs: { id, date, preview, deleted: false },
+        },
+        { type: "text", text: " " },
+      ])
       .run();
     closePopup();
   }
@@ -364,9 +508,10 @@
       sourceMode = true;
       closePopup();
     } else {
-      editor.commands.setContent(markdownToTiptapDoc(rawMarkdown));
+      editor.commands.setContent(markdownToTiptapDoc(rawMarkdown, refMetaCache));
       sourceMode = false;
       editor.commands.focus("end");
+      void hydrateUnresolvedRefs(editor);
     }
   }
 
