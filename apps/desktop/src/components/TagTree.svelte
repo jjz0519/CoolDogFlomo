@@ -1,0 +1,236 @@
+<script lang="ts">
+  import { ChevronDown, ChevronRight, Pin, Pencil, Hash } from "lucide-svelte";
+  import type { TagTreeNode } from "../lib/api";
+  import TagTree from "./TagTree.svelte";
+
+  interface Props {
+    nodes: TagTreeNode[];
+    selectedTags: string[];
+    depth?: number;
+    onSelectTag: (path: string, multi: boolean) => void;
+    onTogglePin: (path: string) => void;
+    onRenameTag: (path: string) => void;
+  }
+
+  let {
+    nodes,
+    selectedTags,
+    depth = 0,
+    onSelectTag,
+    onTogglePin,
+    onRenameTag,
+  }: Props = $props();
+
+  let expanded = $state<Record<string, boolean>>({});
+
+  function isExpanded(path: string): boolean {
+    return expanded[path] ?? depth < 1;
+  }
+
+  function toggleExpand(path: string, e: MouseEvent) {
+    e.stopPropagation();
+    expanded[path] = !isExpanded(path);
+  }
+</script>
+
+<div class="tag-tree-list">
+  {#each nodes as node (node.full_path)}
+    {@const hasChildren = node.children.length > 0}
+    {@const isOpen = isExpanded(node.full_path)}
+    {@const isActive = selectedTags.includes(node.full_path)}
+
+    <div
+      class="tag-row"
+      class:active={isActive}
+      style="padding-left: {8 + depth * 14}px"
+      role="button"
+      tabindex="0"
+      onclick={(e) => onSelectTag(node.full_path, e.ctrlKey || e.metaKey || e.shiftKey)}
+      onkeydown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelectTag(node.full_path, e.ctrlKey || e.metaKey);
+        }
+      }}
+    >
+      {#if hasChildren}
+        <button
+          type="button"
+          class="expand-btn"
+          aria-label="展开或折叠子标签"
+          onclick={(e) => toggleExpand(node.full_path, e)}
+        >
+          {#if isOpen}
+            <ChevronDown size={13} />
+          {:else}
+            <ChevronRight size={13} />
+          {/if}
+        </button>
+      {:else}
+        <span class="expand-spacer"></span>
+      {/if}
+
+      <span class="tag-hash"><Hash size={13} /></span>
+      <span class="tag-name" title="#{node.full_path}">{node.name}</span>
+
+      {#if node.is_pinned}
+        <span class="pinned-dot" title="已置顶"><Pin size={11} /></span>
+      {/if}
+
+      <span class="tag-count">{node.count}</span>
+
+      <div class="tag-actions">
+        <button
+          type="button"
+          class="mini-action"
+          title={node.is_pinned ? "取消置顶" : "置顶标签"}
+          onclick={(e) => {
+            e.stopPropagation();
+            onTogglePin(node.full_path);
+          }}
+        >
+          <Pin size={12} />
+        </button>
+        <button
+          type="button"
+          class="mini-action"
+          title="重命名标签"
+          onclick={(e) => {
+            e.stopPropagation();
+            onRenameTag(node.full_path);
+          }}
+        >
+          <Pencil size={12} />
+        </button>
+      </div>
+    </div>
+
+    {#if hasChildren && isOpen}
+      <TagTree
+        nodes={node.children}
+        {selectedTags}
+        depth={depth + 1}
+        {onSelectTag}
+        {onTogglePin}
+        {onRenameTag}
+      />
+    {/if}
+  {/each}
+</div>
+
+<style>
+  .tag-tree-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .tag-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 30px;
+    padding-right: 8px;
+    border-radius: 7px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    position: relative;
+    user-select: none;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .tag-row:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .tag-row.active {
+    background: var(--bg-active);
+    color: var(--accent-deep);
+    font-weight: 500;
+  }
+
+  .expand-btn {
+    width: 16px;
+    height: 16px;
+    border: none;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    color: var(--text-muted);
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+  .expand-btn:hover {
+    background: rgba(0, 0, 0, 0.06);
+    color: var(--text-primary);
+  }
+
+  .expand-spacer {
+    width: 16px;
+    flex-shrink: 0;
+  }
+
+  .tag-hash {
+    display: inline-flex;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .tag-row.active .tag-hash {
+    color: var(--accent-strong);
+  }
+
+  .tag-name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+  }
+
+  .pinned-dot {
+    color: var(--accent-strong);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .tag-count {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .tag-actions {
+    display: none;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .tag-row:hover .tag-actions {
+    display: flex;
+  }
+  .tag-row:hover .tag-count {
+    display: none;
+  }
+
+  .mini-action {
+    border: none;
+    background: transparent;
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    padding: 0;
+  }
+  .mini-action:hover {
+    background: rgba(0, 0, 0, 0.08);
+    color: var(--text-primary);
+  }
+</style>

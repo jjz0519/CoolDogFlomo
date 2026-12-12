@@ -1,0 +1,926 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import {
+    Search,
+    SlidersHorizontal,
+    X,
+    Star,
+    Image as ImageIcon,
+    Trash2,
+    Calendar,
+    Hash,
+  } from "lucide-svelte";
+
+  import {
+    api,
+    type Attachment,
+    type DailyReviewResult,
+    type HeatmapDay,
+    type MemoDetail,
+    type OverviewStats,
+    type SettingsBundle,
+    type TagTreeNode,
+  } from "./lib/api";
+  import Sidebar, { type NavView } from "./components/Sidebar.svelte";
+  import MemoEditor from "./components/MemoEditor.svelte";
+  import MemoCard from "./components/MemoCard.svelte";
+  import Lightbox from "./components/Lightbox.svelte";
+  import SearchModal from "./components/SearchModal.svelte";
+  import DailyReviewView from "./components/DailyReviewView.svelte";
+  import RandomWalkView from "./components/RandomWalkView.svelte";
+  import SettingsModal from "./components/SettingsModal.svelte";
+
+  let activeView = $state<NavView>("all");
+  let selectedTags = $state<string[]>([]);
+  let selectedDate = $state<string | null>(null);
+  let filterStarred = $state(false);
+  let filterHasImages = $state(false);
+  let filterMenuOpen = $state(false);
+  let highlightKeyword = $state("");
+  let focusedMemoId = $state<string | null>(null);
+
+  let memos = $state<MemoDetail[]>([]);
+  let stats = $state<OverviewStats>({
+    total_memos: 0,
+    total_tags: 0,
+    total_days: 0,
+    trash_count: 0,
+  });
+  let heatmap = $state<HeatmapDay[]>([]);
+  let tagTree = $state<TagTreeNode[]>([]);
+  let dailyReview = $state<DailyReviewResult | null>(null);
+  let settings = $state<SettingsBundle>({
+    timezone: "Asia/Shanghai",
+    review_rule: {
+      daily_count: 6,
+      range: "all",
+      tag_whitelist: [],
+      tag_blacklist: [],
+    },
+  });
+
+  // Modals & Lightbox & Rename dialog
+  let searchOpen = $state(false);
+  let settingsOpen = $state(false);
+  let lightboxState = $state<{ attachments: Attachment[]; index: number } | null>(null);
+  let renameState = $state<{ oldPath: string; newPath: string } | null>(null);
+  let toastMsg = $state<string | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showToast(msg: string) {
+    toastMsg = msg;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastMsg = null;
+    }, 2400);
+  }
+
+  let flatTags = $derived.by(() => {
+    const out: string[] = [];
+    const walk = (nodes: TagTreeNode[]) => {
+      for (const n of nodes) {
+        out.push(n.full_path);
+        walk(n.children);
+      }
+    };
+    walk(tagTree);
+    return out;
+  });
+
+  let viewTitle = $derived.by(() => {
+    switch (activeView) {
+      case "pinned_starred":
+        return "置顶与星标";
+      case "daily_review":
+        return "每日回顾";
+      case "random_walk":
+        return "随机漫步";
+      case "trash":
+        return "回收站";
+      default:
+        return "全部笔记";
+    }
+  });
+
+  let hasActiveFilters = $derived(
+    selectedTags.length > 0 ||
+      selectedDate !== null ||
+      filterStarred ||
+      filterHasImages ||
+      highlightKeyword.length > 0
+  );
+
+  async function loadAll() {
+    const [sBundle, ov, hm, tree] = await Promise.all([
+      api.getSettingsBundle(),
+      api.getOverviewStats(),
+      api.getHeatmap(91),
+      api.getTagTree(),
+    ]);
+    settings = sBundle;
+    stats = ov;
+    heatmap = hm;
+    tagTree = tree;
+    await loadCurrentViewData();
+  }
+
+  async function loadCurrentViewData() {
+    if (activeView === "daily_review") {
+      dailyReview = await api.getDailyReview();
+      return;
+    }
+    if (activeView === "random_walk") {
+      return;
+    }
+
+    const viewParam =
+      activeView === "trash"
+        ? "trash"
+        : activeView === "pinned_starred"
+          ? "pinned_starred"
+          : "all";
+
+    memos = await api.listMemos({
+      view: viewParam,
+      tags: selectedTags,
+      date: selectedDate,
+      is_starred: filterStarred ? true : null,
+      has_attachments: filterHasImages ? true : null,
+      search: highlightKeyword || null,
+      limit: 200,
+    });
+  }
+
+  onMount(() => {
+    void loadAll();
+  });
+
+  function handleGlobalKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      searchOpen = !searchOpen;
+    }
+  }
+
+  function handleSelectView(view: NavView) {
+    activeView = view;
+    selectedTags = [];
+    selectedDate = null;
+    filterStarred = false;
+    filterHasImages = false;
+    highlightKeyword = "";
+    void loadCurrentViewData();
+  }
+
+  function handleSelectDate(date: string | null) {
+    selectedDate = date;
+    if (date && (activeView === "daily_review" || activeView === "random_walk" || activeView === "trash")) {
+      activeView = "all";
+    }
+    void loadCurrentViewData();
+  }
+
+  function handleSelectTag(path: string, multi: boolean) {
+    if (activeView === "daily_review" || activeView === "random_walk" || activeView === "trash") {
+      activeView = "all";
+    }
+    if (multi) {
+      if (selectedTags.includes(path)) {
+        selectedTags = selectedTags.filter((t) => t !== path);
+      } else {
+        selectedTags = [...selectedTags, path];
+      }
+    } else {
+      if (selectedTags.length === 1 && selectedTags[0] === path) {
+        selectedTags = [];
+      } else {
+        selectedTags = [path];
+      }
+    }
+    void loadCurrentViewData();
+  }
+
+  function clearAllFilters() {
+    selectedTags = [];
+    selectedDate = null;
+    filterStarred = false;
+    filterHasImages = false;
+    highlightKeyword = "";
+    void loadCurrentViewData();
+  }
+
+  async function handleCreateMemo(payload: {
+    content: string;
+    addedAttachmentIds: string[];
+    removedAttachmentIds: string[];
+  }) {
+    await api.createMemo({
+      content: payload.content,
+      attachment_ids: payload.addedAttachmentIds,
+    });
+    showToast("已记录卡片");
+    await loadAll();
+  }
+
+  async function handleToggleTagPin(path: string) {
+    const pinned = await api.toggleTagPin(path);
+    showToast(pinned ? `已置顶 #${path}` : `已取消置顶 #${path}`);
+    tagTree = await api.getTagTree();
+  }
+
+  async function handleConfirmRenameTag() {
+    if (!renameState) return;
+    const oldP = renameState.oldPath.trim();
+    const newP = renameState.newPath.trim().replace(/^#+/, "");
+    if (!newP || newP === oldP) {
+      renameState = null;
+      return;
+    }
+    try {
+      const updated = await api.renameTag(oldP, newP);
+      selectedTags = selectedTags.map((t) =>
+        t === oldP ? newP : t.startsWith(`${oldP}/`) ? `${newP}${t.slice(oldP.length)}` : t
+      );
+      showToast(`已重命名标签，更新了 ${updated} 张卡片`);
+      renameState = null;
+      await loadAll();
+    } catch (e) {
+      showToast(`重命名失败：${String(e)}`);
+    }
+  }
+
+  async function handleCleanEmptyTags() {
+    const removed = await api.cleanEmptyTags();
+    showToast(removed > 0 ? `已清理 ${removed} 个空标签` : "当前没有空标签");
+    tagTree = await api.getTagTree();
+  }
+
+  async function handleEmptyTrash() {
+    const count = await api.emptyTrash();
+    showToast(`已彻底清空回收站 (${count} 张卡片)`);
+    await loadAll();
+  }
+
+  async function handleJumpMemo(id: string) {
+    activeView = "all";
+    selectedTags = [];
+    selectedDate = null;
+    filterStarred = false;
+    filterHasImages = false;
+    await loadCurrentViewData();
+
+    focusedMemoId = id;
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`memo-${id}`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    setTimeout(() => {
+      if (focusedMemoId === id) focusedMemoId = null;
+    }, 2600);
+  }
+
+  async function handleSearchSelect(memo: MemoDetail, kw: string) {
+    searchOpen = false;
+    highlightKeyword = kw;
+    await handleJumpMemo(memo.id);
+  }
+</script>
+
+<svelte:window onkeydown={handleGlobalKeydown} />
+
+<div class="app-shell">
+  <Sidebar
+    {activeView}
+    {stats}
+    {heatmap}
+    {tagTree}
+    {selectedTags}
+    {selectedDate}
+    onSelectView={handleSelectView}
+    onSelectDate={handleSelectDate}
+    onSelectTag={handleSelectTag}
+    onToggleTagPin={handleToggleTagPin}
+    onRenameTag={(path) => (renameState = { oldPath: path, newPath: path })}
+    onCleanEmptyTags={handleCleanEmptyTags}
+    onOpenSettings={() => (settingsOpen = true)}
+  />
+
+  <main class="workspace">
+    <!-- Top Workspace Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 class="view-title">{viewTitle}</h1>
+
+        {#if hasActiveFilters}
+          <div class="active-chips">
+            {#each selectedTags as tag (tag)}
+              <span class="chip">
+                <Hash size={11} /> {tag}
+                <button
+                  type="button"
+                  onclick={() => {
+                    selectedTags = selectedTags.filter((t) => t !== tag);
+                    void loadCurrentViewData();
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            {/each}
+
+            {#if selectedDate}
+              <span class="chip">
+                <Calendar size={11} /> {selectedDate}
+                <button type="button" onclick={() => handleSelectDate(null)}>
+                  <X size={11} />
+                </button>
+              </span>
+            {/if}
+
+            {#if filterStarred}
+              <span class="chip">
+                <Star size={11} /> 星标
+                <button
+                  type="button"
+                  onclick={() => {
+                    filterStarred = false;
+                    void loadCurrentViewData();
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            {/if}
+
+            {#if filterHasImages}
+              <span class="chip">
+                <ImageIcon size={11} /> 含图
+                <button
+                  type="button"
+                  onclick={() => {
+                    filterHasImages = false;
+                    void loadCurrentViewData();
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            {/if}
+
+            {#if highlightKeyword}
+              <span class="chip">
+                搜索: {highlightKeyword}
+                <button
+                  type="button"
+                  onclick={() => {
+                    highlightKeyword = "";
+                    void loadCurrentViewData();
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            {/if}
+
+            <button type="button" class="clear-chips-btn" onclick={clearAllFilters}>
+              清除筛选
+            </button>
+          </div>
+        {/if}
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="search-trigger" onclick={() => (searchOpen = true)}>
+          <Search size={14} />
+          <span>搜索笔记...</span>
+          <kbd>Ctrl+K</kbd>
+        </button>
+
+        {#if activeView === "all" || activeView === "pinned_starred"}
+          <div class="filter-menu-wrap">
+            <button
+              type="button"
+              class="filter-btn"
+              class:active={filterStarred || filterHasImages}
+              onclick={() => (filterMenuOpen = !filterMenuOpen)}
+            >
+              <SlidersHorizontal size={14} /> 筛选
+            </button>
+
+            {#if filterMenuOpen}
+              <div
+                class="popover-backdrop"
+                role="presentation"
+                onclick={() => (filterMenuOpen = false)}
+              ></div>
+              <div class="filter-popover">
+                <button
+                  type="button"
+                  class:checked={filterStarred}
+                  onclick={() => {
+                    filterStarred = !filterStarred;
+                    void loadCurrentViewData();
+                  }}
+                >
+                  <Star size={13} /> 仅看星标收藏
+                </button>
+                <button
+                  type="button"
+                  class:checked={filterHasImages}
+                  onclick={() => {
+                    filterHasImages = !filterHasImages;
+                    void loadCurrentViewData();
+                  }}
+                >
+                  <ImageIcon size={13} /> 仅看含图片卡片
+                </button>
+                <div class="filter-hint">提示：按住 Ctrl 点击左侧多个标签可组合筛选</div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if activeView === "trash" && memos.length > 0}
+          <button type="button" class="empty-trash-btn" onclick={handleEmptyTrash}>
+            <Trash2 size={14} /> 清空回收站
+          </button>
+        {/if}
+      </div>
+    </header>
+
+    <!-- Scrollable Main Content Column -->
+    <div class="content-scroll">
+      <div class="content-column">
+        {#if activeView === "daily_review"}
+          <DailyReviewView
+            review={dailyReview}
+            timezone={settings.timezone}
+            onOpenSettings={() => (settingsOpen = true)}
+            onTagClick={(tag) => handleSelectTag(tag, false)}
+            onJumpMemo={handleJumpMemo}
+            onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
+            onChanged={loadAll}
+            onToast={showToast}
+          />
+        {:else if activeView === "random_walk"}
+          <RandomWalkView
+            timezone={settings.timezone}
+            onTagClick={(tag) => handleSelectTag(tag, false)}
+            onJumpMemo={handleJumpMemo}
+            onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
+            onChanged={loadAll}
+            onToast={showToast}
+          />
+        {:else}
+          <!-- Pinned Quick Capture Card at top of timeline -->
+          {#if activeView !== "trash"}
+            <section class="capture-section">
+              <MemoEditor
+                placeholder="现在的想法是...（支持 #多级标签、@引用卡片、表格、粘贴截图，Ctrl+Enter 发送）"
+                timezone={settings.timezone}
+                onSubmit={handleCreateMemo}
+              />
+            </section>
+          {:else}
+            <div class="trash-notice">
+              回收站中的卡片将保留 30 天，到期自动彻底清空；恢复后标签与反向链接将立即还原。
+            </div>
+          {/if}
+
+          <!-- Memo Stream -->
+          <section class="stream-section">
+            {#if memos.length === 0}
+              <div class="empty-stream">
+                {#if activeView === "trash"}
+                  <p>回收站是空的</p>
+                {:else if hasActiveFilters}
+                  <p>当前筛选条件下没有匹配的卡片</p>
+                  <button type="button" class="reset-btn" onclick={clearAllFilters}>查看全部笔记</button>
+                {:else}
+                  <p>还没有任何卡片，在上方写下第一条想法吧 ✨</p>
+                {/if}
+              </div>
+            {:else}
+              {#each memos as memo (memo.id)}
+                <MemoCard
+                  {memo}
+                  timezone={settings.timezone}
+                  isTrash={activeView === "trash"}
+                  {highlightKeyword}
+                  focused={focusedMemoId === memo.id}
+                  onTagClick={(tag) => handleSelectTag(tag, false)}
+                  onJumpMemo={handleJumpMemo}
+                  onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
+                  onChanged={loadAll}
+                  onToast={showToast}
+                />
+              {/each}
+            {/if}
+          </section>
+        {/if}
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- Ctrl+K Search Modal -->
+{#if searchOpen}
+  <SearchModal
+    timezone={settings.timezone}
+    availableTags={flatTags}
+    onClose={() => (searchOpen = false)}
+    onSelectMemo={handleSearchSelect}
+  />
+{/if}
+
+<!-- Settings Modal -->
+{#if settingsOpen}
+  <SettingsModal
+    {settings}
+    onClose={() => (settingsOpen = false)}
+    onSaved={loadAll}
+    onToast={showToast}
+  />
+{/if}
+
+<!-- Fullscreen Image Lightbox -->
+{#if lightboxState}
+  <Lightbox
+    attachments={lightboxState.attachments}
+    initialIndex={lightboxState.index}
+    onClose={() => (lightboxState = null)}
+  />
+{/if}
+
+<!-- Tag Rename Modal -->
+{#if renameState}
+  <div
+    class="rename-backdrop"
+    role="dialog"
+    aria-modal="true"
+    tabindex="-1"
+    onclick={() => (renameState = null)}
+    onkeydown={(e) => e.key === "Escape" && (renameState = null)}
+  >
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="rename-modal" onclick={(e) => e.stopPropagation()}>
+      <h3>重命名标签</h3>
+      <p>将批量更新关联卡片正文中的 <code>#{renameState.oldPath}</code> 及子标签，并同步迁移置顶状态与回顾规则。</p>
+      <input
+        type="text"
+        bind:value={renameState.newPath}
+        placeholder="输入新的标签路径"
+        onkeydown={(e) => e.key === "Enter" && void handleConfirmRenameTag()}
+      />
+      <div class="rename-actions">
+        <button type="button" class="btn-sec" onclick={() => (renameState = null)}>取消</button>
+        <button type="button" class="btn-pri" onclick={handleConfirmRenameTag}>确认重命名</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Toast Feedback -->
+{#if toastMsg}
+  <div class="toast">{toastMsg}</div>
+{/if}
+
+<style>
+  .app-shell {
+    display: flex;
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
+    background: var(--bg-canvas);
+  }
+
+  .workspace {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+  }
+
+  .topbar {
+    height: 54px;
+    flex-shrink: 0;
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--border-light);
+    background: rgba(245, 246, 247, 0.9);
+    backdrop-filter: blur(8px);
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+  }
+
+  .view-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+
+  .active-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 2px 0;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .chip button {
+    border: none;
+    background: transparent;
+    padding: 0;
+    display: inline-flex;
+    color: var(--accent-deep);
+    opacity: 0.7;
+  }
+  .chip button:hover {
+    opacity: 1;
+  }
+
+  .clear-chips-btn {
+    border: none;
+    background: transparent;
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    padding: 2px 6px;
+  }
+  .clear-chips-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .search-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid var(--border-light);
+    background: #fff;
+    border-radius: 8px;
+    padding: 5px 10px;
+    color: var(--text-muted);
+    font-size: 13px;
+    min-width: 196px;
+    transition: border-color 0.14s ease;
+  }
+  .search-trigger:hover {
+    border-color: var(--accent);
+    color: var(--text-secondary);
+  }
+  .search-trigger kbd {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 5px;
+    background: var(--bg-subtle);
+    border-radius: 4px;
+    color: var(--text-muted);
+  }
+
+  .filter-menu-wrap {
+    position: relative;
+  }
+
+  .filter-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--border-light);
+    background: #fff;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+  .filter-btn:hover,
+  .filter-btn.active {
+    border-color: var(--accent);
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+  }
+
+  .popover-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+  }
+
+  .filter-popover {
+    position: absolute;
+    top: 36px;
+    right: 0;
+    z-index: 41;
+    width: 220px;
+    background: #fff;
+    border-radius: 10px;
+    box-shadow: var(--shadow-popover);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .filter-popover button {
+    border: none;
+    background: transparent;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--text-primary);
+  }
+  .filter-popover button:hover {
+    background: var(--bg-subtle);
+  }
+  .filter-popover button.checked {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    font-weight: 500;
+  }
+
+  .filter-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 6px 8px 3px;
+    border-top: 1px solid #f2f4f6;
+    margin-top: 2px;
+  }
+
+  .empty-trash-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid #fca5a5;
+    background: var(--danger-soft);
+    color: var(--danger);
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  .content-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 24px 48px;
+  }
+
+  .content-column {
+    max-width: 740px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .trash-notice {
+    font-size: 12.5px;
+    color: #92400e;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 10px;
+    padding: 10px 14px;
+  }
+
+  .stream-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .empty-stream {
+    text-align: center;
+    padding: 56px 20px;
+    color: var(--text-muted);
+  }
+  .empty-stream p {
+    margin: 0 0 12px;
+  }
+
+  .reset-btn {
+    border: 1px solid var(--border-light);
+    background: #fff;
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+  .reset-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent-deep);
+  }
+
+  .rename-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 960;
+    background: rgba(15, 23, 42, 0.36);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .rename-modal {
+    width: 400px;
+    max-width: 90vw;
+    background: #fff;
+    border-radius: 12px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow-popover);
+  }
+  .rename-modal h3 {
+    margin: 0 0 6px;
+    font-size: 15px;
+  }
+  .rename-modal p {
+    margin: 0 0 12px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+  .rename-modal input {
+    width: 100%;
+    border: 1px solid var(--border-light);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 13.5px;
+    outline: none;
+    margin-bottom: 14px;
+  }
+  .rename-modal input:focus {
+    border-color: var(--accent);
+  }
+  .rename-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .btn-sec {
+    border: 1px solid var(--border-light);
+    background: #fff;
+    border-radius: 7px;
+    padding: 6px 13px;
+    font-size: 13px;
+  }
+  .btn-pri {
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-size: 13px;
+  }
+
+  .toast {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1200;
+    background: rgba(24, 28, 35, 0.9);
+    color: #fff;
+    padding: 8px 16px;
+    border-radius: 99px;
+    font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    pointer-events: none;
+  }
+</style>

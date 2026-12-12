@@ -1,0 +1,1100 @@
+<script lang="ts">
+  import { onMount, onDestroy } from "svelte";
+  import { Editor } from "@tiptap/core";
+  import StarterKit from "@tiptap/starter-kit";
+  import Highlight from "@tiptap/extension-highlight";
+  import Link from "@tiptap/extension-link";
+  import Placeholder from "@tiptap/extension-placeholder";
+  import Table from "@tiptap/extension-table";
+  import TableRow from "@tiptap/extension-table-row";
+  import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+  import {
+    Hash,
+    Image as ImageIcon,
+    Bold,
+    Italic,
+    Strikethrough,
+    Highlighter,
+    Code,
+    List,
+    ListOrdered,
+    Table as TableIcon,
+    AtSign,
+    FileCode2,
+    Send,
+    X,
+    ArrowUpToLine,
+    ArrowDownToLine,
+    ArrowLeftToLine,
+    ArrowRightToLine,
+    Trash2,
+    Rows3,
+    Columns3,
+  } from "lucide-svelte";
+
+  import {
+    api,
+    attachmentMediaUrl,
+    formatMemoTimestamp,
+    type Attachment,
+    type MemoDetail,
+  } from "../lib/api";
+  import { markdownToTiptapDoc, tiptapDocToMarkdown } from "../lib/markdown";
+  import {
+    SingleLineTableCell,
+    SingleLineTableHeader,
+    SyntaxHighlightExtension,
+    TableSingleLineGuard,
+  } from "../lib/tiptap-extensions";
+
+  interface Props {
+    initialContent?: string;
+    initialAttachments?: Attachment[];
+    placeholder?: string;
+    submitLabel?: string;
+    showCancel?: boolean;
+    compact?: boolean;
+    timezone?: string;
+    onSubmit: (payload: {
+      content: string;
+      addedAttachmentIds: string[];
+      removedAttachmentIds: string[];
+    }) => Promise<void> | void;
+    onCancel?: () => void;
+  }
+
+  let {
+    initialContent = "",
+    initialAttachments = [],
+    placeholder = "现在的想法是...",
+    submitLabel = "发送",
+    showCancel = false,
+    compact = false,
+    timezone = "Asia/Shanghai",
+    onSubmit,
+    onCancel,
+  }: Props = $props();
+
+  let editorEl = $state<HTMLDivElement | null>(null);
+  let editor = $state<Editor | null>(null);
+  let sourceMode = $state(false);
+  let rawMarkdown = $state("");
+  let isSubmitting = $state(false);
+  let isDragOver = $state(false);
+  let showFormatBar = $state(false);
+  let isInTable = $state(false);
+
+  // Active formatting flags
+  let activeBold = $state(false);
+  let activeItalic = $state(false);
+  let activeStrike = $state(false);
+  let activeHighlight = $state(false);
+  let activeCode = $state(false);
+  let activeBullet = $state(false);
+  let activeOrdered = $state(false);
+
+  // Attachments state
+  let attachments = $state<Attachment[]>([]);
+  let initialAttachmentIdSet = new Set<string>();
+  let addedAttachmentIds = $state<string[]>([]);
+  let removedAttachmentIds = $state<string[]>([]);
+  let thumbFallbacks = $state<Record<string, string>>({});
+
+  // Autocomplete popup state (`#` tags or `@` memo refs)
+  type PopupKind = "tag" | "ref" | null;
+  let popupKind = $state<PopupKind>(null);
+  let popupQuery = $state("");
+  let popupTriggerRange = $state<{ from: number; to: number } | null>(null);
+  let tagSuggestions = $state<string[]>([]);
+  let refSuggestions = $state<MemoDetail[]>([]);
+  let popupIndex = $state(0);
+  let popupPos = $state<{ top: number; left: number }>({ top: 44, left: 16 });
+  let containerEl = $state<HTMLDivElement | null>(null);
+
+  function syncToolbarState(ed: Editor) {
+    activeBold = ed.isActive("bold");
+    activeItalic = ed.isActive("italic");
+    activeStrike = ed.isActive("strike");
+    activeHighlight = ed.isActive("highlight");
+    activeCode = ed.isActive("code");
+    activeBullet = ed.isActive("bulletList");
+    activeOrdered = ed.isActive("orderedList");
+    isInTable = ed.isActive("table");
+  }
+
+  onMount(() => {
+    rawMarkdown = initialContent;
+    attachments = [...initialAttachments];
+    initialAttachmentIdSet = new Set(initialAttachments.map((a) => a.id));
+
+    const ed = new Editor({
+      element: editorEl!,
+      extensions: [
+        StarterKit.configure({
+          heading: false,
+          blockquote: false,
+          horizontalRule: false,
+        }),
+        Highlight,
+        Link.configure({
+          autolink: true,
+          openOnClick: false,
+          linkOnPaste: true,
+        }),
+        Placeholder.configure({
+          placeholder,
+        }),
+        Table.configure({
+          resizable: false,
+          allowTableNodeSelection: false,
+        }),
+        TableRow,
+        SingleLineTableCell,
+        SingleLineTableHeader,
+        TableSingleLineGuard,
+        SyntaxHighlightExtension,
+      ],
+      content: markdownToTiptapDoc(initialContent),
+      editorProps: {
+        handleKeyDown: (_view, event) => {
+          // Ctrl+Enter submits immediately
+          if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+            event.preventDefault();
+            void handleSubmit();
+            return true;
+          }
+          // Autocomplete keyboard navigation
+          if (popupKind !== null) {
+            const count = popupKind === "tag" ? tagSuggestions.length : refSuggestions.length;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              closePopup();
+              return true;
+            }
+            if (event.key === "ArrowDown" && count > 0) {
+              event.preventDefault();
+              popupIndex = (popupIndex + 1) % count;
+              return true;
+            }
+            if (event.key === "ArrowUp" && count > 0) {
+              event.preventDefault();
+              popupIndex = (popupIndex - 1 + count) % count;
+              return true;
+            }
+            if ((event.key === "Enter" || event.key === "Tab") && count > 0) {
+              event.preventDefault();
+              if (popupKind === "tag") {
+                applyTagSuggestion(tagSuggestions[popupIndex]);
+              } else {
+                applyRefSuggestion(refSuggestions[popupIndex]);
+              }
+              return true;
+            }
+          }
+          return false;
+        },
+        handlePaste: (_view, event) => {
+          const items = event.clipboardData?.items;
+          if (!items) return false;
+          const imageFiles: File[] = [];
+          for (const item of items) {
+            if (item.type.startsWith("image/")) {
+              const f = item.getAsFile();
+              if (f) imageFiles.push(f);
+            }
+          }
+          if (imageFiles.length > 0) {
+            event.preventDefault();
+            void stageFiles(imageFiles);
+            return true;
+          }
+          return false;
+        },
+      },
+      onUpdate: ({ editor: e }) => {
+        syncToolbarState(e);
+        void detectAutocomplete(e);
+      },
+      onSelectionUpdate: ({ editor: e }) => {
+        syncToolbarState(e);
+        void detectAutocomplete(e);
+      },
+    });
+
+    editor = ed;
+    syncToolbarState(ed);
+  });
+
+  onDestroy(() => {
+    editor?.destroy();
+  });
+
+  function closePopup() {
+    popupKind = null;
+    popupQuery = "";
+    popupTriggerRange = null;
+    popupIndex = 0;
+  }
+
+  async function detectAutocomplete(ed: Editor) {
+    if (sourceMode) {
+      closePopup();
+      return;
+    }
+    const { state, view } = ed;
+    const { from, empty } = state.selection;
+    if (!empty || ed.isActive("codeBlock") || ed.isActive("code")) {
+      closePopup();
+      return;
+    }
+
+    const resolvedFrom = state.selection.$from;
+    const textBefore = resolvedFrom.parent.textBetween(
+      0,
+      resolvedFrom.parentOffset,
+      "\ufffc",
+      "\ufffc"
+    );
+
+    // Compute popup position relative to container
+    const updatePopupCoords = () => {
+      try {
+        const coords = view.coordsAtPos(from);
+        const box = containerEl?.getBoundingClientRect();
+        if (box) {
+          popupPos = {
+            top: Math.max(32, coords.bottom - box.top + 6),
+            left: Math.min(Math.max(12, coords.left - box.left), Math.max(12, box.width - 260)),
+          };
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    // 1. Check `#tag` trigger
+    const tagMatch = textBefore.match(/(^|[^A-Za-z0-9_#])#([\p{L}\p{N}/_-]*)$/u);
+    if (tagMatch) {
+      const prefix = tagMatch[2];
+      const triggerFrom = from - prefix.length - 1;
+      popupKind = "tag";
+      popupQuery = prefix;
+      popupTriggerRange = { from: triggerFrom, to: from };
+      updatePopupCoords();
+      try {
+        const list = await api.suggestTags(prefix, 10);
+        const normalized = prefix.replace(/\/+$/, "").replace(/\/+/g, "/");
+        if (normalized && !list.includes(normalized)) {
+          tagSuggestions = [normalized, ...list];
+        } else {
+          tagSuggestions = list;
+        }
+        popupIndex = 0;
+      } catch {
+        tagSuggestions = [];
+      }
+      return;
+    }
+
+    // 2. Check `@` memo reference trigger (skip if already complete `@memo:<26 chars>`)
+    const refMatch = textBefore.match(/(^|[^A-Za-z0-9_])@([^\s@]{0,24})$/);
+    if (refMatch && !/^memo:[0-9A-Za-z]{26}$/.test(refMatch[2])) {
+      const query = refMatch[2];
+      const triggerFrom = from - query.length - 1;
+      popupKind = "ref";
+      popupQuery = query;
+      popupTriggerRange = { from: triggerFrom, to: from };
+      updatePopupCoords();
+      try {
+        refSuggestions = await api.listMemos({
+          view: "all",
+          search: query.trim() ? query.trim() : null,
+          limit: 8,
+        });
+        popupIndex = 0;
+      } catch {
+        refSuggestions = [];
+      }
+      return;
+    }
+
+    closePopup();
+  }
+
+  function applyTagSuggestion(tag: string) {
+    if (!editor || !popupTriggerRange) return;
+    editor
+      .chain()
+      .focus()
+      .deleteRange(popupTriggerRange)
+      .insertContent(`#${tag} `)
+      .run();
+    closePopup();
+  }
+
+  function applyRefSuggestion(memo: MemoDetail) {
+    if (!editor || !popupTriggerRange) return;
+    editor
+      .chain()
+      .focus()
+      .deleteRange(popupTriggerRange)
+      .insertContent(`@memo:${memo.id} `)
+      .run();
+    closePopup();
+  }
+
+  function toggleSourceMode() {
+    if (!editor) return;
+    if (!sourceMode) {
+      rawMarkdown = tiptapDocToMarkdown(editor.getJSON());
+      sourceMode = true;
+      closePopup();
+    } else {
+      editor.commands.setContent(markdownToTiptapDoc(rawMarkdown));
+      sourceMode = false;
+      editor.commands.focus("end");
+    }
+  }
+
+  function getCurrentMarkdown(): string {
+    if (sourceMode) return rawMarkdown.trim();
+    if (!editor) return "";
+    return tiptapDocToMarkdown(editor.getJSON()).trim();
+  }
+
+  function insertTable() {
+    if (sourceMode) {
+      rawMarkdown +=
+        (rawMarkdown && !rawMarkdown.endsWith("\n") ? "\n" : "") +
+        "| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n";
+      return;
+    }
+    editor
+      ?.chain()
+      .focus()
+      .insertTable({ rows: 2, cols: 3, withHeaderRow: true })
+      .run();
+  }
+
+  function triggerHash() {
+    if (sourceMode) {
+      rawMarkdown += " #";
+      return;
+    }
+    editor?.chain().focus().insertContent("#").run();
+  }
+
+  function triggerAtRef() {
+    if (sourceMode) {
+      rawMarkdown += " @";
+      return;
+    }
+    editor?.chain().focus().insertContent("@").run();
+  }
+
+  async function pickImageFiles() {
+    try {
+      const selected = await openFileDialog({
+        multiple: true,
+        filters: [
+          {
+            name: "图片",
+            extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+          },
+        ],
+      });
+      if (!selected) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      for (const path of paths) {
+        const att = await api.stageAttachmentFile(path);
+        attachments = [...attachments, att];
+        addedAttachmentIds = [...addedAttachmentIds, att.id];
+      }
+    } catch (e) {
+      console.error("pickImageFiles failed:", e);
+    }
+  }
+
+  async function stageFiles(files: File[]) {
+    for (const file of files) {
+      if (!file.type.startsWith("image/")) continue;
+      try {
+        const buf = await file.arrayBuffer();
+        const att = await api.stageAttachmentBytes(Array.from(new Uint8Array(buf)));
+        attachments = [...attachments, att];
+        addedAttachmentIds = [...addedAttachmentIds, att.id];
+      } catch (e) {
+        console.error("stageAttachmentBytes failed:", e);
+      }
+    }
+  }
+
+  async function removeAttachment(att: Attachment) {
+    attachments = attachments.filter((a) => a.id !== att.id);
+    if (initialAttachmentIdSet.has(att.id)) {
+      removedAttachmentIds = [...removedAttachmentIds, att.id];
+    } else {
+      addedAttachmentIds = addedAttachmentIds.filter((id) => id !== att.id);
+      try {
+        await api.cancelStagedAttachment(att.id);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    isDragOver = false;
+    const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
+      f.type.startsWith("image/")
+    );
+    if (files.length > 0) {
+      void stageFiles(files);
+    }
+  }
+
+  async function handleThumbError(att: Attachment) {
+    if (thumbFallbacks[att.id]) return;
+    try {
+      thumbFallbacks[att.id] = await api.getAttachmentDataUrl(att.id, true);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleSubmit() {
+    if (isSubmitting) return;
+    const content = getCurrentMarkdown();
+    if (!content && attachments.length === 0) return;
+
+    isSubmitting = true;
+    try {
+      await onSubmit({
+        content,
+        addedAttachmentIds: [...addedAttachmentIds],
+        removedAttachmentIds: [...removedAttachmentIds],
+      });
+      // Reset if this is the top capture composer (not inline edit)
+      if (!showCancel) {
+        rawMarkdown = "";
+        attachments = [];
+        addedAttachmentIds = [];
+        removedAttachmentIds = [];
+        editor?.commands.clearContent();
+        closePopup();
+      }
+    } finally {
+      isSubmitting = false;
+    }
+  }
+
+  async function handleCancel() {
+    for (const id of addedAttachmentIds) {
+      try {
+        await api.cancelStagedAttachment(id);
+      } catch {
+        // ignore
+      }
+    }
+    onCancel?.();
+  }
+
+  function handleSourceKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      void handleSubmit();
+    }
+  }
+</script>
+
+<div
+  bind:this={containerEl}
+  class="editor-card"
+  class:compact
+  class:drag-over={isDragOver}
+  role="region"
+  aria-label="笔记编辑器"
+  ondragover={(e) => {
+    e.preventDefault();
+    isDragOver = true;
+  }}
+  ondragleave={() => (isDragOver = false)}
+  ondrop={handleDrop}
+>
+  <!-- Floating Table Row/Col Toolbar -->
+  {#if isInTable && !sourceMode && editor}
+    <div class="table-floating-bar">
+      <span class="table-bar-label"><TableIcon size={12} /> 表格</span>
+      <button type="button" title="上方插入行" onclick={() => editor?.chain().focus().addRowBefore().run()}>
+        <ArrowUpToLine size={13} /> 行上
+      </button>
+      <button type="button" title="下方插入行" onclick={() => editor?.chain().focus().addRowAfter().run()}>
+        <ArrowDownToLine size={13} /> 行下
+      </button>
+      <button type="button" title="左侧插入列" onclick={() => editor?.chain().focus().addColumnBefore().run()}>
+        <ArrowLeftToLine size={13} /> 列左
+      </button>
+      <button type="button" title="右侧插入列" onclick={() => editor?.chain().focus().addColumnAfter().run()}>
+        <ArrowRightToLine size={13} /> 列右
+      </button>
+      <span class="bar-sep"></span>
+      <button type="button" class="danger" title="删除当前行" onclick={() => editor?.chain().focus().deleteRow().run()}>
+        <Rows3 size={13} /> 删行
+      </button>
+      <button type="button" class="danger" title="删除当前列" onclick={() => editor?.chain().focus().deleteColumn().run()}>
+        <Columns3 size={13} /> 删列
+      </button>
+      <button type="button" class="danger" title="删除整表" onclick={() => editor?.chain().focus().deleteTable().run()}>
+        <Trash2 size={13} /> 删表
+      </button>
+    </div>
+  {/if}
+
+  <!-- Editor surface -->
+  <div class="editor-body" class:hidden={sourceMode} bind:this={editorEl}></div>
+
+  {#if sourceMode}
+    <textarea
+      class="source-textarea"
+      bind:value={rawMarkdown}
+      {placeholder}
+      rows={compact ? 3 : 5}
+      onkeydown={handleSourceKeydown}
+    ></textarea>
+  {/if}
+
+  <!-- Autocomplete Popup (`#` Tag or `@` Memo Ref) -->
+  {#if popupKind === "tag" && tagSuggestions.length > 0}
+    <div class="autocomplete-popup" style="top: {popupPos.top}px; left: {popupPos.left}px;">
+      <div class="popup-header">选择或新建标签</div>
+      {#each tagSuggestions as tag, idx (tag)}
+        <button
+          type="button"
+          class="popup-item"
+          class:selected={idx === popupIndex}
+          onmousedown={(e) => {
+            e.preventDefault();
+            applyTagSuggestion(tag);
+          }}
+        >
+          <span class="popup-tag-hash">#</span>
+          <span class="popup-tag-text">{tag}</span>
+        </button>
+      {/each}
+    </div>
+  {:else if popupKind === "ref"}
+    <div class="autocomplete-popup ref-popup" style="top: {popupPos.top}px; left: {popupPos.left}px;">
+      <div class="popup-header">引用历史卡片</div>
+      {#if refSuggestions.length === 0}
+        <div class="popup-empty">无匹配历史卡片</div>
+      {:else}
+        {#each refSuggestions as memo, idx (memo.id)}
+          <button
+            type="button"
+            class="popup-item ref-item"
+            class:selected={idx === popupIndex}
+            onmousedown={(e) => {
+              e.preventDefault();
+              applyRefSuggestion(memo);
+            }}
+          >
+            <span class="ref-date">{formatMemoTimestamp(memo.created_at, timezone)}</span>
+            <span class="ref-preview">{memo.content.replace(/\s+/g, " ").slice(0, 60)}</span>
+          </button>
+        {/each}
+      {/if}
+    </div>
+  {/if}
+
+  <!-- Staged / Attached Image Thumbnails -->
+  {#if attachments.length > 0}
+    <div class="attachment-strip">
+      {#each attachments as att (att.id)}
+        <div class="thumb-item">
+          <img
+            src={thumbFallbacks[att.id] ?? attachmentMediaUrl(att.id, true)}
+            alt="附件预览"
+            onerror={() => handleThumbError(att)}
+          />
+          <button
+            type="button"
+            class="thumb-remove"
+            title="移除图片"
+            onclick={() => removeAttachment(att)}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  <!-- Collapsible Aa format sub-bar -->
+  {#if showFormatBar && !sourceMode && editor}
+    <div class="format-subbar">
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={activeBold}
+        title="加粗 (Ctrl+B)"
+        onclick={() => editor?.chain().focus().toggleBold().run()}
+      >
+        <Bold size={14} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={activeItalic}
+        title="斜体 (Ctrl+I)"
+        onclick={() => editor?.chain().focus().toggleItalic().run()}
+      >
+        <Italic size={14} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={activeStrike}
+        title="删除线"
+        onclick={() => editor?.chain().focus().toggleStrike().run()}
+      >
+        <Strikethrough size={14} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={activeHighlight}
+        title="高亮 (==text==)"
+        onclick={() => editor?.chain().focus().toggleHighlight().run()}
+      >
+        <Highlighter size={14} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={activeCode}
+        title="行内代码"
+        onclick={() => editor?.chain().focus().toggleCode().run()}
+      >
+        <Code size={14} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn text-btn"
+        title="代码块"
+        onclick={() => editor?.chain().focus().toggleCodeBlock().run()}
+      >
+        {"```"}
+      </button>
+    </div>
+  {/if}
+
+  <!-- Bottom Toolbar (DESIGN.md 2.8) -->
+  <div class="editor-toolbar">
+    <div class="toolbar-left">
+      <button type="button" class="tool-btn" title="插入标签 (#)" onclick={triggerHash}>
+        <Hash size={15} />
+      </button>
+      <button type="button" class="tool-btn" title="添加图片（支持拖拽 / 粘贴截图）" onclick={pickImageFiles}>
+        <ImageIcon size={15} />
+      </button>
+
+      <span class="tool-divider"></span>
+
+      <button
+        type="button"
+        class="tool-btn text-btn"
+        class:active={showFormatBar}
+        title="文字格式 (加粗/斜体/删除线/高亮/代码)"
+        disabled={sourceMode}
+        onclick={() => (showFormatBar = !showFormatBar)}
+      >
+        Aa
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={activeBullet}
+        title="无序列表"
+        disabled={sourceMode}
+        onclick={() => editor?.chain().focus().toggleBulletList().run()}
+      >
+        <List size={15} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={activeOrdered}
+        title="有序列表"
+        disabled={sourceMode}
+        onclick={() => editor?.chain().focus().toggleOrderedList().run()}
+      >
+        <ListOrdered size={15} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={isInTable}
+        title="插入极简表格 (3×2)"
+        onclick={insertTable}
+      >
+        <TableIcon size={15} />
+      </button>
+
+      <span class="tool-divider"></span>
+
+      <button type="button" class="tool-btn" title="引用历史卡片 (@)" onclick={triggerAtRef}>
+        <AtSign size={15} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={sourceMode}
+        title={sourceMode ? "切回即时渲染模式" : "切换纯文本 Markdown 源码模式"}
+        onclick={toggleSourceMode}
+      >
+        <FileCode2 size={15} />
+      </button>
+    </div>
+
+    <div class="toolbar-right">
+      {#if showCancel}
+        <button type="button" class="cancel-btn" onclick={handleCancel}>取消</button>
+      {/if}
+      <button
+        type="button"
+        class="send-btn"
+        disabled={isSubmitting}
+        title="Ctrl+Enter 快速发送"
+        onclick={handleSubmit}
+      >
+        <Send size={13} />
+        <span>{submitLabel}</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<style>
+  .editor-card {
+    position: relative;
+    background: var(--bg-card);
+    border: 1.5px solid var(--border-card);
+    border-radius: var(--radius-lg);
+    padding: 14px 16px 10px;
+    box-shadow: var(--shadow-card);
+    transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .editor-card:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(48, 207, 121, 0.1);
+  }
+
+  .editor-card.drag-over {
+    border-color: var(--accent-strong);
+    background: #f5fdf8;
+  }
+
+  .editor-card.compact {
+    padding: 10px 12px 8px;
+  }
+
+  .editor-body.hidden {
+    display: none;
+  }
+
+  .source-textarea {
+    width: 100%;
+    border: none;
+    outline: none;
+    resize: vertical;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.65;
+    background: #fafbfc;
+    border-radius: 6px;
+    padding: 8px 10px;
+    min-height: 82px;
+  }
+
+  .table-floating-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 5px 8px;
+    margin-bottom: 8px;
+    background: #f6f8fa;
+    border: 1px solid var(--border-light);
+    border-radius: 8px;
+    font-size: 12px;
+  }
+
+  .table-bar-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-muted);
+    font-weight: 500;
+    margin-right: 4px;
+  }
+
+  .table-floating-bar button {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    border: none;
+    background: #fff;
+    border: 1px solid var(--border-light);
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+  .table-floating-bar button:hover {
+    border-color: var(--accent);
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+  }
+  .table-floating-bar button.danger:hover {
+    border-color: #fca5a5;
+    color: var(--danger);
+    background: var(--danger-soft);
+  }
+
+  .bar-sep {
+    width: 1px;
+    height: 14px;
+    background: var(--border-light);
+    margin: 0 2px;
+  }
+
+  .autocomplete-popup {
+    position: absolute;
+    z-index: 40;
+    min-width: 200px;
+    max-width: 300px;
+    max-height: 240px;
+    overflow-y: auto;
+    background: #fff;
+    border-radius: 10px;
+    box-shadow: var(--shadow-popover);
+    padding: 4px;
+  }
+
+  .ref-popup {
+    min-width: 280px;
+    max-width: 360px;
+  }
+
+  .popup-header {
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 4px 8px;
+    border-bottom: 1px solid #f2f4f6;
+    margin-bottom: 2px;
+  }
+
+  .popup-empty {
+    padding: 10px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12.5px;
+  }
+
+  .popup-item {
+    width: 100%;
+    text-align: left;
+    border: none;
+    background: transparent;
+    padding: 6px 8px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+  .popup-item.selected,
+  .popup-item:hover {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+  }
+
+  .popup-tag-hash {
+    color: var(--accent-strong);
+    font-weight: 600;
+  }
+
+  .popup-item.ref-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+  }
+
+  .ref-date {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .ref-preview {
+    font-size: 12.5px;
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .attachment-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-light);
+  }
+
+  .thumb-item {
+    position: relative;
+    width: 68px;
+    height: 68px;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--border-light);
+    background: #f3f4f6;
+  }
+
+  .thumb-item img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .thumb-remove {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(15, 23, 42, 0.68);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  .thumb-remove:hover {
+    background: var(--danger);
+  }
+
+  .format-subbar {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    margin-top: 8px;
+    padding: 4px 6px;
+    background: #f8f9fa;
+    border-radius: 7px;
+    width: fit-content;
+  }
+
+  .editor-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid #f2f3f5;
+    gap: 8px;
+  }
+
+  .toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-wrap: wrap;
+  }
+
+  .tool-divider {
+    width: 1px;
+    height: 15px;
+    background: var(--border-light);
+    margin: 0 5px;
+  }
+
+  .tool-btn {
+    border: none;
+    background: transparent;
+    height: 28px;
+    min-width: 28px;
+    padding: 0 6px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .tool-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+  .tool-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+  }
+  .tool-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .tool-btn.text-btn {
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .cancel-btn {
+    border: 1px solid var(--border-light);
+    background: #fff;
+    color: var(--text-secondary);
+    border-radius: 7px;
+    padding: 4px 12px;
+    font-size: 13px;
+  }
+  .cancel-btn:hover {
+    background: var(--bg-subtle);
+  }
+
+  .send-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    font-size: 13px;
+    padding: 5px 14px;
+    border-radius: 7px;
+    transition: background 0.15s ease, transform 0.1s ease;
+  }
+  .send-btn:hover:not(:disabled) {
+    background: var(--accent-strong);
+  }
+  .send-btn:active:not(:disabled) {
+    transform: translateY(0.5px);
+  }
+  .send-btn:disabled {
+    opacity: 0.6;
+  }
+</style>

@@ -1,0 +1,340 @@
+:root {
+  --bg-canvas: #f5f6f7;
+  --bg-sidebar: #f5f6f7;
+  --bg-card: #ffffff;
+  --bg-subtle: #eff1f3;
+  --bg-hover: #eaecef;
+  --bg-active: #e6f7ee;
+  --border-light: #e7eaed;
+  --border-card: #eceef0;
+  --text-primary: #1f2329;
+  --text-secondary: #5c6370;
+  --text-muted: #8f959e;
+  --accent: #30cf79;
+  --accent-strong: #22b365;
+  --accent-deep: #168649;
+  --accent-soft: #e9f9f0;
+  --accent-soft-hover: #d7f4e4;
+  --danger: #e5484d;
+  --danger-soft: #ffecec;
+  --warning: #f5a524;
+  --highlight-bg: #fff3a8;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card-hover: 0 4px 14px rgba(15, 23, 42, 0.06);
+  --shadow-popover: 0 8px 28px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.05);
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Hiragino Sans GB", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+input,
+textarea,
+select {
+  font-family: inherit;
+  color: inherit;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(143, 149, 158, 0.28);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(143, 149, 158, 0.48);
+}
+
+/* Tiptap editor content styles */
+.ProseMirror {
+  outline: none;
+  min-height: 76px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.ProseMirror p {
+  margin: 0 0 6px 0;
+}
+.ProseMirror p:last-child {
+  margin-bottom: 0;
+}
+
+.ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--text-muted);
+  pointer-events: none;
+  height: 0;
+}
+
+.ProseMirror ul,
+.ProseMirror ol {
+  margin: 4px 0 8px 0;
+  padding-left: 20px;
+}
+
+.ProseMirror li {
+  margin: 2px 0;
+}
+
+.ProseMirror code {
+  background: #f1f3f5;
+  color: #c7254e;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.ProseMirror pre {
+  background: #f6f8fa;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 6px 0;
+  overflow-x: auto;
+}
+
+.ProseMirror pre code {
+  background: none;
+  color: var(--text-primary);
+  padding: 0;
+  font-size: 12.5px;
+}
+
+.ProseMirror mark {
+  background: var(--highlight-bg);
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+.ProseMirror a {
+  color: var(--accent-deep);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Minimal interactive GFM Table styles (editor & card view) */
+.ProseMirror table,
+.memo-markdown table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 8px 0;
+  font-size: 13px;
+  table-layout: auto;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid #e2e6ea;
+}
+
+.ProseMirror th,
+.ProseMirror td,
+.memo-markdown th,
+.memo-markdown td {
+  border: 1px solid #e2e6ea;
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: middle;
+  min-width: 72px;
+  position: relative;
+}
+
+.ProseMirror th,
+.memo-markdown th {
+  background: #f6f8fa;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ProseMirror td p,
+.ProseMirror th p {
+  margin: 0;
+}
+
+.ProseMirror .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(48, 207, 121, 0.12);
+  pointer-events: none;
+}
+
+/* Tag & Reference inline highlights in editor */
+.editor-tag-pill {
+  color: var(--accent-deep);
+  background: var(--accent-soft);
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-weight: 500;
+}
+
+.editor-ref-pill {
+  color: #2563eb;
+  background: #eff6ff;
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* Rendered Markdown inside Memo Cards */
+.memo-markdown p {
+  margin: 0 0 6px 0;
+}
+.memo-markdown p:last-child {
+  margin-bottom: 0;
+}
+.memo-markdown ul,
+.memo-markdown ol {
+  margin: 4px 0 8px 0;
+  padding-left: 20px;
+}
+.memo-markdown li {
+  margin: 2px 0;
+}
+.memo-markdown code {
+  background: #f1f3f5;
+  color: #c7254e;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.memo-markdown pre {
+  background: #f6f8fa;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 6px 0;
+  overflow-x: auto;
+}
+.memo-markdown pre code {
+  background: none;
+  color: var(--text-primary);
+  padding: 0;
+}
+.memo-markdown a {
+  color: var(--accent-deep);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.memo-markdown blockquote {
+  margin: 6px 0;
+  padding: 2px 12px;
+  border-left: 3px solid var(--accent);
+  color: var(--text-secondary);
+  background: #f9fafb;
+  border-radius: 0 6px 6px 0;
+}
+.memo-markdown h1,
+.memo-markdown h2,
+.memo-markdown h3,
+.memo-markdown h4 {
+  margin: 8px 0 4px 0;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.memo-markdown h1 { font-size: 17px; }
+.memo-markdown h2 { font-size: 15.5px; }
+.memo-markdown h3 { font-size: 14.5px; }
+
+.memo-highlight {
+  background: var(--highlight-bg);
+  color: inherit;
+  padding: 0 3px;
+  border-radius: 3px;
+}
+
+.search-hit {
+  background: #fde68a;
+  color: #78350f;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+.memo-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  margin: 0 1px;
+  transition: background 0.14s ease;
+}
+.memo-tag-chip:hover {
+  background: var(--accent-soft-hover);
+}
+
+.memo-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #dbeafe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  margin: 0 2px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: baseline;
+  transition: background 0.14s ease;
+}
+.memo-ref-chip:hover {
+  background: #dbeafe;
+}
+.memo-ref-chip.deleted {
+  border-color: var(--border-light);
+  background: #f3f4f6;
+  color: var(--text-muted);
+  text-decoration: line-through;
+  cursor: default;
+}

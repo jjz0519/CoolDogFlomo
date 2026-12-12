@@ -1,0 +1,248 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface FlagUpdatedAt {
+  is_pinned?: string | null;
+  is_starred?: string | null;
+  review_excluded?: string | null;
+  deleted_at?: string | null;
+}
+
+export interface Attachment {
+  id: string;
+  memo_id: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  sha256: string;
+  drive_file_id?: string | null;
+  thumb_drive_file_id?: string | null;
+  drive_rel_path: string;
+  local_path?: string | null;
+  local_thumb_path?: string | null;
+  updated_at: string;
+  server_updated_at?: string | null;
+  deleted_at?: string | null;
+}
+
+export interface MemoSummary {
+  id: string;
+  content_preview: string;
+  created_at: string;
+  is_deleted: boolean;
+  is_purged: boolean;
+}
+
+export interface MemoDetail {
+  id: string;
+  content: string;
+  content_hash: string;
+  tags: string[];
+  referenced_ids: string[];
+  annotation_of?: string | null;
+  attachment_ids: string[];
+  is_pinned: boolean;
+  is_starred: boolean;
+  review_excluded: boolean;
+  flag_updated_at: FlagUpdatedAt;
+  last_reviewed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at?: string | null;
+  deleted_at?: string | null;
+  purged_at?: string | null;
+  attachments: Attachment[];
+  annotation_parent?: MemoSummary | null;
+  annotations: MemoSummary[];
+  references: MemoSummary[];
+  backlinks: MemoSummary[];
+}
+
+export interface CreateMemoInput {
+  content: string;
+  annotation_of?: string | null;
+  attachment_ids?: string[];
+  is_pinned?: boolean;
+  is_starred?: boolean;
+}
+
+export interface UpdateMemoInput {
+  content?: string;
+  add_attachment_ids?: string[];
+  remove_attachment_ids?: string[];
+}
+
+export type MemoViewFilter = "all" | "pinned_starred" | "trash";
+
+export interface ListMemosQuery {
+  view?: MemoViewFilter;
+  tags?: string[];
+  date?: string | null;
+  date_from?: string | null;
+  date_to?: string | null;
+  has_attachments?: boolean | null;
+  is_starred?: boolean | null;
+  is_pinned?: boolean | null;
+  search?: string | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface TagTreeNode {
+  name: string;
+  full_path: string;
+  count: number;
+  is_pinned: boolean;
+  children: TagTreeNode[];
+}
+
+export interface OverviewStats {
+  total_memos: number;
+  total_tags: number;
+  total_days: number;
+  trash_count: number;
+}
+
+export interface HeatmapDay {
+  date: string;
+  count: number;
+  level: number;
+}
+
+export interface ReviewRule {
+  daily_count: number;
+  range: string;
+  tag_whitelist: string[];
+  tag_blacklist: string[];
+}
+
+export interface DailyReviewItem {
+  memo: MemoDetail;
+  reason: "on_this_day" | "spaced_interval" | "long_unreviewed" | string;
+  reviewed_today: boolean;
+}
+
+export interface DailyReviewResult {
+  date: string;
+  items: DailyReviewItem[];
+}
+
+export interface SettingsBundle {
+  timezone: string;
+  review_rule: ReviewRule;
+}
+
+export const api = {
+  createMemo: (input: CreateMemoInput) =>
+    invoke<MemoDetail>("create_memo", {
+      input: {
+        content: input.content,
+        annotation_of: input.annotation_of ?? null,
+        attachment_ids: input.attachment_ids ?? [],
+        is_pinned: input.is_pinned ?? false,
+        is_starred: input.is_starred ?? false,
+      },
+    }),
+
+  updateMemo: (id: string, input: UpdateMemoInput) =>
+    invoke<MemoDetail>("update_memo", {
+      id,
+      input: {
+        content: input.content ?? null,
+        add_attachment_ids: input.add_attachment_ids ?? [],
+        remove_attachment_ids: input.remove_attachment_ids ?? [],
+      },
+    }),
+
+  getMemo: (id: string) => invoke<MemoDetail>("get_memo", { id }),
+
+  listMemos: (query: ListMemosQuery = {}) =>
+    invoke<MemoDetail[]>("list_memos", {
+      query: {
+        view: query.view ?? "all",
+        tags: query.tags ?? [],
+        date: query.date ?? null,
+        date_from: query.date_from ?? null,
+        date_to: query.date_to ?? null,
+        has_attachments: query.has_attachments ?? null,
+        is_starred: query.is_starred ?? null,
+        is_pinned: query.is_pinned ?? null,
+        search: query.search ?? null,
+        limit: query.limit ?? 200,
+        offset: query.offset ?? 0,
+      },
+    }),
+
+  togglePin: (id: string) => invoke<MemoDetail>("toggle_pin", { id }),
+  toggleStar: (id: string) => invoke<MemoDetail>("toggle_star", { id }),
+  setReviewExcluded: (id: string, excluded: boolean) =>
+    invoke<MemoDetail>("set_review_excluded", { id, excluded }),
+  markReviewed: (id: string) => invoke<MemoDetail>("mark_reviewed", { id }),
+
+  softDeleteMemo: (id: string) => invoke<void>("soft_delete_memo", { id }),
+  restoreMemo: (id: string) => invoke<MemoDetail>("restore_memo", { id }),
+  purgeMemo: (id: string) => invoke<void>("purge_memo", { id }),
+  emptyTrash: () => invoke<number>("empty_trash"),
+
+  stageAttachmentBytes: (bytes: number[]) =>
+    invoke<Attachment>("stage_attachment_bytes", { bytes }),
+  stageAttachmentFile: (path: string) =>
+    invoke<Attachment>("stage_attachment_file", { path }),
+  cancelStagedAttachment: (id: string) =>
+    invoke<void>("cancel_staged_attachment", { id }),
+  getAttachmentDataUrl: (id: string, thumb = false) =>
+    invoke<string>("get_attachment_data_url", { id, thumb }),
+
+  getTagTree: () => invoke<TagTreeNode[]>("get_tag_tree"),
+  suggestTags: (prefix: string, limit = 15) =>
+    invoke<string[]>("suggest_tags", { prefix, limit }),
+  toggleTagPin: (path: string) => invoke<boolean>("toggle_tag_pin", { path }),
+  renameTag: (oldPath: string, newPath: string) =>
+    invoke<number>("rename_tag", { oldPath, newPath }),
+  cleanEmptyTags: () => invoke<number>("clean_empty_tags"),
+
+  getOverviewStats: () => invoke<OverviewStats>("get_overview_stats"),
+  getHeatmap: (days = 91) => invoke<HeatmapDay[]>("get_heatmap", { days }),
+
+  getDailyReview: () => invoke<DailyReviewResult>("get_daily_review"),
+  randomWalkNext: (visitedIds: string[], currentId?: string | null) =>
+    invoke<MemoDetail | null>("random_walk_next", {
+      visitedIds,
+      currentId: currentId ?? null,
+    }),
+
+  getSettingsBundle: () => invoke<SettingsBundle>("get_settings_bundle"),
+  setTimezone: (timezone: string) => invoke<void>("set_timezone", { timezone }),
+  setReviewRule: (rule: ReviewRule) => invoke<void>("set_review_rule", { rule }),
+};
+
+export function attachmentMediaUrl(id: string, thumb = false): string {
+  return `http://cooldog-media.localhost/${encodeURIComponent(id)}${thumb ? "?thumb=1" : ""}`;
+}
+
+export function formatMemoTimestamp(isoUtc: string, timezone: string): string {
+  if (!isoUtc) return "";
+  try {
+    const date = new Date(isoUtc);
+    const parts = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(date);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "00";
+    return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
+  } catch {
+    return isoUtc.slice(0, 16).replace("T", " ");
+  }
+}
+
+export function daysRemainingInTrash(deletedAt?: string | null): number {
+  if (!deletedAt) return 30;
+  const elapsedMs = Date.now() - new Date(deletedAt).getTime();
+  const elapsedDays = Math.floor(elapsedMs / (1000 * 60 * 60 * 24));
+  return Math.max(0, 30 - elapsedDays);
+}

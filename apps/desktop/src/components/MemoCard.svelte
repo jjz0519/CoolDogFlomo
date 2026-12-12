@@ -1,0 +1,745 @@
+<script lang="ts">
+  import {
+    MoreHorizontal,
+    Pin,
+    Star,
+    MessageSquarePlus,
+    Pencil,
+    Copy,
+    Trash2,
+    RotateCcw,
+    Link2,
+    CornerDownRight,
+    ChevronDown,
+    ChevronRight,
+    Check,
+  } from "lucide-svelte";
+
+  import {
+    api,
+    attachmentMediaUrl,
+    daysRemainingInTrash,
+    formatMemoTimestamp,
+    type Attachment,
+    type MemoDetail,
+  } from "../lib/api";
+  import { renderMemoCardHtml } from "../lib/markdown";
+  import MemoEditor from "./MemoEditor.svelte";
+
+  interface Props {
+    memo: MemoDetail;
+    timezone: string;
+    isTrash?: boolean;
+    highlightKeyword?: string;
+    focused?: boolean;
+    onTagClick: (tag: string) => void;
+    onJumpMemo: (id: string) => void;
+    onOpenLightbox: (attachments: Attachment[], index: number) => void;
+    onChanged: () => Promise<void> | void;
+    onToast: (msg: string) => void;
+  }
+
+  let {
+    memo,
+    timezone,
+    isTrash = false,
+    highlightKeyword = "",
+    focused = false,
+    onTagClick,
+    onJumpMemo,
+    onOpenLightbox,
+    onChanged,
+    onToast,
+  }: Props = $props();
+
+  let menuOpen = $state(false);
+  let editing = $state(false);
+  let annotating = $state(false);
+  let connectionsOpen = $state(false);
+  let copied = $state(false);
+  let thumbFallbacks = $state<Record<string, string>>({});
+
+  let renderedHtml = $derived(
+    renderMemoCardHtml(memo.content, memo.references, highlightKeyword)
+  );
+
+  let connectionCount = $derived(
+    memo.annotations.length + memo.references.length + memo.backlinks.length
+  );
+
+  function handleBodyClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const tagBtn = target.closest<HTMLElement>("[data-tag]");
+    if (tagBtn?.dataset.tag) {
+      e.preventDefault();
+      onTagClick(tagBtn.dataset.tag);
+      return;
+    }
+    const refBtn = target.closest<HTMLElement>("[data-memo-ref]");
+    if (refBtn?.dataset.memoRef && !refBtn.classList.contains("deleted")) {
+      e.preventDefault();
+      onJumpMemo(refBtn.dataset.memoRef);
+    }
+  }
+
+  async function handleTogglePin() {
+    menuOpen = false;
+    await api.togglePin(memo.id);
+    await onChanged();
+  }
+
+  async function handleToggleStar() {
+    menuOpen = false;
+    await api.toggleStar(memo.id);
+    await onChanged();
+  }
+
+  async function handleCopy() {
+    menuOpen = false;
+    try {
+      await navigator.clipboard.writeText(memo.content);
+      copied = true;
+      onToast("已复制纯文本");
+      setTimeout(() => (copied = false), 1500);
+    } catch {
+      onToast("复制失败");
+    }
+  }
+
+  async function handleCopyRefId() {
+    menuOpen = false;
+    try {
+      await navigator.clipboard.writeText(`@memo:${memo.id}`);
+      onToast("已复制卡片引用语法");
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleSoftDelete() {
+    menuOpen = false;
+    await api.softDeleteMemo(memo.id);
+    onToast("已移入回收站");
+    await onChanged();
+  }
+
+  async function handleRestore() {
+    menuOpen = false;
+    await api.restoreMemo(memo.id);
+    onToast("已从回收站恢复");
+    await onChanged();
+  }
+
+  async function handlePurge() {
+    menuOpen = false;
+    await api.purgeMemo(memo.id);
+    onToast("已彻底删除卡片");
+    await onChanged();
+  }
+
+  async function handleSaveEdit(payload: {
+    content: string;
+    addedAttachmentIds: string[];
+    removedAttachmentIds: string[];
+  }) {
+    await api.updateMemo(memo.id, {
+      content: payload.content,
+      add_attachment_ids: payload.addedAttachmentIds,
+      remove_attachment_ids: payload.removedAttachmentIds,
+    });
+    editing = false;
+    onToast("已保存修改");
+    await onChanged();
+  }
+
+  async function handleCreateAnnotation(payload: {
+    content: string;
+    addedAttachmentIds: string[];
+    removedAttachmentIds: string[];
+  }) {
+    await api.createMemo({
+      content: payload.content,
+      annotation_of: memo.id,
+      attachment_ids: payload.addedAttachmentIds,
+    });
+    annotating = false;
+    connectionsOpen = true;
+    onToast("已添加批注");
+    await onChanged();
+  }
+
+  async function handleThumbError(att: Attachment) {
+    if (thumbFallbacks[att.id]) return;
+    try {
+      thumbFallbacks[att.id] = await api.getAttachmentDataUrl(att.id, true);
+    } catch {
+      // ignore
+    }
+  }
+</script>
+
+<article class="memo-card" class:focused id="memo-{memo.id}">
+  {#if editing}
+    <MemoEditor
+      initialContent={memo.content}
+      initialAttachments={memo.attachments}
+      submitLabel="保存"
+      showCancel={true}
+      compact={true}
+      {timezone}
+      onSubmit={handleSaveEdit}
+      onCancel={() => (editing = false)}
+    />
+  {:else}
+    <!-- Header -->
+    <div class="card-header">
+      <div class="card-meta">
+        <span class="card-time">{formatMemoTimestamp(memo.created_at, timezone)}</span>
+        {#if memo.is_pinned && !isTrash}
+          <span class="badge pin-badge"><Pin size={11} /> 置顶</span>
+        {/if}
+        {#if isTrash}
+          <span class="badge trash-badge">剩余 {daysRemainingInTrash(memo.deleted_at)} 天自动清空</span>
+        {/if}
+      </div>
+
+      <div class="card-actions">
+        {#if !isTrash}
+          <button
+            type="button"
+            class="icon-btn"
+            class:starred={memo.is_starred}
+            title={memo.is_starred ? "取消星标" : "星标收藏"}
+            onclick={handleToggleStar}
+          >
+            <Star size={14} fill={memo.is_starred ? "currentColor" : "none"} />
+          </button>
+
+          <button
+            type="button"
+            class="icon-btn"
+            title="写批注"
+            onclick={() => (annotating = !annotating)}
+          >
+            <MessageSquarePlus size={14} />
+          </button>
+
+          <div class="menu-wrap">
+            <button
+              type="button"
+              class="icon-btn"
+              title="更多操作"
+              onclick={() => (menuOpen = !menuOpen)}
+            >
+              <MoreHorizontal size={15} />
+            </button>
+
+            {#if menuOpen}
+              <div
+                class="dropdown-backdrop"
+                role="presentation"
+                onclick={() => (menuOpen = false)}
+              ></div>
+              <div class="dropdown-menu">
+                <button
+                  type="button"
+                  onclick={() => {
+                    menuOpen = false;
+                    editing = true;
+                  }}
+                >
+                  <Pencil size={13} /> 编辑
+                </button>
+                <button type="button" onclick={handleTogglePin}>
+                  <Pin size={13} /> {memo.is_pinned ? "取消置顶" : "置顶卡片"}
+                </button>
+                <button type="button" onclick={handleToggleStar}>
+                  <Star size={13} /> {memo.is_starred ? "取消星标" : "星标收藏"}
+                </button>
+                <button
+                  type="button"
+                  onclick={() => {
+                    menuOpen = false;
+                    annotating = true;
+                  }}
+                >
+                  <MessageSquarePlus size={13} /> 添加批注
+                </button>
+                <button type="button" onclick={handleCopy}>
+                  {#if copied}<Check size={13} />{:else}<Copy size={13} />{/if} 复制纯文本
+                </button>
+                <button type="button" onclick={handleCopyRefId}>
+                  <Link2 size={13} /> 复制引用链接
+                </button>
+                <div class="menu-divider"></div>
+                <button type="button" class="danger" onclick={handleSoftDelete}>
+                  <Trash2 size={13} /> 移入回收站
+                </button>
+              </div>
+            {/if}
+          </div>
+        {:else}
+          <button type="button" class="trash-action restore" onclick={handleRestore}>
+            <RotateCcw size={13} /> 恢复
+          </button>
+          <button type="button" class="trash-action purge" onclick={handlePurge}>
+            <Trash2 size={13} /> 彻底删除
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <!-- Annotation Parent Indicator -->
+    {#if memo.annotation_parent}
+      <button
+        type="button"
+        class="annotation-parent-bar"
+        class:deleted={memo.annotation_parent.is_deleted || memo.annotation_parent.is_purged}
+        disabled={memo.annotation_parent.is_deleted || memo.annotation_parent.is_purged}
+        onclick={() => memo.annotation_parent && onJumpMemo(memo.annotation_parent.id)}
+      >
+        <CornerDownRight size={12} />
+        <span class="ap-label">批注自</span>
+        <span class="ap-text">{memo.annotation_parent.content_preview}</span>
+      </button>
+    {/if}
+
+    <!-- Markdown Body -->
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="memo-markdown" onclick={handleBodyClick}>
+      {@html renderedHtml}
+    </div>
+
+    <!-- Image Attachments Grid (independent at bottom of card) -->
+    {#if memo.attachments.length > 0}
+      <div class="card-attachments">
+        {#each memo.attachments as att, idx (att.id)}
+          <button
+            type="button"
+            class="card-thumb-btn"
+            style="aspect-ratio: {Math.max(0.6, Math.min(1.8, att.width / Math.max(1, att.height)))}"
+            onclick={() => onOpenLightbox(memo.attachments, idx)}
+          >
+            <img
+              src={thumbFallbacks[att.id] ?? attachmentMediaUrl(att.id, true)}
+              alt="图片附件"
+              loading="lazy"
+              onerror={() => handleThumbError(att)}
+            />
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    <!-- Connections Footer (Annotations / Forward Refs / Backlinks) -->
+    {#if connectionCount > 0}
+      <div class="connections-bar">
+        <button
+          type="button"
+          class="connections-toggle"
+          onclick={() => (connectionsOpen = !connectionsOpen)}
+        >
+          {#if connectionsOpen}
+            <ChevronDown size={13} />
+          {:else}
+            <ChevronRight size={13} />
+          {/if}
+          <span>
+            {#if memo.annotations.length > 0}批注 {memo.annotations.length}{/if}
+            {#if memo.annotations.length > 0 && (memo.references.length > 0 || memo.backlinks.length > 0)} · {/if}
+            {#if memo.references.length > 0}引用 {memo.references.length}{/if}
+            {#if memo.references.length > 0 && memo.backlinks.length > 0} · {/if}
+            {#if memo.backlinks.length > 0}被引用 {memo.backlinks.length}{/if}
+          </span>
+        </button>
+
+        {#if connectionsOpen}
+          <div class="connections-panel">
+            {#if memo.annotations.length > 0}
+              <div class="conn-group">
+                <div class="conn-title">批注 ({memo.annotations.length})</div>
+                {#each memo.annotations as item (item.id)}
+                  <button type="button" class="conn-item" onclick={() => onJumpMemo(item.id)}>
+                    <span class="conn-date">{formatMemoTimestamp(item.created_at, timezone)}</span>
+                    <span class="conn-preview">{item.content_preview}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
+            {#if memo.references.length > 0}
+              <div class="conn-group">
+                <div class="conn-title">引用了 ({memo.references.length})</div>
+                {#each memo.references as item (item.id)}
+                  <button
+                    type="button"
+                    class="conn-item"
+                    class:deleted={item.is_deleted || item.is_purged}
+                    disabled={item.is_deleted || item.is_purged}
+                    onclick={() => onJumpMemo(item.id)}
+                  >
+                    {#if item.created_at}
+                      <span class="conn-date">{formatMemoTimestamp(item.created_at, timezone)}</span>
+                    {/if}
+                    <span class="conn-preview">{item.content_preview}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
+            {#if memo.backlinks.length > 0}
+              <div class="conn-group">
+                <div class="conn-title">被以下卡片引用 ({memo.backlinks.length})</div>
+                {#each memo.backlinks as item (item.id)}
+                  <button type="button" class="conn-item" onclick={() => onJumpMemo(item.id)}>
+                    <span class="conn-date">{formatMemoTimestamp(item.created_at, timezone)}</span>
+                    <span class="conn-preview">{item.content_preview}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Inline Annotation Composer -->
+    {#if annotating}
+      <div class="inline-annotation-box">
+        <div class="inline-ann-title">为这条卡片添加批注</div>
+        <MemoEditor
+          placeholder="写下你的新思考或补充..."
+          submitLabel="发送批注"
+          showCancel={true}
+          compact={true}
+          {timezone}
+          onSubmit={handleCreateAnnotation}
+          onCancel={() => (annotating = false)}
+        />
+      </div>
+    {/if}
+  {/if}
+</article>
+
+<style>
+  .memo-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-lg);
+    padding: 15px 18px;
+    box-shadow: var(--shadow-card);
+    transition: box-shadow 0.16s ease, border-color 0.2s ease;
+  }
+
+  .memo-card:hover {
+    box-shadow: var(--shadow-card-hover);
+  }
+
+  .memo-card.focused {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(48, 207, 121, 0.18);
+  }
+
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    gap: 8px;
+  }
+
+  .card-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .card-time {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-weight: 500;
+  }
+
+  .pin-badge {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+  }
+
+  .trash-badge {
+    background: #fef3c7;
+    color: #92400e;
+  }
+
+  .card-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0.55;
+    transition: opacity 0.14s ease;
+  }
+
+  .memo-card:hover .card-actions,
+  .card-actions:focus-within {
+    opacity: 1;
+  }
+
+  .icon-btn {
+    border: none;
+    background: transparent;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  .icon-btn:hover {
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+  }
+  .icon-btn.starred {
+    color: var(--warning);
+    opacity: 1;
+  }
+
+  .menu-wrap {
+    position: relative;
+  }
+
+  .dropdown-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+  }
+
+  .dropdown-menu {
+    position: absolute;
+    top: 30px;
+    right: 0;
+    z-index: 31;
+    width: 152px;
+    background: #fff;
+    border-radius: 10px;
+    box-shadow: var(--shadow-popover);
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .dropdown-menu button {
+    border: none;
+    background: transparent;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .dropdown-menu button:hover {
+    background: var(--bg-subtle);
+  }
+  .dropdown-menu button.danger {
+    color: var(--danger);
+  }
+  .dropdown-menu button.danger:hover {
+    background: var(--danger-soft);
+  }
+
+  .menu-divider {
+    height: 1px;
+    background: var(--border-light);
+    margin: 4px 2px;
+  }
+
+  .trash-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--border-light);
+    background: #fff;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 12px;
+  }
+  .trash-action.restore:hover {
+    border-color: var(--accent);
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+  }
+  .trash-action.purge {
+    color: var(--danger);
+  }
+  .trash-action.purge:hover {
+    border-color: #fca5a5;
+    background: var(--danger-soft);
+  }
+
+  .annotation-parent-bar {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    text-align: left;
+    border: none;
+    background: #f6f8fa;
+    border-left: 2.5px solid var(--accent);
+    border-radius: 0 6px 6px 0;
+    padding: 4px 9px;
+    margin-bottom: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .annotation-parent-bar:hover:not(:disabled) {
+    background: var(--accent-soft);
+  }
+  .annotation-parent-bar.deleted {
+    border-left-color: var(--text-muted);
+    color: var(--text-muted);
+    cursor: default;
+  }
+  .ap-label {
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .ap-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .card-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .card-thumb-btn {
+    border: 1px solid var(--border-light);
+    background: #f3f4f6;
+    border-radius: 8px;
+    overflow: hidden;
+    padding: 0;
+    height: 112px;
+    max-width: 200px;
+    transition: transform 0.14s ease, box-shadow 0.14s ease;
+  }
+  .card-thumb-btn:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.1);
+  }
+  .card-thumb-btn img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .connections-bar {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid #f2f4f6;
+  }
+
+  .connections-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    padding: 2px 4px;
+    border-radius: 5px;
+  }
+  .connections-toggle:hover {
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .connections-panel {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 10px;
+    background: #f9fafb;
+    border-radius: 8px;
+  }
+
+  .conn-group {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .conn-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .conn-item {
+    border: none;
+    background: #fff;
+    border: 1px solid #eceef0;
+    border-radius: 6px;
+    padding: 5px 8px;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+  .conn-item:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .conn-item.deleted {
+    color: var(--text-muted);
+    text-decoration: line-through;
+    cursor: default;
+  }
+
+  .conn-date {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .conn-preview {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .inline-annotation-box {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--border-light);
+  }
+
+  .inline-ann-title {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+  }
+</style>

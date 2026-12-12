@@ -1,0 +1,375 @@
+<script lang="ts">
+  import {
+    FileText,
+    Star,
+    Sparkles,
+    Compass,
+    Trash2,
+    Settings,
+    Eraser,
+    WifiOff,
+  } from "lucide-svelte";
+  import type { HeatmapDay, OverviewStats, TagTreeNode } from "../lib/api";
+  import Heatmap from "./Heatmap.svelte";
+  import TagTree from "./TagTree.svelte";
+
+  export type NavView = "all" | "pinned_starred" | "daily_review" | "random_walk" | "trash";
+
+  interface Props {
+    activeView: NavView;
+    stats: OverviewStats;
+    heatmap: HeatmapDay[];
+    tagTree: TagTreeNode[];
+    selectedTags: string[];
+    selectedDate: string | null;
+    onSelectView: (view: NavView) => void;
+    onSelectDate: (date: string | null) => void;
+    onSelectTag: (path: string, multi: boolean) => void;
+    onToggleTagPin: (path: string) => void;
+    onRenameTag: (path: string) => void;
+    onCleanEmptyTags: () => void;
+    onOpenSettings: () => void;
+  }
+
+  let {
+    activeView,
+    stats,
+    heatmap,
+    tagTree,
+    selectedTags,
+    selectedDate,
+    onSelectView,
+    onSelectDate,
+    onSelectTag,
+    onToggleTagPin,
+    onRenameTag,
+    onCleanEmptyTags,
+    onOpenSettings,
+  }: Props = $props();
+</script>
+
+<aside class="sidebar">
+  <!-- Brand Header -->
+  <div class="brand-row">
+    <div class="brand-left">
+      <span class="brand-dot"></span>
+      <span class="brand-title">CoolDogFlomo</span>
+    </div>
+    <div class="brand-right">
+      <span class="sync-pill" title="Phase 1 离线本地优先模式">
+        <WifiOff size={11} /> 本地
+      </span>
+      <button type="button" class="gear-btn" title="设置" onclick={onOpenSettings}>
+        <Settings size={15} />
+      </button>
+    </div>
+  </div>
+
+  <!-- 3-Item Overview Stats -->
+  <div class="stats-row">
+    <div class="stat-cell">
+      <div class="stat-num">{stats.total_memos}</div>
+      <div class="stat-label">笔记</div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-num">{stats.total_tags}</div>
+      <div class="stat-label">标签</div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-num">{stats.total_days}</div>
+      <div class="stat-label">天</div>
+    </div>
+  </div>
+
+  <!-- 3-Month Calendar Heatmap -->
+  <div class="heatmap-box">
+    <Heatmap days={heatmap} {selectedDate} {onSelectDate} />
+  </div>
+
+  <!-- Core Views Navigation -->
+  <nav class="nav-list">
+    <button
+      type="button"
+      class="nav-item"
+      class:active={activeView === "all" && selectedTags.length === 0 && !selectedDate}
+      onclick={() => onSelectView("all")}
+    >
+      <FileText size={15} />
+      <span>全部笔记</span>
+    </button>
+    <button
+      type="button"
+      class="nav-item"
+      class:active={activeView === "pinned_starred"}
+      onclick={() => onSelectView("pinned_starred")}
+    >
+      <Star size={15} />
+      <span>置顶与星标</span>
+    </button>
+    <button
+      type="button"
+      class="nav-item"
+      class:active={activeView === "daily_review"}
+      onclick={() => onSelectView("daily_review")}
+    >
+      <Sparkles size={15} />
+      <span>每日回顾</span>
+    </button>
+    <button
+      type="button"
+      class="nav-item"
+      class:active={activeView === "random_walk"}
+      onclick={() => onSelectView("random_walk")}
+    >
+      <Compass size={15} />
+      <span>随机漫步</span>
+    </button>
+  </nav>
+
+  <!-- Scrollable Tag Tree -->
+  <div class="tags-section">
+    <div class="tags-header">
+      <span>全部标签</span>
+      <button
+        type="button"
+        class="clean-tags-btn"
+        title="清理无卡片的空标签"
+        onclick={onCleanEmptyTags}
+      >
+        <Eraser size={12} /> 清理空标签
+      </button>
+    </div>
+
+    <div class="tags-scroll">
+      {#if tagTree.length === 0}
+        <div class="no-tags">输入 #标签 自动创建</div>
+      {:else}
+        <TagTree
+          nodes={tagTree}
+          {selectedTags}
+          {onSelectTag}
+          onTogglePin={onToggleTagPin}
+          {onRenameTag}
+        />
+      {/if}
+    </div>
+  </div>
+
+  <!-- Footer Trash -->
+  <div class="sidebar-footer">
+    <button
+      type="button"
+      class="nav-item trash-nav"
+      class:active={activeView === "trash"}
+      onclick={() => onSelectView("trash")}
+    >
+      <Trash2 size={15} />
+      <span>回收站</span>
+      {#if stats.trash_count > 0}
+        <span class="trash-count">{stats.trash_count}</span>
+      {/if}
+    </button>
+  </div>
+</aside>
+
+<style>
+  .sidebar {
+    width: 256px;
+    flex-shrink: 0;
+    height: 100%;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border-light);
+    display: flex;
+    flex-direction: column;
+    padding: 14px 12px 10px;
+    user-select: none;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 6px 10px;
+  }
+
+  .brand-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: linear-gradient(135deg, #30cf79, #17a359);
+  }
+
+  .brand-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+  }
+
+  .brand-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .sync-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    color: var(--text-muted);
+    background: #e9ecef;
+    padding: 2px 6px;
+    border-radius: 99px;
+  }
+
+  .gear-btn {
+    border: none;
+    background: transparent;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .gear-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .stats-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    padding: 6px 4px 10px;
+    text-align: center;
+  }
+
+  .stat-num {
+    font-size: 19px;
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .stat-label {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 1px;
+  }
+
+  .heatmap-box {
+    padding: 4px 4px 10px;
+    border-bottom: 1px solid var(--border-light);
+    margin-bottom: 10px;
+  }
+
+  .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 12px;
+  }
+
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    height: 34px;
+    padding: 0 10px;
+    border: none;
+    background: transparent;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    font-size: 13.5px;
+    font-weight: 500;
+    text-align: left;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .nav-item:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .nav-item.active {
+    background: var(--accent);
+    color: #fff;
+  }
+
+  .tags-section {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tags-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .clean-tags-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    border: none;
+    background: transparent;
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 2px 5px;
+    border-radius: 5px;
+  }
+  .clean-tags-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+  }
+
+  .tags-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .no-tags {
+    padding: 12px 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .sidebar-footer {
+    padding-top: 8px;
+    border-top: 1px solid var(--border-light);
+    margin-top: 8px;
+  }
+
+  .trash-nav {
+    width: 100%;
+  }
+
+  .trash-count {
+    margin-left: auto;
+    font-size: 11px;
+    background: rgba(0, 0, 0, 0.08);
+    padding: 1px 6px;
+    border-radius: 99px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .nav-item.active .trash-count {
+    background: rgba(255, 255, 255, 0.25);
+  }
+</style>
