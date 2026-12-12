@@ -18,6 +18,21 @@ const APP_REG_VALUE_NAME: &str = "CoolDogFlomo";
 pub struct DesktopPrefs {
     #[serde(default)]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub sync_enabled: bool,
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub device_name: String,
+}
+
+pub fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Windows Desktop".to_string())
 }
 
 impl DesktopPrefs {
@@ -245,12 +260,16 @@ mod tests {
 
         let prefs = DesktopPrefs {
             minimize_to_tray: true,
+            sync_enabled: true,
+            server_url: "https://example.run.app".into(),
+            device_name: "My-PC".into(),
         };
         prefs.save(&dir).expect("save prefs");
         assert_eq!(DesktopPrefs::load(&dir), prefs);
 
         let disabled = DesktopPrefs {
             minimize_to_tray: false,
+            ..Default::default()
         };
         disabled.save(&dir).expect("save disabled prefs");
         assert_eq!(DesktopPrefs::load(&dir), disabled);

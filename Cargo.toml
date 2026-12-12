@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core-rs",
     "crates/core-uniffi",
+    "crates/server",
 ]
 exclude = [
     "apps/desktop/src-tauri",

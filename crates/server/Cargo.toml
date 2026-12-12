@@ -1,0 +1,52 @@
+[package]
+name = "cooldog-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "cooldog_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cooldog-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "verify-gcp"
+path = "src/bin/verify_gcp.rs"
+
+[[bin]]
+name = "restore-backup"
+path = "src/bin/restore_backup.rs"
+
+[[bin]]
+name = "drive-oauth"
+path = "src/bin/drive_oauth.rs"
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+chrono.workspace = true
+chrono-tz.workspace = true
+core-rs = { path = "../core-rs" }
+flate2 = "1.0"
+hex.workspace = true
+jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["trace", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid.workspace = true
+
+[dev-dependencies]
+core-rs = { path = "../core-rs", features = ["sync-http"] }
+image.workspace = true
+tempfile = "3.14"

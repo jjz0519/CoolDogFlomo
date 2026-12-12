@@ -78,6 +78,60 @@ pub fn utc_to_local_year_month(utc_iso: &str, tz: Tz) -> CoreResult<(i32, u32)> 
     ))
 }
 
+/// Convert a UTC timestamp string into a `YYYY-MM` bucket key in the user's timezone.
+pub fn utc_to_local_year_month_str(utc_iso: &str, tz: Tz) -> CoreResult<String> {
+    let (y, m) = utc_to_local_year_month(utc_iso, tz)?;
+    Ok(format!("{y:04}-{m:02}"))
+}
+
+/// Format a UTC timestamp string as `YYYY-MM-DD HH:MM:SS` in the user's timezone.
+pub fn format_local_datetime(utc_iso: &str, tz: Tz) -> CoreResult<String> {
+    let dt = parse_utc_iso(utc_iso)?;
+    Ok(dt.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// Compute the UTC `[start, end)` bounds covering a local calendar month `YYYY-MM` in `tz`.
+pub fn local_month_utc_bounds(year_month: &str, tz: Tz) -> CoreResult<(String, String)> {
+    let parts: Vec<&str> = year_month.split('-').collect();
+    if parts.len() != 2 {
+        return Err(CoreError::InvalidArgument(format!(
+            "invalid year-month '{year_month}', expected YYYY-MM"
+        )));
+    }
+    let year: i32 = parts[0]
+        .parse()
+        .map_err(|_| CoreError::InvalidArgument(format!("invalid year in '{year_month}'")))?;
+    let month: u32 = parts[1]
+        .parse()
+        .map_err(|_| CoreError::InvalidArgument(format!("invalid month in '{year_month}'")))?;
+    if !(1..=12).contains(&month) {
+        return Err(CoreError::InvalidArgument(format!(
+            "invalid month {month} in '{year_month}'"
+        )));
+    }
+    let first = NaiveDate::from_ymd_opt(year, month, 1)
+        .ok_or_else(|| CoreError::InvalidArgument(format!("invalid month '{year_month}'")))?;
+    let next_month_first = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .ok_or_else(|| CoreError::InvalidArgument("month overflow".into()))?;
+
+    let start_utc = tz
+        .from_local_datetime(&first.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .ok_or_else(|| CoreError::InvalidArgument("ambiguous local month start".into()))?
+        .with_timezone(&Utc);
+    let end_utc = tz
+        .from_local_datetime(&next_month_first.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .ok_or_else(|| CoreError::InvalidArgument("ambiguous local month end".into()))?
+        .with_timezone(&Utc);
+
+    Ok((format_utc_iso(start_utc), format_utc_iso(end_utc)))
+}
+
 /// Compute the UTC [start, end) range covering a local calendar day `YYYY-MM-DD` in `tz`.
 pub fn local_day_utc_bounds(date_str: &str, tz: Tz) -> CoreResult<(String, String)> {
     let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")

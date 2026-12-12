@@ -1,0 +1,673 @@
+use std::fs;
+use std::path::PathBuf;
+
+use chrono::Duration;
+use rusqlite::{params, OptionalExtension};
+use serde_json::Value;
+
+use crate::error::CoreResult;
+use crate::models::{Attachment, MemoSource};
+use crate::parser::parse_content;
+use crate::store::{
+    bool_to_i32, delete_fts_tx, row_to_attachment, sync_memo_refs_tx, sync_memo_tags_tx,
+    upsert_fts_tx, CoolDogStore,
+};
+use crate::sync::{
+    PullApplyStats, PushItemStatus, PushMutation, RemoteAttachment, RemoteMemo, RemoteSetting,
+    RemoteTag, SyncCursor, SyncCursors, SyncPullResponse, SyncPushRequest, SyncPushResponse,
+    SYNC_PUSH_BATCH_SIZE,
+};
+use crate::time::{format_utc_iso, parse_utc_iso, utc_to_local_year_month};
+
+impl CoolDogStore {
+    /// Count pending local outbox mutations waiting to be pushed.
+    pub fn count_pending_outbox(&self) -> CoreResult<u64> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Build the next ordered push batch (up to `max_mutations`, default `SYNC_PUSH_BATCH_SIZE = 50`).
+    /// Returns `Some((request, highest_local_seq))` or `None` if outbox is empty.
+    pub fn build_push_batch(
+        &self,
+        device_name: &str,
+        max_mutations: Option<usize>,
+    ) -> CoreResult<Option<(SyncPushRequest, i64)>> {
+        let limit = max_mutations.unwrap_or(SYNC_PUSH_BATCH_SIZE).clamp(1, SYNC_PUSH_BATCH_SIZE);
+        let entries = self.list_outbox(limit as u32)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let max_seq = entries.last().map(|e| e.local_seq).unwrap_or(0);
+        let mut mutations = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let payload: Value =
+                serde_json::from_str(&entry.payload_json).unwrap_or(Value::Null);
+            mutations.push(PushMutation {
+                local_seq: entry.local_seq,
+                entity_type: entry.entity_type,
+                entity_id: entry.entity_id,
+                op_type: entry.op_type,
+                payload,
+                base_content_hash: entry.base_content_hash,
+            });
+        }
+
+        Ok(Some((
+            SyncPushRequest {
+                device_name: device_name.to_string(),
+                mutations,
+            },
+            max_seq,
+        )))
+    }
+
+    /// Acknowledge a push response using `local_seq` watermark protection:
+    /// ONLY deletes outbox rows with `local_seq <= pushed_seq`, so edits made while the push HTTP
+    /// request was in flight are preserved for the next batch.
+    /// Immediately persists any server-generated conflict copies into local SQLite.
+    pub fn ack_push_response(
+        &self,
+        pushed_seq: i64,
+        resp: &SyncPushResponse,
+    ) -> CoreResult<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+
+        // Watermark delete: never remove entries created after this batch was snapshotted.
+        tx.execute(
+            "DELETE FROM sync_outbox WHERE local_seq <= ?1",
+            [pushed_seq],
+        )?;
+
+        // Record server_updated_at on acknowledged entities when no newer outbox entries exist.
+        for item in &resp.results {
+            if let Some(ref ts) = item.server_updated_at {
+                match item.status {
+                    PushItemStatus::Applied | PushItemStatus::IgnoredTombstone => {
+                        match item.entity_type.as_str() {
+                            "memos" => {
+                                tx.execute(
+                                    "UPDATE memos SET server_updated_at = ?1 WHERE id = ?2",
+                                    params![ts, item.entity_id],
+                                )?;
+                            }
+                            "tags" => {
+                                tx.execute(
+                                    "UPDATE tags SET server_updated_at = ?1 WHERE path = ?2",
+                                    params![ts, item.entity_id],
+                                )?;
+                            }
+                            "settings" => {
+                                tx.execute(
+                                    "UPDATE settings SET server_updated_at = ?1 WHERE key = ?2",
+                                    params![ts, item.entity_id],
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    PushItemStatus::ConflictCopyCreated | PushItemStatus::SkippedStale => {}
+                }
+            }
+        }
+
+        // Persist conflict copies immediately so the user doesn't miss them.
+        let mut files_to_delete = Vec::new();
+        for copy in &resp.conflict_copies {
+            upsert_remote_memo_tx(&tx, copy, &mut files_to_delete)?;
+        }
+
+        tx.commit()?;
+        for p in files_to_delete {
+            let _ = fs::remove_file(p);
+        }
+        Ok(resp.conflict_copies.len())
+    }
+
+    /// Load independent per-collection cursors.
+    /// When `rewind_secs > 0`, subtracts `rewind_secs` from each cursor's `server_updated_at`
+    /// and clears `last_id` so the overlap window is re-fetched idempotently (Section 5).
+    pub fn get_sync_cursors(&self, rewind_secs: i64) -> CoreResult<SyncCursors> {
+        Ok(SyncCursors {
+            memos: self.load_cursor("memos", rewind_secs)?,
+            attachments: self.load_cursor("attachments", rewind_secs)?,
+            tags: self.load_cursor("tags", rewind_secs)?,
+            settings: self.load_cursor("settings", rewind_secs)?,
+        })
+    }
+
+    /// Clear all stored sync cursors (forces a clean full pull on next sync).
+    pub fn reset_sync_cursors(&self) -> CoreResult<()> {
+        self.conn.execute("DELETE FROM sync_cursors", [])?;
+        Ok(())
+    }
+
+    /// Apply a pulled incremental page atomically:
+    /// 1. `attachments` FIRST (Section 5)
+    /// 2. `memos` (respecting tombstones and skipping memos with pending unpushed local edits)
+    /// 3. `tags`
+    /// 4. `settings`
+    /// 5. Advance `sync_cursors`
+    pub fn apply_pull_response(&self, resp: &SyncPullResponse) -> CoreResult<PullApplyStats> {
+        let mut stats = PullApplyStats::default();
+        let mut files_to_delete: Vec<String> = Vec::new();
+
+        let tx = self.conn.unchecked_transaction()?;
+
+        // 1. Attachments first
+        for att in &resp.attachments {
+            upsert_remote_attachment_tx(&tx, att, &mut files_to_delete)?;
+            stats.attachments_applied += 1;
+        }
+
+        // 2. Memos
+        for memo in &resp.memos {
+            if has_pending_outbox_tx(&tx, "memos", &memo.id)? {
+                // If local user edited this memo while pull was in flight, let the next push
+                // resolve it properly via base_content_hash / tombstone protection.
+                continue;
+            }
+            upsert_remote_memo_tx(&tx, memo, &mut files_to_delete)?;
+            stats.memos_applied += 1;
+        }
+
+        // 3. Tags
+        for tag in &resp.tags {
+            if has_pending_outbox_tx(&tx, "tags", &tag.path)? {
+                continue;
+            }
+            upsert_remote_tag_tx(&tx, tag)?;
+            stats.tags_applied += 1;
+        }
+
+        // 4. Settings
+        for setting in &resp.settings {
+            if has_pending_outbox_tx(&tx, "settings", &setting.key)? {
+                continue;
+            }
+            upsert_remote_setting_tx(&tx, setting)?;
+            stats.settings_applied += 1;
+        }
+
+        // 5. Save cursors
+        save_cursor_tx(&tx, "memos", &resp.next_cursors.memos)?;
+        save_cursor_tx(&tx, "attachments", &resp.next_cursors.attachments)?;
+        save_cursor_tx(&tx, "tags", &resp.next_cursors.tags)?;
+        save_cursor_tx(&tx, "settings", &resp.next_cursors.settings)?;
+
+        tx.commit()?;
+
+        for path in files_to_delete {
+            let _ = fs::remove_file(path);
+        }
+
+        Ok(stats)
+    }
+
+    /// Return local attachments attached to active memos that have not yet been uploaded to Drive.
+    /// Also cancels and cleans up local files for unuploaded attachments whose memo was deleted/purged
+    /// before upload completed (Section 3.3.3).
+    pub fn list_pending_attachment_uploads(&self, limit: u32) -> CoreResult<Vec<Attachment>> {
+        // Cancel & clean up unuploaded attachments belonging to deleted/purged memos or marked deleted.
+        let abandoned: Vec<(String, Option<String>, Option<String>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.id, a.local_path, a.local_thumb_path
+                 FROM attachments a
+                 LEFT JOIN memos m ON m.id = a.memo_id
+                 WHERE a.memo_id != ''
+                   AND a.drive_file_id IS NULL
+                   AND (
+                       a.deleted_at IS NOT NULL
+                       OR m.id IS NULL
+                       OR m.deleted_at IS NOT NULL
+                       OR m.purged_at IS NOT NULL
+                   )",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        for (att_id, p1, p2) in abandoned {
+            let _ = self.conn.execute(
+                "UPDATE attachments SET local_path = NULL, local_thumb_path = NULL WHERE id = ?1",
+                [&att_id],
+            );
+            if let Some(p) = p1 {
+                let _ = fs::remove_file(p);
+            }
+            if let Some(p) = p2 {
+                let _ = fs::remove_file(p);
+            }
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.memo_id, a.mime_type, a.width, a.height, a.size_bytes, a.sha256,
+                    a.drive_file_id, a.thumb_drive_file_id, a.drive_rel_path,
+                    a.local_path, a.local_thumb_path, a.updated_at, a.server_updated_at, a.deleted_at
+             FROM attachments a
+             JOIN memos m ON m.id = a.memo_id
+             WHERE a.memo_id != ''
+               AND a.deleted_at IS NULL
+               AND m.deleted_at IS NULL
+               AND m.purged_at IS NULL
+               AND (a.drive_file_id IS NULL OR a.thumb_drive_file_id IS NULL)
+               AND a.local_path IS NOT NULL
+             ORDER BY a.id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], row_to_attachment)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Record Drive file IDs returned after uploading an attachment (original + thumbnail).
+    pub fn mark_attachment_uploaded(
+        &self,
+        id: &str,
+        drive_file_id: &str,
+        thumb_drive_file_id: &str,
+        server_updated_at: Option<&str>,
+    ) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE attachments
+             SET drive_file_id = ?1,
+                 thumb_drive_file_id = ?2,
+                 server_updated_at = COALESCE(?3, server_updated_at)
+             WHERE id = ?4",
+            params![drive_file_id, thumb_drive_file_id, server_updated_at, id],
+        )?;
+        Ok(())
+    }
+
+    /// Cache downloaded attachment bytes (thumbnail or full image) into `attachments_dir/YYYY/MM/`
+    /// and update `local_path` / `local_thumb_path` in SQLite.
+    pub fn cache_downloaded_attachment(
+        &self,
+        id: &str,
+        thumb: bool,
+        bytes: &[u8],
+    ) -> CoreResult<PathBuf> {
+        let att = self.get_attachment(id)?;
+        let (year, month) = parse_year_month_from_rel_path(&att.drive_rel_path).unwrap_or_else(|| {
+            let tz = self.get_timezone().unwrap_or(chrono_tz::Asia::Shanghai);
+            utc_to_local_year_month(&att.updated_at, tz).unwrap_or((2026, 1))
+        });
+
+        let target_dir = self
+            .attachments_dir
+            .join(format!("{year:04}"))
+            .join(format!("{month:02}"));
+        fs::create_dir_all(&target_dir)?;
+
+        let filename = if thumb {
+            format!("{id}_thumb.webp")
+        } else {
+            format!("{id}.webp")
+        };
+        let target_path = target_dir.join(filename);
+        fs::write(&target_path, bytes)?;
+        let path_str = target_path.to_string_lossy().to_string();
+
+        if thumb {
+            self.conn.execute(
+                "UPDATE attachments SET local_thumb_path = ?1 WHERE id = ?2",
+                params![path_str, id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE attachments SET local_path = ?1 WHERE id = ?2",
+                params![path_str, id],
+            )?;
+        }
+
+        Ok(target_path)
+    }
+
+    fn load_cursor(&self, collection: &str, rewind_secs: i64) -> CoreResult<SyncCursor> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT server_updated_at, last_id FROM sync_cursors WHERE collection = ?1",
+                [collection],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((ts_opt, id_opt)) = row else {
+            return Ok(SyncCursor::default());
+        };
+
+        if rewind_secs > 0 {
+            if let Some(ref ts) = ts_opt {
+                if let Ok(dt) = parse_utc_iso(ts) {
+                    let rewound = format_utc_iso(dt - Duration::seconds(rewind_secs));
+                    return Ok(SyncCursor {
+                        server_updated_at: Some(rewound),
+                        last_id: None,
+                    });
+                }
+            }
+        }
+
+        Ok(SyncCursor {
+            server_updated_at: ts_opt,
+            last_id: id_opt,
+        })
+    }
+}
+
+fn has_pending_outbox_tx(
+    tx: &rusqlite::Transaction<'_>,
+    entity_type: &str,
+    entity_id: &str,
+) -> CoreResult<bool> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2 LIMIT 1",
+            params![entity_type, entity_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn upsert_remote_attachment_tx(
+    tx: &rusqlite::Transaction<'_>,
+    att: &RemoteAttachment,
+    files_to_delete: &mut Vec<String>,
+) -> CoreResult<()> {
+    let existing_paths: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT local_path, local_thumb_path FROM attachments WHERE id = ?1",
+            [&att.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let (keep_local, keep_thumb) = if att.deleted_at.is_some() {
+        if let Some((p1, p2)) = existing_paths {
+            if let Some(p) = p1 {
+                files_to_delete.push(p);
+            }
+            if let Some(p) = p2 {
+                files_to_delete.push(p);
+            }
+        }
+        (None, None)
+    } else {
+        existing_paths.unwrap_or((None, None))
+    };
+
+    tx.execute(
+        "INSERT INTO attachments (
+            id, memo_id, mime_type, width, height, size_bytes, sha256,
+            drive_file_id, thumb_drive_file_id, drive_rel_path,
+            local_path, local_thumb_path, updated_at, server_updated_at, deleted_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(id) DO UPDATE SET
+            memo_id = excluded.memo_id,
+            mime_type = excluded.mime_type,
+            width = excluded.width,
+            height = excluded.height,
+            size_bytes = excluded.size_bytes,
+            sha256 = excluded.sha256,
+            drive_file_id = COALESCE(excluded.drive_file_id, attachments.drive_file_id),
+            thumb_drive_file_id = COALESCE(excluded.thumb_drive_file_id, attachments.thumb_drive_file_id),
+            drive_rel_path = excluded.drive_rel_path,
+            local_path = excluded.local_path,
+            local_thumb_path = excluded.local_thumb_path,
+            updated_at = excluded.updated_at,
+            server_updated_at = excluded.server_updated_at,
+            deleted_at = excluded.deleted_at",
+        params![
+            att.id,
+            att.memo_id,
+            att.mime_type,
+            att.width,
+            att.height,
+            att.size_bytes as i64,
+            att.sha256,
+            att.drive_file_id,
+            att.thumb_drive_file_id,
+            att.drive_rel_path,
+            keep_local,
+            keep_thumb,
+            att.updated_at,
+            att.server_updated_at,
+            att.deleted_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_remote_memo_tx(
+    tx: &rusqlite::Transaction<'_>,
+    memo: &RemoteMemo,
+    files_to_delete: &mut Vec<String>,
+) -> CoreResult<()> {
+    let flags_json = serde_json::to_string(&memo.flag_updated_at)?;
+
+    if memo.purged_at.is_some() {
+        // Tombstone: collect local attachment files to remove, wipe content & relations.
+        {
+            let mut stmt = tx.prepare(
+                "SELECT local_path, local_thumb_path FROM attachments WHERE memo_id = ?1",
+            )?;
+            let rows = stmt.query_map([&memo.id], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for r in rows {
+                let (p1, p2) = r?;
+                if let Some(p) = p1 {
+                    files_to_delete.push(p);
+                }
+                if let Some(p) = p2 {
+                    files_to_delete.push(p);
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO memos (
+                id, content, content_hash, annotation_of,
+                is_pinned, is_starred, review_excluded, flag_updated_at,
+                last_reviewed_at, created_at, updated_at, server_updated_at,
+                deleted_at, purged_at, source
+             ) VALUES (?1, '', '', NULL, 0, 0, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                content = '',
+                content_hash = '',
+                annotation_of = NULL,
+                is_pinned = 0,
+                is_starred = 0,
+                review_excluded = 0,
+                flag_updated_at = excluded.flag_updated_at,
+                last_reviewed_at = excluded.last_reviewed_at,
+                updated_at = excluded.updated_at,
+                server_updated_at = excluded.server_updated_at,
+                deleted_at = COALESCE(excluded.deleted_at, excluded.purged_at),
+                purged_at = excluded.purged_at",
+            params![
+                memo.id,
+                flags_json,
+                memo.last_reviewed_at,
+                memo.created_at,
+                memo.updated_at,
+                memo.server_updated_at,
+                memo.deleted_at.as_deref().or(memo.purged_at.as_deref()),
+                memo.purged_at,
+                memo.source.as_str(),
+            ],
+        )?;
+        tx.execute("DELETE FROM memo_tags WHERE memo_id = ?1", [&memo.id])?;
+        tx.execute("DELETE FROM memo_references WHERE memo_id = ?1", [&memo.id])?;
+        tx.execute("DELETE FROM memo_attachments WHERE memo_id = ?1", [&memo.id])?;
+        tx.execute(
+            "UPDATE attachments SET deleted_at = COALESCE(deleted_at, ?1), local_path = NULL, local_thumb_path = NULL WHERE memo_id = ?2",
+            params![memo.purged_at, memo.id],
+        )?;
+        delete_fts_tx(tx, &memo.id)?;
+        return Ok(());
+    }
+
+    tx.execute(
+        "INSERT INTO memos (
+            id, content, content_hash, annotation_of,
+            is_pinned, is_starred, review_excluded, flag_updated_at,
+            last_reviewed_at, created_at, updated_at, server_updated_at,
+            deleted_at, purged_at, source
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14)
+         ON CONFLICT(id) DO UPDATE SET
+            content = excluded.content,
+            content_hash = excluded.content_hash,
+            annotation_of = excluded.annotation_of,
+            is_pinned = excluded.is_pinned,
+            is_starred = excluded.is_starred,
+            review_excluded = excluded.review_excluded,
+            flag_updated_at = excluded.flag_updated_at,
+            last_reviewed_at = excluded.last_reviewed_at,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            server_updated_at = excluded.server_updated_at,
+            deleted_at = excluded.deleted_at,
+            purged_at = NULL,
+            source = excluded.source",
+        params![
+            memo.id,
+            memo.content,
+            memo.content_hash,
+            memo.annotation_of,
+            bool_to_i32(memo.is_pinned),
+            bool_to_i32(memo.is_starred),
+            bool_to_i32(memo.review_excluded),
+            flags_json,
+            memo.last_reviewed_at,
+            memo.created_at,
+            memo.updated_at,
+            memo.server_updated_at,
+            memo.deleted_at,
+            MemoSource::from_str_lossy(memo.source.as_str()).as_str(),
+        ],
+    )?;
+
+    let parsed = parse_content(&memo.content);
+    let tags = if memo.tags.is_empty() && !parsed.tags.is_empty() {
+        &parsed.tags
+    } else {
+        &memo.tags
+    };
+    let refs = if memo.referenced_ids.is_empty() && !parsed.referenced_ids.is_empty() {
+        &parsed.referenced_ids
+    } else {
+        &memo.referenced_ids
+    };
+
+    sync_memo_tags_tx(tx, &memo.id, tags)?;
+    sync_memo_refs_tx(tx, &memo.id, refs)?;
+
+    // Sync ordered memo_attachments; insert placeholder attachment row if metadata hasn't arrived yet
+    // so FK constraints never fail during multi-page pulls (Section 5).
+    tx.execute("DELETE FROM memo_attachments WHERE memo_id = ?1", [&memo.id])?;
+    for (idx, att_id) in memo.attachment_ids.iter().enumerate() {
+        tx.execute(
+            "INSERT OR IGNORE INTO attachments (
+                id, memo_id, mime_type, width, height, size_bytes, sha256,
+                drive_rel_path, updated_at
+             ) VALUES (?1, ?2, 'image/webp', 0, 0, 0, '', '', ?3)",
+            params![att_id, memo.id, memo.updated_at],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO memo_attachments (memo_id, attachment_id, sort_order) VALUES (?1, ?2, ?3)",
+            params![memo.id, att_id, idx as i64],
+        )?;
+    }
+
+    if memo.deleted_at.is_none() {
+        upsert_fts_tx(tx, &memo.id, &memo.content)?;
+    } else {
+        delete_fts_tx(tx, &memo.id)?;
+    }
+
+    Ok(())
+}
+
+fn upsert_remote_tag_tx(tx: &rusqlite::Transaction<'_>, tag: &RemoteTag) -> CoreResult<()> {
+    tx.execute(
+        "INSERT INTO tags (path, is_pinned, updated_at, server_updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(path) DO UPDATE SET
+            is_pinned = excluded.is_pinned,
+            updated_at = excluded.updated_at,
+            server_updated_at = excluded.server_updated_at,
+            deleted_at = excluded.deleted_at",
+        params![
+            tag.path,
+            bool_to_i32(tag.is_pinned),
+            tag.updated_at,
+            tag.server_updated_at,
+            tag.deleted_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_remote_setting_tx(
+    tx: &rusqlite::Transaction<'_>,
+    setting: &RemoteSetting,
+) -> CoreResult<()> {
+    let serialized = serde_json::to_string(&setting.value)?;
+    tx.execute(
+        "INSERT INTO settings (key, value, updated_at, server_updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at,
+            server_updated_at = excluded.server_updated_at",
+        params![
+            setting.key,
+            serialized,
+            setting.updated_at,
+            setting.server_updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_cursor_tx(
+    tx: &rusqlite::Transaction<'_>,
+    collection: &str,
+    cursor: &SyncCursor,
+) -> CoreResult<()> {
+    if cursor.server_updated_at.is_none() && cursor.last_id.is_none() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO sync_cursors (collection, server_updated_at, last_id)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(collection) DO UPDATE SET
+            server_updated_at = excluded.server_updated_at,
+            last_id = excluded.last_id",
+        params![collection, cursor.server_updated_at, cursor.last_id],
+    )?;
+    Ok(())
+}
+
+fn parse_year_month_from_rel_path(rel: &str) -> Option<(i32, u32)> {
+    // Expected: "Attachments/YYYY/MM/<id>.webp"
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() >= 3 && parts[0] == "Attachments" {
+        let y = parts[1].parse::<i32>().ok()?;
+        let m = parts[2].parse::<u32>().ok()?;
+        if (1..=12).contains(&m) {
+            return Some((y, m));
+        }
+    }
+    None
+}

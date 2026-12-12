@@ -1,4 +1,6 @@
+mod credentials;
 mod desktop_prefs;
+mod sync_manager;
 
 use std::path::PathBuf;
 use std::sync::{
@@ -10,10 +12,14 @@ use base64::Engine;
 use core_rs::{
     detect_system_timezone, Attachment, CalendarStatsBundle, CoolDogStore, CreateMemoInput,
     DailyReviewResult, HeatmapDay, ListMemosQuery, MemoDetail, MonthStats, OverviewStats,
-    ReviewRule, TagTreeNode, UpdateMemoInput,
+    ReviewRule, SyncClient, SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput,
 };
-use desktop_prefs::{is_auto_launch_enabled, is_launched_from_autostart, set_auto_launch, DesktopPrefs};
+use desktop_prefs::{
+    default_device_name, is_auto_launch_enabled, is_launched_from_autostart, set_auto_launch,
+    DesktopPrefs,
+};
 use serde::Serialize;
+use sync_manager::{SyncManager, SyncRuntimeConfig, SyncStatusSnapshot};
 use tauri::{
     http::Response,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -25,6 +31,7 @@ const TRAY_ID: &str = "cooldog-main-tray";
 
 struct AppState {
     store: Arc<Mutex<CoolDogStore>>,
+    sync: Arc<SyncManager>,
     data_dir: PathBuf,
     minimize_to_tray: AtomicBool,
     is_quitting: AtomicBool,
@@ -38,6 +45,10 @@ struct SettingsBundle {
     review_rule: ReviewRule,
     auto_launch: bool,
     minimize_to_tray: bool,
+    sync_enabled: bool,
+    server_url: String,
+    device_name: String,
+    has_sync_token: bool,
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -109,7 +120,9 @@ fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-fn lock_store<'a>(state: &'a State<'a, AppState>) -> Result<std::sync::MutexGuard<'a, CoolDogStore>, String> {
+fn lock_store<'a>(
+    state: &'a State<'a, AppState>,
+) -> Result<std::sync::MutexGuard<'a, CoolDogStore>, String> {
     state
         .store
         .lock()
@@ -118,7 +131,9 @@ fn lock_store<'a>(state: &'a State<'a, AppState>) -> Result<std::sync::MutexGuar
 
 #[tauri::command]
 fn create_memo(state: State<'_, AppState>, input: CreateMemoInput) -> Result<MemoDetail, String> {
-    lock_store(&state)?.create_memo(input).map_err(map_err)
+    let res = lock_store(&state)?.create_memo(input).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -127,7 +142,9 @@ fn update_memo(
     id: String,
     input: UpdateMemoInput,
 ) -> Result<MemoDetail, String> {
-    lock_store(&state)?.update_memo(&id, input).map_err(map_err)
+    let res = lock_store(&state)?.update_memo(&id, input).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -142,12 +159,16 @@ fn list_memos(state: State<'_, AppState>, query: ListMemosQuery) -> Result<Vec<M
 
 #[tauri::command]
 fn toggle_pin(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    lock_store(&state)?.toggle_pin(&id).map_err(map_err)
+    let res = lock_store(&state)?.toggle_pin(&id).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
 fn toggle_star(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    lock_store(&state)?.toggle_star(&id).map_err(map_err)
+    let res = lock_store(&state)?.toggle_star(&id).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -156,34 +177,48 @@ fn set_review_excluded(
     id: String,
     excluded: bool,
 ) -> Result<MemoDetail, String> {
-    lock_store(&state)?
+    let res = lock_store(&state)?
         .set_review_excluded(&id, excluded)
-        .map_err(map_err)
+        .map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
 fn mark_reviewed(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    lock_store(&state)?.mark_reviewed(&id).map_err(map_err)
+    let res = lock_store(&state)?.mark_reviewed(&id).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
 fn soft_delete_memo(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_store(&state)?.soft_delete_memo(&id).map_err(map_err)
+    lock_store(&state)?.soft_delete_memo(&id).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(())
 }
 
 #[tauri::command]
 fn restore_memo(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    lock_store(&state)?.restore_memo(&id).map_err(map_err)
+    let res = lock_store(&state)?.restore_memo(&id).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
 fn purge_memo(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_store(&state)?.purge_memo(&id).map_err(map_err)
+    lock_store(&state)?.purge_memo(&id).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(())
 }
 
 #[tauri::command]
 fn empty_trash(state: State<'_, AppState>) -> Result<u32, String> {
-    lock_store(&state)?.empty_trash().map_err(map_err)
+    let count = lock_store(&state)?.empty_trash().map_err(map_err)?;
+    if count > 0 {
+        state.sync.notify_local_write();
+    }
+    Ok(count)
 }
 
 #[tauri::command]
@@ -205,14 +240,17 @@ fn cancel_staged_attachment(state: State<'_, AppState>, id: String) -> Result<()
 }
 
 #[tauri::command]
-fn get_attachment_data_url(
+async fn get_attachment_data_url(
     state: State<'_, AppState>,
     id: String,
     thumb: bool,
 ) -> Result<String, String> {
-    let (mime, bytes) = lock_store(&state)?
-        .read_attachment_bytes(&id, thumb)
-        .map_err(map_err)?;
+    let sync = Arc::clone(&state.sync);
+    let (mime, bytes) = tauri::async_runtime::spawn_blocking(move || {
+        sync.get_or_fetch_attachment_bytes(&id, thumb)
+    })
+    .await
+    .map_err(map_err)??;
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(format!("data:{mime};base64,{b64}"))
 }
@@ -235,7 +273,9 @@ fn suggest_tags(
 
 #[tauri::command]
 fn toggle_tag_pin(state: State<'_, AppState>, path: String) -> Result<bool, String> {
-    lock_store(&state)?.toggle_tag_pin(&path).map_err(map_err)
+    let res = lock_store(&state)?.toggle_tag_pin(&path).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -244,14 +284,20 @@ fn rename_tag(
     old_path: String,
     new_path: String,
 ) -> Result<u32, String> {
-    lock_store(&state)?
+    let res = lock_store(&state)?
         .rename_tag(&old_path, &new_path)
-        .map_err(map_err)
+        .map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(res)
 }
 
 #[tauri::command]
 fn clean_empty_tags(state: State<'_, AppState>) -> Result<u32, String> {
-    lock_store(&state)?.clean_empty_tags().map_err(map_err)
+    let res = lock_store(&state)?.clean_empty_tags().map_err(map_err)?;
+    if res > 0 {
+        state.sync.notify_local_write();
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -303,6 +349,16 @@ fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, Str
     let review_rule = store.get_review_rule().map_err(map_err)?;
     let auto_launch = is_auto_launch_enabled().unwrap_or(false);
     let minimize_to_tray = state.minimize_to_tray.load(Ordering::Relaxed);
+    let prefs = DesktopPrefs::load(&state.data_dir);
+    let has_sync_token = credentials::load_master_token()
+        .ok()
+        .flatten()
+        .is_some();
+    let device_name = if prefs.device_name.trim().is_empty() {
+        default_device_name()
+    } else {
+        prefs.device_name
+    };
     Ok(SettingsBundle {
         timezone,
         system_timezone,
@@ -310,17 +366,25 @@ fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, Str
         review_rule,
         auto_launch,
         minimize_to_tray,
+        sync_enabled: prefs.sync_enabled,
+        server_url: prefs.server_url,
+        device_name,
+        has_sync_token,
     })
 }
 
 #[tauri::command]
 fn set_timezone(state: State<'_, AppState>, timezone: String) -> Result<(), String> {
-    lock_store(&state)?.set_timezone(&timezone).map_err(map_err)
+    lock_store(&state)?.set_timezone(&timezone).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(())
 }
 
 #[tauri::command]
 fn set_review_rule(state: State<'_, AppState>, rule: ReviewRule) -> Result<(), String> {
-    lock_store(&state)?.set_review_rule(&rule).map_err(map_err)
+    lock_store(&state)?.set_review_rule(&rule).map_err(map_err)?;
+    state.sync.notify_local_write();
+    Ok(())
 }
 
 #[tauri::command]
@@ -337,15 +401,118 @@ fn set_minimize_to_tray(
 ) -> Result<bool, String> {
     let previous = state.minimize_to_tray.load(Ordering::Relaxed);
     sync_tray_icon(&app, enabled)?;
-    let prefs = DesktopPrefs {
-        minimize_to_tray: enabled,
-    };
+    let mut prefs = DesktopPrefs::load(&state.data_dir);
+    prefs.minimize_to_tray = enabled;
     if let Err(err) = prefs.save(&state.data_dir) {
         let _ = sync_tray_icon(&app, previous);
         return Err(err);
     }
     state.minimize_to_tray.store(enabled, Ordering::SeqCst);
     Ok(enabled)
+}
+
+// -----------------------------------------------------------------------------
+// Phase 2 Cloud Sync Commands
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_sync_status(state: State<'_, AppState>) -> SyncStatusSnapshot {
+    state.sync.status_snapshot()
+}
+
+#[tauri::command]
+fn save_sync_config(
+    state: State<'_, AppState>,
+    sync_enabled: bool,
+    server_url: String,
+    device_name: String,
+    master_token: Option<String>,
+) -> Result<SyncStatusSnapshot, String> {
+    let clean_url = server_url.trim().trim_end_matches('/').to_string();
+    let clean_device = if device_name.trim().is_empty() {
+        default_device_name()
+    } else {
+        device_name.trim().to_string()
+    };
+
+    if let Some(ref tok) = master_token {
+        if !tok.trim().is_empty() {
+            credentials::save_master_token(tok)?;
+        }
+    }
+
+    let mut prefs = DesktopPrefs::load(&state.data_dir);
+    let url_changed = prefs.server_url != clean_url && !clean_url.is_empty();
+    prefs.sync_enabled = sync_enabled;
+    prefs.server_url = clean_url.clone();
+    prefs.device_name = clean_device.clone();
+    prefs.save(&state.data_dir)?;
+
+    if url_changed {
+        let _ = lock_store(&state)?.reset_sync_cursors();
+    }
+
+    let effective_token = credentials::load_master_token()?;
+    let snap = state.sync.update_config(SyncRuntimeConfig {
+        enabled: sync_enabled,
+        server_url: clean_url,
+        device_name: clean_device,
+        master_token: effective_token,
+    });
+    Ok(snap)
+}
+
+#[tauri::command]
+fn clear_sync_token(state: State<'_, AppState>) -> Result<SyncStatusSnapshot, String> {
+    credentials::delete_master_token()?;
+    let mut prefs = DesktopPrefs::load(&state.data_dir);
+    prefs.sync_enabled = false;
+    prefs.save(&state.data_dir)?;
+
+    let snap = state.sync.update_config(SyncRuntimeConfig {
+        enabled: false,
+        server_url: prefs.server_url,
+        device_name: prefs.device_name,
+        master_token: None,
+    });
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn test_sync_connection(
+    server_url: String,
+    master_token: Option<String>,
+    device_name: Option<String>,
+) -> Result<(), String> {
+    let token = match master_token.filter(|s| !s.trim().is_empty()) {
+        Some(t) => t,
+        None => credentials::load_master_token()?
+            .ok_or_else(|| "请先输入 MASTER_API_TOKEN".to_string())?,
+    };
+    let client = SyncClient::new(SyncClientConfig {
+        server_url,
+        master_token: token,
+        device_name: device_name.unwrap_or_else(default_device_name),
+    })
+    .map_err(map_err)?;
+    client.test_connection().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn trigger_sync_now(state: State<'_, AppState>) -> Result<SyncReport, String> {
+    state.sync.sync_now().await
+}
+
+#[tauri::command]
+fn trigger_focus_sync(state: State<'_, AppState>) {
+    state.sync.request_focus_sync();
+}
+
+#[tauri::command]
+fn reset_sync_cursors(state: State<'_, AppState>) -> Result<(), String> {
+    lock_store(&state)?.reset_sync_cursors().map_err(map_err)?;
+    state.sync.request_focus_sync();
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -362,11 +529,7 @@ pub fn run() {
                 .map(|q| q.contains("thumb=1") || q.contains("thumb=true"))
                 .unwrap_or(false);
 
-            let result = state
-                .store
-                .lock()
-                .map_err(|_| "lock".to_string())
-                .and_then(|s| s.read_attachment_bytes(path, thumb).map_err(map_err));
+            let result = state.sync.get_or_fetch_attachment_bytes(path, thumb);
 
             match result {
                 Ok((mime, bytes)) => Response::builder()
@@ -391,9 +554,28 @@ pub fn run() {
             let _ = store.purge_expired_trash(30);
             let desktop_prefs = DesktopPrefs::load(&data_dir);
             let minimize_to_tray = desktop_prefs.minimize_to_tray;
+            let stored_token = credentials::load_master_token().ok().flatten();
+            let device_name = if desktop_prefs.device_name.trim().is_empty() {
+                default_device_name()
+            } else {
+                desktop_prefs.device_name.clone()
+            };
+
+            let store_arc = Arc::new(Mutex::new(store));
+            let sync_mgr = SyncManager::start(
+                app.handle().clone(),
+                Arc::clone(&store_arc),
+                SyncRuntimeConfig {
+                    enabled: desktop_prefs.sync_enabled,
+                    server_url: desktop_prefs.server_url.clone(),
+                    device_name,
+                    master_token: stored_token,
+                },
+            );
 
             app.manage(AppState {
-                store: Arc::new(Mutex::new(store)),
+                store: store_arc,
+                sync: sync_mgr,
                 data_dir,
                 minimize_to_tray: AtomicBool::new(minimize_to_tray),
                 is_quitting: AtomicBool::new(false),
@@ -414,15 +596,23 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if let Some(state) = window.app_handle().try_state::<AppState>() {
-                    let keep_in_tray = state.minimize_to_tray.load(Ordering::Relaxed);
-                    let quitting = state.is_quitting.load(Ordering::Relaxed);
-                    if keep_in_tray && !quitting {
-                        api.prevent_close();
-                        let _ = window.hide();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        let keep_in_tray = state.minimize_to_tray.load(Ordering::Relaxed);
+                        let quitting = state.is_quitting.load(Ordering::Relaxed);
+                        if keep_in_tray && !quitting {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
                     }
                 }
+                WindowEvent::Focused(true) => {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.sync.request_focus_sync();
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -458,6 +648,13 @@ pub fn run() {
             set_review_rule,
             set_auto_launch_enabled,
             set_minimize_to_tray,
+            get_sync_status,
+            save_sync_config,
+            clear_sync_token,
+            test_sync_connection,
+            trigger_sync_now,
+            trigger_focus_sync,
+            reset_sync_cursors,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CoolDogFlomo desktop");

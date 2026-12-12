@@ -8,8 +8,11 @@
     Settings,
     Eraser,
     WifiOff,
+    RefreshCw,
+    Cloud,
+    AlertCircle,
   } from "lucide-svelte";
-  import type { MonthStats, OverviewStats, TagTreeNode } from "../lib/api";
+  import type { MonthStats, OverviewStats, SyncStatusSnapshot, TagTreeNode } from "../lib/api";
   import Heatmap from "./Heatmap.svelte";
   import TagTree from "./TagTree.svelte";
 
@@ -22,6 +25,7 @@
     tagTree: TagTreeNode[];
     selectedTags: string[];
     selectedDate: string | null;
+    syncStatus: SyncStatusSnapshot;
     onSelectView: (view: NavView) => void;
     onSelectDate: (date: string | null) => void;
     onSelectTag: (path: string, multi: boolean) => void;
@@ -30,6 +34,7 @@
     onCleanEmptyTags: () => void;
     onOpenSettings: () => void;
     onOpenStatsModal: () => void;
+    onTriggerSync: () => void;
   }
 
   let {
@@ -39,6 +44,7 @@
     tagTree,
     selectedTags,
     selectedDate,
+    syncStatus,
     onSelectView,
     onSelectDate,
     onSelectTag,
@@ -47,7 +53,37 @@
     onCleanEmptyTags,
     onOpenSettings,
     onOpenStatsModal,
+    onTriggerSync,
   }: Props = $props();
+
+  let syncTooltip = $derived.by(() => {
+    if (syncStatus.status === "unconfigured") {
+      return "仅本地存储（点击配置云端同步）";
+    }
+    if (syncStatus.status === "syncing") {
+      return "正在增量同步...";
+    }
+    if (syncStatus.status === "offline") {
+      return `网络不可用，待同步 ${syncStatus.pending_count} 条（点击重试）`;
+    }
+    if (syncStatus.status === "error") {
+      return `同步异常：${syncStatus.last_error ?? "未知错误"}（点击重试）`;
+    }
+    const last = syncStatus.last_sync_at
+      ? `上次同步：${syncStatus.last_sync_at.slice(11, 19)} UTC`
+      : "已就绪";
+    return syncStatus.pending_count > 0
+      ? `${last} · 待推送 ${syncStatus.pending_count} 条（点击立即同步）`
+      : `${last}（点击立即同步）`;
+  });
+
+  function handleSyncPillClick() {
+    if (syncStatus.status === "unconfigured") {
+      onOpenSettings();
+    } else if (syncStatus.status !== "syncing") {
+      onTriggerSync();
+    }
+  }
 </script>
 
 <aside class="sidebar">
@@ -58,9 +94,28 @@
       <span class="brand-title">CoolDogFlomo</span>
     </div>
     <div class="brand-right">
-      <span class="sync-pill" title="Phase 1 离线本地优先模式">
-        <WifiOff size={11} /> 本地
-      </span>
+      <button
+        type="button"
+        class="sync-pill"
+        class:sync-ok={syncStatus.status === "synced" || syncStatus.status === "idle"}
+        class:sync-busy={syncStatus.status === "syncing"}
+        class:sync-offline={syncStatus.status === "offline"}
+        class:sync-err={syncStatus.status === "error"}
+        title={syncTooltip}
+        onclick={handleSyncPillClick}
+      >
+        {#if syncStatus.status === "unconfigured"}
+          <WifiOff size={11} /> 本地
+        {:else if syncStatus.status === "syncing"}
+          <RefreshCw size={11} class="spin" /> 同步中
+        {:else if syncStatus.status === "offline"}
+          <WifiOff size={11} /> 离线{#if syncStatus.pending_count > 0}({syncStatus.pending_count}){/if}
+        {:else if syncStatus.status === "error"}
+          <AlertCircle size={11} /> 异常
+        {:else}
+          <Cloud size={11} /> 已同步{#if syncStatus.pending_count > 0}({syncStatus.pending_count}){/if}
+        {/if}
+      </button>
       <button type="button" class="gear-btn" title="设置" onclick={onOpenSettings}>
         <Settings size={15} />
       </button>
@@ -236,11 +291,40 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
+    border: none;
     font-size: 11px;
     color: var(--text-muted);
     background: #e9ecef;
-    padding: 2px 6px;
+    padding: 2px 7px;
     border-radius: 99px;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .sync-pill:hover {
+    filter: brightness(0.96);
+  }
+  .sync-pill.sync-ok {
+    background: #e6f6ee;
+    color: #16794c;
+  }
+  .sync-pill.sync-busy {
+    background: #e8f1ff;
+    color: #1d5fd1;
+  }
+  .sync-pill.sync-offline {
+    background: #fef3c7;
+    color: #92400e;
+  }
+  .sync-pill.sync-err {
+    background: #fee2e2;
+    color: #b91c1c;
+  }
+  .sync-pill :global(.spin) {
+    animation: cooldog-spin 1s linear infinite;
+  }
+  @keyframes cooldog-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
   }
 
   .gear-btn {

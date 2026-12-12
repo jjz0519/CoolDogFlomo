@@ -1,16 +1,26 @@
 <script lang="ts">
-  import { X, Save } from "lucide-svelte";
-  import { api, type SettingsBundle } from "../lib/api";
+  import { X, Save, Cloud, RefreshCw, KeyRound, CheckCircle2 } from "lucide-svelte";
+  import { api, type SettingsBundle, type SyncStatusSnapshot } from "../lib/api";
 
   interface Props {
     settings: SettingsBundle;
+    syncStatus: SyncStatusSnapshot;
     onClose: () => void;
     onSaved: () => Promise<void> | void;
     onDesktopPrefChanged?: (patch: { auto_launch?: boolean; minimize_to_tray?: boolean }) => void;
+    onSyncStatusChanged?: (snap: SyncStatusSnapshot) => void;
     onToast: (msg: string) => void;
   }
 
-  let { settings, onClose, onSaved, onDesktopPrefChanged, onToast }: Props = $props();
+  let {
+    settings,
+    syncStatus,
+    onClose,
+    onSaved,
+    onDesktopPrefChanged,
+    onSyncStatusChanged,
+    onToast,
+  }: Props = $props();
 
   const COMMON_TIMEZONES = [
     "Asia/Shanghai",
@@ -31,6 +41,14 @@
   let blacklistText = $state("");
   let autoLaunch = $state(false);
   let minimizeToTray = $state(false);
+  let syncEnabled = $state(false);
+  let serverUrl = $state("");
+  let deviceName = $state("");
+  let masterTokenInput = $state("");
+  let hasSyncToken = $state(false);
+  let testingSync = $state(false);
+  let syncingNow = $state(false);
+  let testSuccessMsg = $state("");
   let togglingAutoLaunch = $state(false);
   let togglingTray = $state(false);
   let saving = $state(false);
@@ -45,6 +63,10 @@
     range = settings.review_rule.range;
     whitelistText = settings.review_rule.tag_whitelist.join(", ");
     blacklistText = settings.review_rule.tag_blacklist.join(", ");
+    syncEnabled = settings.sync_enabled;
+    serverUrl = settings.server_url;
+    deviceName = settings.device_name;
+    hasSyncToken = settings.has_sync_token;
   });
 
   $effect(() => {
@@ -96,6 +118,57 @@
     }
   }
 
+  async function handleTestConnection() {
+    if (testingSync) return;
+    testingSync = true;
+    errorMsg = "";
+    testSuccessMsg = "";
+    try {
+      await api.testSyncConnection({
+        serverUrl: serverUrl.trim(),
+        masterToken: masterTokenInput.trim() || null,
+        deviceName: deviceName.trim() || null,
+      });
+      testSuccessMsg = "连接成功！服务器与密钥均有效。";
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      testingSync = false;
+    }
+  }
+
+  async function handleClearToken() {
+    errorMsg = "";
+    testSuccessMsg = "";
+    try {
+      const snap = await api.clearSyncToken();
+      hasSyncToken = false;
+      syncEnabled = false;
+      masterTokenInput = "";
+      onSyncStatusChanged?.(snap);
+      onToast("已从 Windows 凭据管理器移除密钥");
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleSyncNow() {
+    if (syncingNow) return;
+    syncingNow = true;
+    errorMsg = "";
+    try {
+      const report = await api.triggerSyncNow();
+      onToast(
+        `同步完成：推送 ${report.pushed_mutations}，拉取 ${report.pulled_memos} 条卡片`
+      );
+      await onSaved();
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      syncingNow = false;
+    }
+  }
+
   async function save() {
     saving = true;
     errorMsg = "";
@@ -107,6 +180,17 @@
         tag_whitelist: splitTags(whitelistText),
         tag_blacklist: splitTags(blacklistText),
       });
+      const snap = await api.saveSyncConfig({
+        syncEnabled,
+        serverUrl: serverUrl.trim(),
+        deviceName: deviceName.trim(),
+        masterToken: masterTokenInput.trim() || null,
+      });
+      if (masterTokenInput.trim()) {
+        hasSyncToken = true;
+        masterTokenInput = "";
+      }
+      onSyncStatusChanged?.(snap);
       onToast("设置已保存");
       await onSaved();
       onClose();
@@ -177,6 +261,95 @@
             <span class="switch-thumb"></span>
           </button>
         </div>
+      </div>
+
+      <hr />
+
+      <div class="section-group">
+        <div class="section-title">云端同步（GCP Cloud Run + Google Drive）</div>
+
+        <div class="toggle-row">
+          <div class="toggle-meta">
+            <span class="toggle-title">启用后台增量同步</span>
+            <span class="toggle-desc">
+              编辑后防抖 2 秒自动推送，切回窗口与每 5 分钟静默拉取；断网自动排队缓存
+            </span>
+          </div>
+          <button
+            type="button"
+            class="switch"
+            class:checked={syncEnabled}
+            role="switch"
+            aria-checked={syncEnabled}
+            aria-label="启用后台增量同步"
+            onclick={() => (syncEnabled = !syncEnabled)}
+          >
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+
+        <div class="field">
+          <label for="sync-url">Cloud Run 服务地址</label>
+          <input
+            id="sync-url"
+            type="url"
+            bind:value={serverUrl}
+            placeholder="https://cooldog-server-xxxx.run.app"
+          />
+        </div>
+
+        <div class="field">
+          <label for="sync-token">
+            MASTER_API_TOKEN（存入 Windows 凭据管理器）
+            {#if hasSyncToken}
+              <span class="token-badge"><KeyRound size={11} /> 已保存</span>
+            {/if}
+          </label>
+          <div class="token-row">
+            <input
+              id="sync-token"
+              type="password"
+              bind:value={masterTokenInput}
+              placeholder={hasSyncToken ? "留空保持已保存密钥，或输入新密钥覆盖" : "粘贴 256-bit MASTER_API_TOKEN"}
+            />
+            {#if hasSyncToken}
+              <button type="button" class="btn-subtle-danger" onclick={handleClearToken}>
+                清除密钥
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="sync-device">当前设备名称（用于冲突副本来源标记）</label>
+          <input id="sync-device" type="text" bind:value={deviceName} placeholder="Windows Desktop" />
+        </div>
+
+        <div class="sync-actions-row">
+          <button
+            type="button"
+            class="btn-secondary"
+            disabled={testingSync || !serverUrl.trim()}
+            onclick={handleTestConnection}
+          >
+            <Cloud size={13} /> {testingSync ? "测试中..." : "测试连接"}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary"
+            disabled={syncingNow || !syncStatus.configured}
+            onclick={handleSyncNow}
+          >
+            <RefreshCw size={13} /> {syncingNow ? "同步中..." : "立即同步"}
+          </button>
+          {#if syncStatus.pending_count > 0}
+            <span class="sync-meta-hint">待推送：{syncStatus.pending_count} 条</span>
+          {/if}
+        </div>
+
+        {#if testSuccessMsg}
+          <div class="ok-box"><CheckCircle2 size={13} /> {testSuccessMsg}</div>
+        {/if}
       </div>
 
       <hr />
@@ -437,6 +610,69 @@
     padding: 8px 10px;
     border-radius: 7px;
     font-size: 12.5px;
+  }
+
+  .ok-box {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: #e6f6ee;
+    color: #16794c;
+    padding: 7px 10px;
+    border-radius: 7px;
+    font-size: 12.5px;
+  }
+
+  .token-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: #e6f6ee;
+    color: #16794c;
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .token-row {
+    display: flex;
+    gap: 8px;
+  }
+  .token-row input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .btn-subtle-danger {
+    border: 1px solid #fecaca;
+    background: #fff5f5;
+    color: #b91c1c;
+    border-radius: 7px;
+    padding: 0 10px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .btn-subtle-danger:hover {
+    background: #fee2e2;
+  }
+
+  .sync-actions-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sync-actions-row .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .sync-meta-hint {
+    margin-left: auto;
+    font-size: 11.5px;
+    color: var(--text-muted);
   }
 
   .modal-foot {

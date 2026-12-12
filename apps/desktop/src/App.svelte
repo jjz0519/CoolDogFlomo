@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import {
     Search,
     SlidersHorizontal,
@@ -27,6 +28,8 @@
     type MonthStats,
     type OverviewStats,
     type SettingsBundle,
+    type SyncReport,
+    type SyncStatusSnapshot,
     type TagTreeNode,
   } from "./lib/api";
   import Sidebar, { type NavView } from "./components/Sidebar.svelte";
@@ -107,6 +110,18 @@
     },
     auto_launch: false,
     minimize_to_tray: false,
+    sync_enabled: false,
+    server_url: "",
+    device_name: "",
+    has_sync_token: false,
+  });
+  let syncStatus = $state<SyncStatusSnapshot>({
+    status: "unconfigured",
+    enabled: false,
+    configured: false,
+    last_sync_at: null,
+    last_error: null,
+    pending_count: 0,
   });
 
   // Modals & Lightbox & Rename dialog
@@ -175,20 +190,44 @@
   );
 
   async function loadAll() {
-    const [sBundle, ov, mh, tree] = await Promise.all([
+    const [sBundle, ov, mh, tree, syncSnap] = await Promise.all([
       api.getSettingsBundle(),
       api.getOverviewStats(),
       api.getCurrentMonthHeatmap(),
       api.getTagTree(),
+      api.getSyncStatus(),
     ]);
     settings = sBundle;
     stats = ov;
     monthHeatmap = mh;
     tagTree = tree;
+    syncStatus = syncSnap;
     if (statsModalOpen) {
       calendarStats = await api.getCalendarStats();
     }
     await loadCurrentViewData();
+  }
+
+  async function handleTriggerSync() {
+    try {
+      const report = await api.triggerSyncNow();
+      if (report.conflict_copies_created > 0) {
+        showToast(`同步完成：检测到冲突并生成 ${report.conflict_copies_created} 条冲突副本`);
+      } else if (
+        report.pushed_mutations > 0 ||
+        report.pulled_memos > 0 ||
+        report.uploaded_attachments > 0
+      ) {
+        showToast(
+          `同步完成（推送 ${report.pushed_mutations}，拉取 ${report.pulled_memos}，上传图片 ${report.uploaded_attachments}）`
+        );
+      } else {
+        showToast("已是最新状态");
+      }
+      await loadAll();
+    } catch (e) {
+      showToast(`同步失败：${String(e)}`);
+    }
   }
 
   async function openStatsModal() {
@@ -260,6 +299,29 @@
 
   onMount(() => {
     void loadAll();
+    let unlistenState: (() => void) | null = null;
+    let unlistenData: (() => void) | null = null;
+
+    void listen<SyncStatusSnapshot>("sync-state-changed", (event) => {
+      syncStatus = event.payload;
+    }).then((fn) => {
+      unlistenState = fn;
+    });
+
+    void listen<SyncReport>("sync-data-updated", (event) => {
+      const report = event.payload;
+      if (report.conflict_copies_created > 0) {
+        showToast(`检测到内容冲突，已生成 ${report.conflict_copies_created} 条冲突副本`);
+      }
+      void loadAll();
+    }).then((fn) => {
+      unlistenData = fn;
+    });
+
+    return () => {
+      unlistenState?.();
+      unlistenData?.();
+    };
   });
 
   function handleGlobalKeydown(e: KeyboardEvent) {
@@ -410,6 +472,7 @@
     {tagTree}
     {selectedTags}
     {selectedDate}
+    {syncStatus}
     onSelectView={handleSelectView}
     onSelectDate={handleSelectDate}
     onSelectTag={handleSelectTag}
@@ -418,6 +481,7 @@
     onCleanEmptyTags={handleCleanEmptyTags}
     onOpenSettings={openSettings}
     onOpenStatsModal={openStatsModal}
+    onTriggerSync={handleTriggerSync}
   />
 
   <main class="workspace">
@@ -773,12 +837,14 @@
 {#if settingsOpen}
   <SettingsModal
     {settings}
+    {syncStatus}
     onClose={() => (settingsOpen = false)}
     onSaved={loadAll}
     onDesktopPrefChanged={(patch) => {
       if (patch.auto_launch !== undefined) settings.auto_launch = patch.auto_launch;
       if (patch.minimize_to_tray !== undefined) settings.minimize_to_tray = patch.minimize_to_tray;
     }}
+    onSyncStatusChanged={(snap) => (syncStatus = snap)}
     onToast={showToast}
   />
 {/if}

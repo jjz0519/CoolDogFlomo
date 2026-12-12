@@ -23,8 +23,8 @@ use crate::time::{
 };
 
 pub struct CoolDogStore {
-    conn: Connection,
-    attachments_dir: PathBuf,
+    pub(crate) conn: Connection,
+    pub(crate) attachments_dir: PathBuf,
 }
 
 impl CoolDogStore {
@@ -255,6 +255,7 @@ impl CoolDogStore {
                 "add_attachment_ids": input.attachment_ids,
                 "is_pinned": input.is_pinned,
                 "is_starred": input.is_starred,
+                "flag_updated_at": flags,
                 "source": input.source,
                 "created_at": created_at,
                 "updated_at": updated_at,
@@ -1747,7 +1748,7 @@ impl CoolDogStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    fn get_memo_attachment_paths(&self, memo_id: &str) -> CoreResult<Vec<String>> {
+    pub(crate) fn get_memo_attachment_paths(&self, memo_id: &str) -> CoreResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT local_path, local_thumb_path FROM attachments WHERE memo_id = ?1",
         )?;
@@ -1792,7 +1793,7 @@ impl CoolDogStore {
 // Free Helpers
 // -----------------------------------------------------------------------------
 
-fn bool_to_i32(b: bool) -> i32 {
+pub(crate) fn bool_to_i32(b: bool) -> i32 {
     if b { 1 } else { 0 }
 }
 
@@ -1848,7 +1849,7 @@ fn row_to_memo_summary(row: &Row<'_>) -> rusqlite::Result<MemoSummary> {
     })
 }
 
-fn row_to_attachment(row: &Row<'_>) -> rusqlite::Result<Attachment> {
+pub(crate) fn row_to_attachment(row: &Row<'_>) -> rusqlite::Result<Attachment> {
     Ok(Attachment {
         id: row.get(0)?,
         memo_id: row.get(1)?,
@@ -1868,7 +1869,7 @@ fn row_to_attachment(row: &Row<'_>) -> rusqlite::Result<Attachment> {
     })
 }
 
-fn sync_memo_tags_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, tags: &[String]) -> CoreResult<()> {
+pub(crate) fn sync_memo_tags_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, tags: &[String]) -> CoreResult<()> {
     tx.execute("DELETE FROM memo_tags WHERE memo_id = ?1", [memo_id])?;
     for tag in tags {
         tx.execute(
@@ -1879,7 +1880,7 @@ fn sync_memo_tags_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, tags: &[Stri
     Ok(())
 }
 
-fn sync_memo_refs_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, refs: &[String]) -> CoreResult<()> {
+pub(crate) fn sync_memo_refs_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, refs: &[String]) -> CoreResult<()> {
     tx.execute("DELETE FROM memo_references WHERE memo_id = ?1", [memo_id])?;
     for target_id in refs {
         if target_id == memo_id {
@@ -1893,7 +1894,7 @@ fn sync_memo_refs_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, refs: &[Stri
     Ok(())
 }
 
-fn upsert_fts_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, content: &str) -> CoreResult<()> {
+pub(crate) fn upsert_fts_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, content: &str) -> CoreResult<()> {
     tx.execute("DELETE FROM memos_fts WHERE memo_id = ?1", [memo_id])?;
     tx.execute(
         "INSERT INTO memos_fts (memo_id, content) VALUES (?1, ?2)",
@@ -1902,7 +1903,7 @@ fn upsert_fts_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, content: &str) -
     Ok(())
 }
 
-fn delete_fts_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str) -> CoreResult<()> {
+pub(crate) fn delete_fts_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str) -> CoreResult<()> {
     tx.execute("DELETE FROM memos_fts WHERE memo_id = ?1", [memo_id])?;
     Ok(())
 }

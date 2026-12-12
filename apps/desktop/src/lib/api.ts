@@ -170,6 +170,29 @@ export interface SettingsBundle {
   review_rule: ReviewRule;
   auto_launch: boolean;
   minimize_to_tray: boolean;
+  sync_enabled: boolean;
+  server_url: string;
+  device_name: string;
+  has_sync_token: boolean;
+}
+
+export interface SyncStatusSnapshot {
+  status: "unconfigured" | "idle" | "syncing" | "synced" | "offline" | "error" | string;
+  enabled: boolean;
+  configured: boolean;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+  pending_count: number;
+}
+
+export interface SyncReport {
+  pushed_mutations: number;
+  uploaded_attachments: number;
+  pulled_memos: number;
+  pulled_attachments: number;
+  pulled_tags: number;
+  pulled_settings: number;
+  conflict_copies_created: number;
 }
 
 export const api = {
@@ -263,6 +286,34 @@ export const api = {
     invoke<boolean>("set_auto_launch_enabled", { enabled }),
   setMinimizeToTray: (enabled: boolean) =>
     invoke<boolean>("set_minimize_to_tray", { enabled }),
+
+  getSyncStatus: () => invoke<SyncStatusSnapshot>("get_sync_status"),
+  saveSyncConfig: (params: {
+    syncEnabled: boolean;
+    serverUrl: string;
+    deviceName: string;
+    masterToken?: string | null;
+  }) =>
+    invoke<SyncStatusSnapshot>("save_sync_config", {
+      syncEnabled: params.syncEnabled,
+      serverUrl: params.serverUrl,
+      deviceName: params.deviceName,
+      masterToken: params.masterToken ?? null,
+    }),
+  clearSyncToken: () => invoke<SyncStatusSnapshot>("clear_sync_token"),
+  testSyncConnection: (params: {
+    serverUrl: string;
+    masterToken?: string | null;
+    deviceName?: string | null;
+  }) =>
+    invoke<void>("test_sync_connection", {
+      serverUrl: params.serverUrl,
+      masterToken: params.masterToken ?? null,
+      deviceName: params.deviceName ?? null,
+    }),
+  triggerSyncNow: () => invoke<SyncReport>("trigger_sync_now"),
+  triggerFocusSync: () => invoke<void>("trigger_focus_sync"),
+  resetSyncCursors: () => invoke<void>("reset_sync_cursors"),
 };
 
 export function attachmentMediaUrl(id: string, thumb = false): string {
