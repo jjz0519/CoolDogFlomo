@@ -1,0 +1,26 @@
+[package]
+name = "core-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+name = "core_uniffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+core-rs = { path = "../core-rs" }
+thiserror.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+tempfile = "3.14"
