@@ -13,4 +13,4 @@ pub use parser::{
     ParsedRefSpan, ParsedTagSpan,
 };
 pub use store::CoolDogStore;
-pub use time::DEFAULT_TIMEZONE;
+pub use time::{detect_system_timezone, DEFAULT_TIMEZONE};

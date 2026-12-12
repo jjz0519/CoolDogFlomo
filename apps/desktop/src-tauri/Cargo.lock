@@ -474,6 +474,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "hex",
+ "iana-time-zone",
  "image",
  "rusqlite",
  "serde",

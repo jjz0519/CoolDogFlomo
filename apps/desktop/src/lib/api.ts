@@ -109,6 +109,30 @@ export interface HeatmapDay {
   level: number;
 }
 
+export interface MonthStats {
+  year: number;
+  month: number;
+  memo_count: number;
+  char_count: number;
+  active_days: number;
+  days: HeatmapDay[];
+}
+
+export interface YearStats {
+  year: number;
+  memo_count: number;
+  char_count: number;
+  active_days: number;
+  months: MonthStats[];
+}
+
+export interface CalendarStatsBundle {
+  current_year: number;
+  current_month: number;
+  available_years: number[];
+  years: YearStats[];
+}
+
 export interface ReviewRule {
   daily_count: number;
   range: string;
@@ -129,6 +153,8 @@ export interface DailyReviewResult {
 
 export interface SettingsBundle {
   timezone: string;
+  system_timezone: string;
+  using_system_timezone: boolean;
   review_rule: ReviewRule;
 }
 
@@ -203,6 +229,8 @@ export const api = {
 
   getOverviewStats: () => invoke<OverviewStats>("get_overview_stats"),
   getHeatmap: (days = 91) => invoke<HeatmapDay[]>("get_heatmap", { days }),
+  getCurrentMonthHeatmap: () => invoke<MonthStats>("get_current_month_heatmap"),
+  getCalendarStats: () => invoke<CalendarStatsBundle>("get_calendar_stats"),
 
   getDailyReview: () => invoke<DailyReviewResult>("get_daily_review"),
   randomWalkNext: (visitedIds: string[], currentId?: string | null) =>

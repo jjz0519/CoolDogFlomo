@@ -9,7 +9,7 @@
     Eraser,
     WifiOff,
   } from "lucide-svelte";
-  import type { HeatmapDay, OverviewStats, TagTreeNode } from "../lib/api";
+  import type { MonthStats, OverviewStats, TagTreeNode } from "../lib/api";
   import Heatmap from "./Heatmap.svelte";
   import TagTree from "./TagTree.svelte";
 
@@ -18,7 +18,7 @@
   interface Props {
     activeView: NavView;
     stats: OverviewStats;
-    heatmap: HeatmapDay[];
+    monthHeatmap: MonthStats | null;
     tagTree: TagTreeNode[];
     selectedTags: string[];
     selectedDate: string | null;
@@ -29,12 +29,13 @@
     onRenameTag: (path: string) => void;
     onCleanEmptyTags: () => void;
     onOpenSettings: () => void;
+    onOpenStatsModal: () => void;
   }
 
   let {
     activeView,
     stats,
-    heatmap,
+    monthHeatmap,
     tagTree,
     selectedTags,
     selectedDate,
@@ -45,6 +46,7 @@
     onRenameTag,
     onCleanEmptyTags,
     onOpenSettings,
+    onOpenStatsModal,
   }: Props = $props();
 </script>
 
@@ -75,15 +77,25 @@
       <div class="stat-num">{stats.total_tags}</div>
       <div class="stat-label">标签</div>
     </div>
-    <div class="stat-cell">
+    <button
+      type="button"
+      class="stat-cell stat-clickable"
+      title="点击查看所有月份与年度记录统计"
+      onclick={onOpenStatsModal}
+    >
       <div class="stat-num">{stats.total_days}</div>
       <div class="stat-label">天</div>
-    </div>
+    </button>
   </div>
 
-  <!-- 3-Month Calendar Heatmap -->
+  <!-- Current-Month Calendar Heatmap -->
   <div class="heatmap-box">
-    <Heatmap days={heatmap} {selectedDate} {onSelectDate} />
+    <Heatmap
+      monthStats={monthHeatmap}
+      {selectedDate}
+      {onSelectDate}
+      onOpenAllStats={onOpenStatsModal}
+    />
   </div>
 
   <!-- Core Views Navigation -->
@@ -250,6 +262,24 @@
     grid-template-columns: repeat(3, 1fr);
     padding: 6px 4px 10px;
     text-align: center;
+  }
+
+  .stat-cell {
+    padding: 4px 2px;
+    border-radius: 8px;
+  }
+
+  .stat-clickable {
+    border: none;
+    background: transparent;
+    transition: background 0.14s ease;
+  }
+  .stat-clickable:hover {
+    background: var(--bg-hover);
+  }
+  .stat-clickable:hover .stat-num,
+  .stat-clickable:hover .stat-label {
+    color: var(--accent-deep);
   }
 
   .stat-num {

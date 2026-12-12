@@ -1,163 +1,172 @@
 <script lang="ts">
-  import type { HeatmapDay } from "../lib/api";
+  import type { HeatmapDay, MonthStats } from "../lib/api";
 
   interface Props {
-    days: HeatmapDay[];
+    monthStats: MonthStats | null;
     selectedDate: string | null;
     onSelectDate: (date: string | null) => void;
+    onOpenAllStats: () => void;
   }
 
-  let { days, selectedDate, onSelectDate }: Props = $props();
+  let { monthStats, selectedDate, onSelectDate, onOpenAllStats }: Props = $props();
 
-  const MONTH_CN = [
-    "一月", "二月", "三月", "四月", "五月", "六月",
-    "七月", "八月", "九月", "十月", "十一月", "十二月",
-  ];
+  const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
-  // Organize trailing days into week columns (Mon..Sun or Sun..Sat -> 7 rows)
-  let columns = $derived.by(() => {
-    if (days.length === 0) return [] as Array<Array<HeatmapDay | null>>;
-    const firstDate = new Date(`${days[0].date}T12:00:00Z`);
+  let cells = $derived.by(() => {
+    if (!monthStats || monthStats.days.length === 0) {
+      return [] as Array<{ dayNum: number; item: HeatmapDay } | null>;
+    }
+    const firstDate = new Date(`${monthStats.days[0].date}T12:00:00Z`);
     // Monday = 0 ... Sunday = 6
-    const firstDow = (firstDate.getUTCDay() + 6) % 7;
-    const padded: Array<HeatmapDay | null> = Array(firstDow).fill(null);
-    for (const d of days) padded.push(d);
-    while (padded.length % 7 !== 0) padded.push(null);
-
-    const cols: Array<Array<HeatmapDay | null>> = [];
-    for (let i = 0; i < padded.length; i += 7) {
-      cols.push(padded.slice(i, i + 7));
+    const offset = (firstDate.getUTCDay() + 6) % 7;
+    const out: Array<{ dayNum: number; item: HeatmapDay } | null> = Array(offset).fill(null);
+    for (const item of monthStats.days) {
+      out.push({ dayNum: Number(item.date.slice(8, 10)), item });
     }
-    return cols;
+    return out;
   });
 
-  let monthLabels = $derived.by(() => {
-    const labels: Array<{ colIndex: number; text: string }> = [];
-    let lastMonth = -1;
-    columns.forEach((col, colIndex) => {
-      const firstValid = col.find((c) => c !== null);
-      if (!firstValid) return;
-      const month = Number(firstValid.date.slice(5, 7)) - 1;
-      if (month !== lastMonth) {
-        labels.push({ colIndex, text: MONTH_CN[month] ?? "" });
-        lastMonth = month;
-      }
-    });
-    // Keep at most 4 labels spaced cleanly
-    if (labels.length > 4) {
-      return labels.slice(-4);
-    }
-    return labels;
-  });
-
-  function handleCellClick(day: HeatmapDay | null) {
-    if (!day) return;
-    if (selectedDate === day.date) {
+  function handleCellClick(item: HeatmapDay) {
+    if (selectedDate === item.date) {
       onSelectDate(null);
     } else {
-      onSelectDate(day.date);
+      onSelectDate(item.date);
     }
   }
 </script>
 
-<div class="heatmap-wrap">
-  <div class="heatmap-grid" style="--cols: {columns.length}">
-    {#each columns as col, ci (ci)}
-      <div class="heatmap-col">
-        {#each col as day, ri (ri)}
-          {#if day}
-            <button
-              type="button"
-              class="cell level-{day.level}"
-              class:selected={selectedDate === day.date}
-              title="{day.date} · {day.count} 条笔记"
-              aria-label="{day.date} {day.count} 条笔记"
-              onclick={() => handleCellClick(day)}
-            ></button>
-          {:else}
-            <span class="cell empty"></span>
-          {/if}
-        {/each}
-      </div>
+<div class="month-heatmap">
+  <div class="mh-header">
+    <span class="mh-title">
+      {#if monthStats}
+        {monthStats.year}年{monthStats.month}月
+      {:else}
+        本月
+      {/if}
+    </span>
+    <button type="button" class="mh-more" onclick={onOpenAllStats}>全部月份 ›</button>
+  </div>
+
+  <div class="weekday-row">
+    {#each WEEKDAYS as w (w)}
+      <span>{w}</span>
     {/each}
   </div>
 
-  {#if monthLabels.length > 0}
-    <div class="month-row">
-      {#each monthLabels as m (m.colIndex)}
-        <span class="month-label">{m.text}</span>
-      {/each}
-    </div>
-  {/if}
+  <div class="day-grid">
+    {#each cells as cell, idx (idx)}
+      {#if cell}
+        <button
+          type="button"
+          class="day-cell level-{cell.item.level}"
+          class:selected={selectedDate === cell.item.date}
+          title="{cell.item.date} · {cell.item.count} 条笔记"
+          aria-label="{cell.item.date} {cell.item.count} 条笔记"
+          onclick={() => handleCellClick(cell.item)}
+        >
+          {cell.dayNum}
+        </button>
+      {:else}
+        <span class="day-cell spacer"></span>
+      {/if}
+    {/each}
+  </div>
 </div>
 
 <style>
-  .heatmap-wrap {
-    padding: 4px 2px 6px;
+  .month-heatmap {
+    padding: 2px 2px 4px;
     user-select: none;
   }
 
-  .heatmap-grid {
+  .mh-header {
     display: flex;
-    gap: 3px;
+    align-items: center;
     justify-content: space-between;
+    margin-bottom: 6px;
+    padding: 0 2px;
   }
 
-  .heatmap-col {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    flex: 1;
+  .mh-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
   }
 
-  .cell {
-    width: 100%;
+  .mh-more {
+    border: none;
+    background: transparent;
+    padding: 1px 4px;
+    border-radius: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .mh-more:hover {
+    background: var(--bg-hover);
+    color: var(--accent-deep);
+  }
+
+  .weekday-row {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 4px;
+    text-align: center;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+  }
+
+  .day-grid {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 4px;
+  }
+
+  .day-cell {
     aspect-ratio: 1 / 1;
-    border-radius: 3px;
+    border-radius: 5px;
     border: none;
     padding: 0;
-    display: block;
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     transition: transform 0.12s ease, box-shadow 0.12s ease;
   }
 
-  .cell.empty {
+  .day-cell.spacer {
     background: transparent;
     pointer-events: none;
   }
 
-  .cell.level-0 {
-    background: #e9ecef;
+  .day-cell.level-0 {
+    background: #ebedf0;
+    color: #9ba1a8;
   }
-  .cell.level-1 {
-    background: #a9ebc6;
+  .day-cell.level-1 {
+    background: #b7f2d0;
+    color: #166534;
+    font-weight: 500;
   }
-  .cell.level-2 {
-    background: #44d385;
+  .day-cell.level-2 {
+    background: #48d688;
+    color: #0b4a26;
+    font-weight: 600;
   }
-  .cell.level-3 {
+  .day-cell.level-3 {
     background: #179c54;
+    color: #ffffff;
+    font-weight: 600;
   }
 
-  button.cell:hover {
-    transform: scale(1.18);
+  button.day-cell:hover {
+    transform: scale(1.1);
     z-index: 2;
   }
 
-  button.cell.selected {
+  button.day-cell.selected {
     box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.5px var(--accent-deep);
     z-index: 3;
-  }
-
-  .month-row {
-    display: flex;
-    justify-content: space-between;
-    margin-top: 6px;
-    font-size: 11px;
-    color: var(--text-muted);
-    padding: 0 2px;
-  }
-
-  .month-label {
-    white-space: nowrap;
   }
 </style>

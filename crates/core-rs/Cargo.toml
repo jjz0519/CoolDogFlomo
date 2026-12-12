@@ -8,6 +8,7 @@ license.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 hex.workspace = true
+iana-time-zone.workspace = true
 image.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

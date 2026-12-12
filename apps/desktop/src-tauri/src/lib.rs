@@ -2,8 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use core_rs::{
-    Attachment, CoolDogStore, CreateMemoInput, DailyReviewResult, HeatmapDay, ListMemosQuery,
-    MemoDetail, OverviewStats, ReviewRule, TagTreeNode, UpdateMemoInput,
+    detect_system_timezone, Attachment, CalendarStatsBundle, CoolDogStore, CreateMemoInput,
+    DailyReviewResult, HeatmapDay, ListMemosQuery, MemoDetail, MonthStats, OverviewStats,
+    ReviewRule, TagTreeNode, UpdateMemoInput,
 };
 use serde::Serialize;
 use tauri::{http::Response, Manager, State};
@@ -15,6 +16,8 @@ struct AppState {
 #[derive(Debug, Serialize)]
 struct SettingsBundle {
     timezone: String,
+    system_timezone: String,
+    using_system_timezone: bool,
     review_rule: ReviewRule,
 }
 
@@ -180,6 +183,18 @@ fn get_heatmap(state: State<'_, AppState>, days: Option<u32>) -> Result<Vec<Heat
 }
 
 #[tauri::command]
+fn get_current_month_heatmap(state: State<'_, AppState>) -> Result<MonthStats, String> {
+    lock_store(&state)?
+        .get_current_month_heatmap()
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn get_calendar_stats(state: State<'_, AppState>) -> Result<CalendarStatsBundle, String> {
+    lock_store(&state)?.get_calendar_stats().map_err(map_err)
+}
+
+#[tauri::command]
 fn get_daily_review(state: State<'_, AppState>) -> Result<DailyReviewResult, String> {
     lock_store(&state)?.get_daily_review().map_err(map_err)
 }
@@ -199,9 +214,13 @@ fn random_walk_next(
 fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, String> {
     let store = lock_store(&state)?;
     let timezone = store.get_timezone_name().map_err(map_err)?;
+    let using_system_timezone = store.is_using_system_timezone().map_err(map_err)?;
+    let system_timezone = detect_system_timezone();
     let review_rule = store.get_review_rule().map_err(map_err)?;
     Ok(SettingsBundle {
         timezone,
+        system_timezone,
+        using_system_timezone,
         review_rule,
     })
 }
@@ -286,6 +305,8 @@ pub fn run() {
             clean_empty_tags,
             get_overview_stats,
             get_heatmap,
+            get_current_month_heatmap,
+            get_calendar_stats,
             get_daily_review,
             random_walk_next,
             get_settings_bundle,

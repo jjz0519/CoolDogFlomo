@@ -14,9 +14,10 @@
   import {
     api,
     type Attachment,
+    type CalendarStatsBundle,
     type DailyReviewResult,
-    type HeatmapDay,
     type MemoDetail,
+    type MonthStats,
     type OverviewStats,
     type SettingsBundle,
     type TagTreeNode,
@@ -29,6 +30,7 @@
   import DailyReviewView from "./components/DailyReviewView.svelte";
   import RandomWalkView from "./components/RandomWalkView.svelte";
   import SettingsModal from "./components/SettingsModal.svelte";
+  import StatsModal from "./components/StatsModal.svelte";
 
   let activeView = $state<NavView>("all");
   let selectedTags = $state<string[]>([]);
@@ -46,11 +48,14 @@
     total_days: 0,
     trash_count: 0,
   });
-  let heatmap = $state<HeatmapDay[]>([]);
+  let monthHeatmap = $state<MonthStats | null>(null);
+  let calendarStats = $state<CalendarStatsBundle | null>(null);
   let tagTree = $state<TagTreeNode[]>([]);
   let dailyReview = $state<DailyReviewResult | null>(null);
   let settings = $state<SettingsBundle>({
     timezone: "Asia/Shanghai",
+    system_timezone: "Asia/Shanghai",
+    using_system_timezone: true,
     review_rule: {
       daily_count: 6,
       range: "all",
@@ -62,6 +67,7 @@
   // Modals & Lightbox & Rename dialog
   let searchOpen = $state(false);
   let settingsOpen = $state(false);
+  let statsModalOpen = $state(false);
   let lightboxState = $state<{ attachments: Attachment[]; index: number } | null>(null);
   let renameState = $state<{ oldPath: string; newPath: string } | null>(null);
   let toastMsg = $state<string | null>(null);
@@ -111,17 +117,25 @@
   );
 
   async function loadAll() {
-    const [sBundle, ov, hm, tree] = await Promise.all([
+    const [sBundle, ov, mh, tree] = await Promise.all([
       api.getSettingsBundle(),
       api.getOverviewStats(),
-      api.getHeatmap(91),
+      api.getCurrentMonthHeatmap(),
       api.getTagTree(),
     ]);
     settings = sBundle;
     stats = ov;
-    heatmap = hm;
+    monthHeatmap = mh;
     tagTree = tree;
+    if (statsModalOpen) {
+      calendarStats = await api.getCalendarStats();
+    }
     await loadCurrentViewData();
+  }
+
+  async function openStatsModal() {
+    statsModalOpen = true;
+    calendarStats = await api.getCalendarStats();
   }
 
   async function loadCurrentViewData() {
@@ -292,7 +306,7 @@
   <Sidebar
     {activeView}
     {stats}
-    {heatmap}
+    {monthHeatmap}
     {tagTree}
     {selectedTags}
     {selectedDate}
@@ -303,6 +317,7 @@
     onRenameTag={(path) => (renameState = { oldPath: path, newPath: path })}
     onCleanEmptyTags={handleCleanEmptyTags}
     onOpenSettings={() => (settingsOpen = true)}
+    onOpenStatsModal={openStatsModal}
   />
 
   <main class="workspace">
@@ -540,6 +555,16 @@
     onClose={() => (settingsOpen = false)}
     onSaved={loadAll}
     onToast={showToast}
+  />
+{/if}
+
+<!-- All Months / Years Calendar Stats Modal -->
+{#if statsModalOpen}
+  <StatsModal
+    stats={calendarStats}
+    {selectedDate}
+    onSelectDate={(date) => handleSelectDate(date)}
+    onClose={() => (statsModalOpen = false)}
   />
 {/if}
 

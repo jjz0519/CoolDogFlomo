@@ -156,6 +156,35 @@ pub struct HeatmapDay {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonthStats {
+    pub year: i32,
+    /// 1..=12
+    pub month: u32,
+    pub memo_count: u32,
+    pub char_count: u64,
+    pub active_days: u32,
+    pub days: Vec<HeatmapDay>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YearStats {
+    pub year: i32,
+    pub memo_count: u32,
+    pub char_count: u64,
+    pub active_days: u32,
+    /// Months in descending order (e.g., current month..1 for current year, 12..1 for past years).
+    pub months: Vec<MonthStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarStatsBundle {
+    pub current_year: i32,
+    pub current_month: u32,
+    pub available_years: Vec<i32>,
+    pub years: Vec<YearStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewRule {
     pub daily_count: u32,
     /// "all", "1y", "6m", "3m", "30d"

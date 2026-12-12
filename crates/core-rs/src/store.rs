@@ -10,15 +10,16 @@ use serde_json::{json, Value};
 use crate::error::{CoreError, CoreResult};
 use crate::media::process_and_save_image;
 use crate::models::{
-    content_hash, make_preview, Attachment, CreateMemoInput, DailyReviewItem, DailyReviewResult,
-    FlagUpdatedAt, HeatmapDay, ListMemosQuery, Memo, MemoDetail, MemoSummary, MemoViewFilter,
-    OverviewStats, ReviewRule, SyncOutboxEntry, TagTreeNode, UpdateMemoInput,
+    content_hash, make_preview, Attachment, CalendarStatsBundle, CreateMemoInput, DailyReviewItem,
+    DailyReviewResult, FlagUpdatedAt, HeatmapDay, ListMemosQuery, Memo, MemoDetail, MemoSummary,
+    MemoViewFilter, MonthStats, OverviewStats, ReviewRule, SyncOutboxEntry, TagTreeNode,
+    UpdateMemoInput, YearStats,
 };
 use crate::parser::{normalize_tag, parse_content, rewrite_tag_in_content};
 use crate::schema::init_schema;
 use crate::time::{
-    format_utc_iso, local_day_utc_bounds, next_ulid, now_utc_iso, parse_timezone, parse_utc_iso,
-    today_in_tz, today_start_utc, utc_to_local_date, DEFAULT_TIMEZONE,
+    days_in_month, detect_system_timezone, format_utc_iso, local_day_utc_bounds, next_ulid,
+    now_utc_iso, parse_timezone, parse_utc_iso, today_in_tz, today_start_utc, utc_to_local_date,
 };
 
 pub struct CoolDogStore {
@@ -82,7 +83,9 @@ impl CoolDogStore {
             let tz_str = value
                 .as_str()
                 .ok_or_else(|| CoreError::InvalidArgument("timezone must be a string".into()))?;
-            parse_timezone(tz_str)?;
+            if tz_str != "system" && !tz_str.is_empty() {
+                parse_timezone(tz_str)?;
+            }
         }
         let now = now_utc_iso();
         let serialized = serde_json::to_string(value)?;
@@ -101,15 +104,22 @@ impl CoolDogStore {
         Ok(())
     }
 
+    pub fn is_using_system_timezone(&self) -> CoreResult<bool> {
+        match self.get_setting("timezone")? {
+            None => Ok(true),
+            Some(val) => Ok(matches!(val.as_str(), None | Some("") | Some("system"))),
+        }
+    }
+
     pub fn get_timezone_name(&self) -> CoreResult<String> {
         if let Some(val) = self.get_setting("timezone")? {
             if let Some(s) = val.as_str() {
-                if parse_timezone(s).is_ok() {
+                if !s.is_empty() && s != "system" && parse_timezone(s).is_ok() {
                     return Ok(s.to_string());
                 }
             }
         }
-        Ok(DEFAULT_TIMEZONE.to_string())
+        Ok(detect_system_timezone())
     }
 
     pub fn get_timezone(&self) -> CoreResult<Tz> {
@@ -118,8 +128,12 @@ impl CoolDogStore {
     }
 
     pub fn set_timezone(&self, tz_name: &str) -> CoreResult<()> {
-        parse_timezone(tz_name)?;
-        self.set_setting("timezone", &Value::String(tz_name.to_string()))
+        let trimmed = tz_name.trim();
+        if trimmed.is_empty() || trimmed == "system" {
+            return self.set_setting("timezone", &Value::String("system".to_string()));
+        }
+        parse_timezone(trimmed)?;
+        self.set_setting("timezone", &Value::String(trimmed.to_string()))
     }
 
     pub fn get_review_rule(&self) -> CoreResult<ReviewRule> {
@@ -1173,6 +1187,165 @@ impl CoolDogStore {
         Ok(out)
     }
 
+    /// Return calendar heatmap & stats for ONLY the current calendar month in user timezone.
+    pub fn get_current_month_heatmap(&self) -> CoreResult<MonthStats> {
+        let tz = self.get_timezone()?;
+        let today = today_in_tz(tz);
+        let year = today.year();
+        let month = today.month();
+        let total_days = days_in_month(year, month);
+        let first_date = format!("{year:04}-{month:02}-01");
+        let last_date = format!("{year:04}-{month:02}-{total_days:02}");
+        let (start_utc, _) = local_day_utc_bounds(&first_date, tz)?;
+        let (_, end_utc) = local_day_utc_bounds(&last_date, tz)?;
+
+        let mut day_counts: HashMap<u32, u32> = HashMap::new();
+        let mut memo_count = 0u32;
+        let mut char_count = 0u64;
+
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT created_at, content FROM memos
+                 WHERE deleted_at IS NULL AND purged_at IS NULL
+                   AND created_at >= ?1 AND created_at < ?2",
+            )?;
+            let rows = stmt.query_map(params![start_utc, end_utc], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (ts, content) = row?;
+                if let Ok(local_date) = utc_to_local_date(&ts, tz) {
+                    if local_date.year() == year && local_date.month() == month {
+                        *day_counts.entry(local_date.day()).or_insert(0) += 1;
+                        memo_count += 1;
+                        char_count += count_non_ws_chars(&content);
+                    }
+                }
+            }
+        }
+
+        let mut days = Vec::with_capacity(total_days as usize);
+        for d in 1..=total_days {
+            let count = day_counts.get(&d).copied().unwrap_or(0);
+            days.push(HeatmapDay {
+                date: format!("{year:04}-{month:02}-{d:02}"),
+                count,
+                level: heatmap_level(count),
+            });
+        }
+
+        Ok(MonthStats {
+            year,
+            month,
+            memo_count,
+            char_count,
+            active_days: day_counts.len() as u32,
+            days,
+        })
+    }
+
+    /// Return full multi-year / multi-month calendar statistics for the "记录统计" modal.
+    pub fn get_calendar_stats(&self) -> CoreResult<CalendarStatsBundle> {
+        let tz = self.get_timezone()?;
+        let today = today_in_tz(tz);
+        let current_year = today.year();
+        let current_month = today.month();
+
+        // Map: (year, month, day) -> (memo_count, char_count)
+        let mut daily: HashMap<(i32, u32, u32), (u32, u64)> = HashMap::new();
+        let mut min_year = current_year;
+
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT created_at, content FROM memos
+                 WHERE deleted_at IS NULL AND purged_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (ts, content) = row?;
+                if let Ok(d) = utc_to_local_date(&ts, tz) {
+                    let y = d.year();
+                    if y < min_year {
+                        min_year = y;
+                    }
+                    let entry = daily.entry((y, d.month(), d.day())).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += count_non_ws_chars(&content);
+                }
+            }
+        }
+
+        let mut available_years: Vec<i32> = (min_year..=current_year).rev().collect();
+        if available_years.is_empty() {
+            available_years.push(current_year);
+        }
+
+        let mut years = Vec::with_capacity(available_years.len());
+        for &year in &available_years {
+            let max_month = if year == current_year {
+                current_month
+            } else {
+                12
+            };
+            let mut year_memos = 0u32;
+            let mut year_chars = 0u64;
+            let mut year_active_days = 0u32;
+            let mut months = Vec::with_capacity(max_month as usize);
+
+            for month in (1..=max_month).rev() {
+                let total_days = days_in_month(year, month);
+                let mut m_memos = 0u32;
+                let mut m_chars = 0u64;
+                let mut m_active = 0u32;
+                let mut days = Vec::with_capacity(total_days as usize);
+
+                for day in 1..=total_days {
+                    let (cnt, chars) = daily.get(&(year, month, day)).copied().unwrap_or((0, 0));
+                    if cnt > 0 {
+                        m_memos += cnt;
+                        m_chars += chars;
+                        m_active += 1;
+                    }
+                    days.push(HeatmapDay {
+                        date: format!("{year:04}-{month:02}-{day:02}"),
+                        count: cnt,
+                        level: heatmap_level(cnt),
+                    });
+                }
+
+                year_memos += m_memos;
+                year_chars += m_chars;
+                year_active_days += m_active;
+
+                months.push(MonthStats {
+                    year,
+                    month,
+                    memo_count: m_memos,
+                    char_count: m_chars,
+                    active_days: m_active,
+                    days,
+                });
+            }
+
+            years.push(YearStats {
+                year,
+                memo_count: year_memos,
+                char_count: year_chars,
+                active_days: year_active_days,
+                months,
+            });
+        }
+
+        Ok(CalendarStatsBundle {
+            current_year,
+            current_month,
+            available_years,
+            years,
+        })
+    }
+
     // -------------------------------------------------------------------------
     // Daily Review (Deterministic Local Mix) & Offline Random Walk
     // -------------------------------------------------------------------------
@@ -1608,6 +1781,19 @@ impl CoolDogStore {
 
 fn bool_to_i32(b: bool) -> i32 {
     if b { 1 } else { 0 }
+}
+
+fn heatmap_level(count: u32) -> u8 {
+    match count {
+        0 => 0,
+        1..=2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    }
+}
+
+fn count_non_ws_chars(content: &str) -> u64 {
+    content.chars().filter(|c| !c.is_whitespace()).count() as u64
 }
 
 fn row_to_memo_base(row: &Row<'_>) -> rusqlite::Result<Memo> {

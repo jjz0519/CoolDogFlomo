@@ -22,6 +22,7 @@
     "America/Los_Angeles",
   ];
 
+  let tzMode = $state<"system" | "custom">("system");
   let timezone = $state("");
   let dailyCount = $state(6);
   let range = $state("all");
@@ -31,6 +32,7 @@
   let errorMsg = $state("");
 
   $effect(() => {
+    tzMode = settings.using_system_timezone ? "system" : "custom";
     timezone = settings.timezone;
     dailyCount = settings.review_rule.daily_count;
     range = settings.review_rule.range;
@@ -49,7 +51,7 @@
     saving = true;
     errorMsg = "";
     try {
-      await api.setTimezone(timezone.trim());
+      await api.setTimezone(tzMode === "system" ? "system" : timezone.trim());
       await api.setReviewRule({
         daily_count: Math.max(1, Math.min(50, Number(dailyCount) || 6)),
         range,
@@ -85,18 +87,25 @@
 
     <div class="modal-body">
       <div class="field">
-        <label for="tz-select">用户时区（决定热力图、每日回顾与月度归档分桶）</label>
-        <div class="tz-row">
-          <select id="tz-select" bind:value={timezone}>
-            {#each COMMON_TIMEZONES as tz (tz)}
-              <option value={tz}>{tz}</option>
-            {/each}
-            {#if !COMMON_TIMEZONES.includes(timezone)}
-              <option value={timezone}>{timezone}</option>
-            {/if}
-          </select>
-          <input type="text" bind:value={timezone} placeholder="IANA 时区，如 Asia/Shanghai" />
-        </div>
+        <label for="tz-mode">用户时区（决定热力图、每日回顾与归档分桶）</label>
+        <select id="tz-mode" bind:value={tzMode}>
+          <option value="system">跟随系统（当前：{settings.system_timezone}）</option>
+          <option value="custom">手动指定 IANA 时区</option>
+        </select>
+
+        {#if tzMode === "custom"}
+          <div class="tz-row">
+            <select bind:value={timezone}>
+              {#each COMMON_TIMEZONES as tz (tz)}
+                <option value={tz}>{tz}</option>
+              {/each}
+              {#if !COMMON_TIMEZONES.includes(timezone)}
+                <option value={timezone}>{timezone}</option>
+              {/if}
+            </select>
+            <input type="text" bind:value={timezone} placeholder="IANA 时区，如 Asia/Shanghai" />
+          </div>
+        {/if}
       </div>
 
       <hr />
