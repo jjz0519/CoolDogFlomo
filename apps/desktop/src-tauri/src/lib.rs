@@ -423,14 +423,22 @@ fn save_sync_config(
         device_name.trim().to_string()
     };
 
-    if let Some(ref tok) = master_token {
-        if !tok.trim().is_empty() {
-            credentials::save_master_token(tok)?;
-        }
-    }
-
     let mut prefs = DesktopPrefs::load(&state.data_dir);
     let url_changed = prefs.server_url != clean_url && !clean_url.is_empty();
+    let new_token = master_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+
+    // Same rule as `test_sync_connection`: the stored token is never reused for a different host,
+    // otherwise saving an attacker-chosen URL would make the next sync send it there.
+    if url_changed && new_token.is_none() {
+        return Err("更换服务器地址时请重新输入 MASTER_API_TOKEN".to_string());
+    }
+    if let Some(tok) = new_token {
+        credentials::save_master_token(tok)?;
+    }
+
     prefs.sync_enabled = sync_enabled;
     prefs.server_url = clean_url.clone();
     prefs.device_name = clean_device.clone();
