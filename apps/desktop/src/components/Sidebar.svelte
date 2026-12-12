@@ -54,7 +54,7 @@
   <!-- Brand Header -->
   <div class="brand-row">
     <div class="brand-left">
-      <span class="brand-dot"></span>
+      <img class="brand-icon" src="/favicon.png" alt="CoolDogFlomo" />
       <span class="brand-title">CoolDogFlomo</span>
     </div>
     <div class="brand-right">
@@ -207,14 +207,16 @@
   .brand-left {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
   }
 
-  .brand-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 3px;
-    background: linear-gradient(135deg, #30cf79, #17a359);
+  .brand-icon {
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+    display: block;
+    object-fit: contain;
+    filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.14));
   }
 
   .brand-title {
