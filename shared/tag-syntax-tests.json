@@ -1,0 +1,124 @@
+{
+  "description": "Shared authoritative tag (#a/b/c) and memo reference (@memo:<ULID>) syntax test suite used by both core-rs and the desktop editor.",
+  "cases": [
+    {
+      "name": "basic_chinese_and_english_tags",
+      "input": "今天学习了 #Rust 和 #工具 很有收获",
+      "expected_explicit_tags": ["Rust", "工具"],
+      "expected_expanded_tags": ["Rust", "工具"],
+      "expected_refs": []
+    },
+    {
+      "name": "multilevel_tag_and_ancestor_expansion",
+      "input": "项目进展 #工作/项目A/里程碑1",
+      "expected_explicit_tags": ["工作/项目A/里程碑1"],
+      "expected_expanded_tags": ["工作", "工作/项目A", "工作/项目A/里程碑1"],
+      "expected_refs": []
+    },
+    {
+      "name": "case_sensitivity_preserved",
+      "input": "#AI #ai #iOS #iOS/SwiftUI",
+      "expected_explicit_tags": ["AI", "ai", "iOS", "iOS/SwiftUI"],
+      "expected_expanded_tags": ["AI", "ai", "iOS", "iOS/SwiftUI"],
+      "expected_refs": []
+    },
+    {
+      "name": "trailing_and_duplicate_slashes_normalized",
+      "input": "#a//b/ #x///y//z/// #/leading/slash/",
+      "expected_explicit_tags": ["a/b", "x/y/z", "leading/slash"],
+      "expected_expanded_tags": ["a", "a/b", "x", "x/y", "x/y/z", "leading", "leading/slash"],
+      "expected_refs": []
+    },
+    {
+      "name": "underscores_hyphens_and_digits_allowed",
+      "input": "#2026 #my_tag-1/sub_2-beta #_todo",
+      "expected_explicit_tags": ["2026", "my_tag-1/sub_2-beta", "_todo"],
+      "expected_expanded_tags": ["2026", "my_tag-1", "my_tag-1/sub_2-beta", "_todo"],
+      "expected_refs": []
+    },
+    {
+      "name": "terminates_on_ascii_and_cjk_punctuation",
+      "input": "(#括号)，「#引号」、#逗号，#句号。#感叹! #冒号：说明 **#加粗** ==#高亮==",
+      "expected_explicit_tags": ["括号", "引号", "逗号", "句号", "感叹", "冒号", "加粗", "高亮"],
+      "expected_expanded_tags": ["括号", "引号", "逗号", "句号", "感叹", "冒号", "加粗", "高亮"],
+      "expected_refs": []
+    },
+    {
+      "name": "markdown_headings_and_space_after_hash_ignored",
+      "input": "# 一级标题\n## 二级标题\n### 三级标题\n##无空格标题\n正文里的 # 空格不是标签，只有 #真标签 才是",
+      "expected_explicit_tags": ["真标签"],
+      "expected_expanded_tags": ["真标签"],
+      "expected_refs": []
+    },
+    {
+      "name": "empty_or_punctuation_only_hashes_ignored",
+      "input": "# #/ #/// #--- #___ #! 正文",
+      "expected_explicit_tags": [],
+      "expected_expanded_tags": [],
+      "expected_refs": []
+    },
+    {
+      "name": "hash_after_ascii_word_ignored",
+      "input": "我喜欢 C# 和 C#net 以及 issue#123 与 foo_#bar，但中文后紧跟#标签 可以",
+      "expected_explicit_tags": ["标签"],
+      "expected_expanded_tags": ["标签"],
+      "expected_refs": []
+    },
+    {
+      "name": "inline_code_excluded",
+      "input": "行内代码 `#not-a-tag` 和 ``#also/not`` 忽略，但 `#code` 外面的 #valid 有效",
+      "expected_explicit_tags": ["valid"],
+      "expected_expanded_tags": ["valid"],
+      "expected_refs": []
+    },
+    {
+      "name": "unclosed_backtick_does_not_swallow_rest",
+      "input": "单个未闭合反引号 ` 后面的 #仍然有效",
+      "expected_explicit_tags": ["仍然有效"],
+      "expected_expanded_tags": ["仍然有效"],
+      "expected_refs": []
+    },
+    {
+      "name": "fenced_code_blocks_excluded",
+      "input": "前面 #before\n```rust\n// #inside_code\nlet x = \"#not/a/tag\";\n```\n~~~\n#inside_tilde\n~~~\n后面 #after",
+      "expected_explicit_tags": ["before", "after"],
+      "expected_expanded_tags": ["before", "after"],
+      "expected_refs": []
+    },
+    {
+      "name": "bare_urls_and_markdown_links_excluded",
+      "input": "参考 https://x.com/#anchor 和 http://a.b/c#d/e 以及 [文档](https://docs.rs/foo/#bar) 还有 #真标签",
+      "expected_explicit_tags": ["真标签"],
+      "expected_expanded_tags": ["真标签"],
+      "expected_refs": []
+    },
+    {
+      "name": "tags_inside_gfm_table",
+      "input": "| 项目 | 标签 |\n| --- | --- |\n| 卡片 | #工具/笔记 |",
+      "expected_explicit_tags": ["工具/笔记"],
+      "expected_expanded_tags": ["工具", "工具/笔记"],
+      "expected_refs": []
+    },
+    {
+      "name": "duplicate_tags_deduplicated_preserving_order",
+      "input": "#工具/笔记 #工具 #工具/笔记 #日记",
+      "expected_explicit_tags": ["工具/笔记", "工具", "日记"],
+      "expected_expanded_tags": ["工具", "工具/笔记", "日记"],
+      "expected_refs": []
+    },
+    {
+      "name": "memo_references_basic_and_case_normalization",
+      "input": "关联思考 @memo:01ARZ3NDEKTSV4RRFFQ69G5FAV 和小写 @memo:01arz3ndektsv4rrffq69g5fav 以及另一条 @memo:01JF8K9M2N3P4Q5R6S7T8V9W0X",
+      "expected_explicit_tags": [],
+      "expected_expanded_tags": [],
+      "expected_refs": ["01ARZ3NDEKTSV4RRFFQ69G5FAV", "01JF8K9M2N3P4Q5R6S7T8V9W0X"]
+    },
+    {
+      "name": "memo_references_ignore_emails_usernames_invalid_ulid_and_code_urls",
+      "input": "联系 a@b.com 或 @username 或 @memo:too_short 或 @memo:01ARZ3NDEKTSV4RRFFQ69G5FAVX 或 `@memo:01ARZ3NDEKTSV4RRFFQ69G5FAV` 或 https://x.com/@memo:01ARZ3NDEKTSV4RRFFQ69G5FAV\n```\n@memo:01ARZ3NDEKTSV4RRFFQ69G5FAV\n```\n只有这条有效 @memo:01JF8K9M2N3P4Q5R6S7T8V9W0X #关联",
+      "expected_explicit_tags": ["关联"],
+      "expected_expanded_tags": ["关联"],
+      "expected_refs": ["01JF8K9M2N3P4Q5R6S7T8V9W0X"]
+    }
+  ]
+}

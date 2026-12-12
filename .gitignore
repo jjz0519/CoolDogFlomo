@@ -18,6 +18,7 @@ apps/desktop/src-tauri/target/
 apps/android/.gradle/
 apps/android/build/
 apps/android/*/build/
+apps/android/bindings-smoke/generated/
 apps/android/local.properties
 *.so
 *.dylib
