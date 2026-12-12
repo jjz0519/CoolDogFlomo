@@ -253,28 +253,21 @@ fn tag_rename_pin_and_review_rules_migration() {
 }
 
 #[test]
-fn timezone_heatmap_and_date_filter() {
+fn auckland_bucketing_heatmap_and_date_filter() {
     let dir = TempDir::new().unwrap();
     let store = CoolDogStore::open(dir.path()).unwrap();
 
-    // Default reads system timezone and parses validly
-    assert!(store.is_using_system_timezone().unwrap());
-    let sys_tz = store.get_timezone_name().unwrap();
-    assert!(!sys_tz.is_empty());
-
-    // Explicitly switch to Asia/Shanghai (+08:00):
-    // 2026-12-11T17:30:00.000Z is 2026-12-12 01:30:00 in Asia/Shanghai!
-    store.set_timezone("Asia/Shanghai").unwrap();
-    assert!(!store.is_using_system_timezone().unwrap());
+    // All bucketing is fixed to Pacific/Auckland (NZDT = UTC+13 in December):
+    // 2026-12-11T12:30:00.000Z is 2026-12-12 01:30:00 in Pacific/Auckland!
     store
         .create_memo(CreateMemoInput {
             content: "深夜灵感 #夜猫子".into(),
-            created_at: Some("2026-12-11T17:30:00.000Z".into()),
+            created_at: Some("2026-12-11T12:30:00.000Z".into()),
             ..Default::default()
         })
         .unwrap();
 
-    // Under Asia/Shanghai it belongs to 2026-12-12, NOT 2026-12-11
+    // Under Pacific/Auckland it belongs to 2026-12-12, NOT 2026-12-11
     let dec12 = store
         .list_memos(&ListMemosQuery {
             date: Some("2026-12-12".into()),
@@ -291,7 +284,7 @@ fn timezone_heatmap_and_date_filter() {
         .unwrap();
     assert!(dec11.is_empty());
 
-    // Calendar stats aggregates monthly counts & char counts accurately
+    // Calendar stats aggregates monthly counts & char counts accurately in Pacific/Auckland
     let cal = store.get_calendar_stats().unwrap();
     assert!(cal.available_years.contains(&2026));
     let y2026 = cal.years.iter().find(|y| y.year == 2026).unwrap();
@@ -300,20 +293,6 @@ fn timezone_heatmap_and_date_filter() {
     let dec_stats = y2026.months.iter().find(|m| m.month == 12).unwrap();
     assert_eq!(dec_stats.memo_count, 1);
     assert_eq!(dec_stats.char_count, 8); // "深夜灵感#夜猫子" (whitespace excluded)
-
-    // Switch timezone to UTC -> now belongs to 2026-12-11!
-    store.set_timezone("UTC").unwrap();
-    let dec11_utc = store
-        .list_memos(&ListMemosQuery {
-            date: Some("2026-12-11".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(dec11_utc.len(), 1);
-
-    // Reset back to system timezone
-    store.set_timezone("system").unwrap();
-    assert!(store.is_using_system_timezone().unwrap());
 }
 
 #[test]

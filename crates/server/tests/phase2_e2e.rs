@@ -9,8 +9,8 @@ use cooldog_server::repository::memory::MemoryRepository;
 use cooldog_server::routes::{build_router, AppState};
 use cooldog_server::service::backup::{export_backup_jsonl_gz, restore_backup_jsonl_gz};
 use core_rs::{
-    CoolDogStore, CreateMemoInput, FlushSummary, ListMemosQuery, MemoSource, SyncClient,
-    SyncClientConfig, UpdateMemoInput, WebhookMemoRequest, WebhookMemoResponse,
+    CoolDogStore, CreateMemoInput, FlushSummary, ListMemosQuery, MemoSource, ReviewRule,
+    SyncClient, SyncClientConfig, UpdateMemoInput, WebhookMemoRequest, WebhookMemoResponse,
 };
 use flate2::read::GzDecoder;
 use image::{ImageBuffer, Rgba};
@@ -103,10 +103,16 @@ async fn two_device_sync_conflicts_flags_and_tombstones() {
 
     client_a.test_connection().await.unwrap();
 
-    // 1. Device A creates a memo, pins a tag, sets timezone -> syncs
+    // 1. Device A creates a memo, pins a tag, updates review rule -> syncs
     let memo = {
         let s = store_a.lock().unwrap();
-        s.set_timezone("Asia/Shanghai").unwrap();
+        s.set_review_rule(&ReviewRule {
+            daily_count: 8,
+            range: "1y".into(),
+            tag_whitelist: vec![],
+            tag_blacklist: vec!["临时".into()],
+        })
+        .unwrap();
         s.toggle_tag_pin("工作/项目A").unwrap();
         s.create_memo(CreateMemoInput {
             content: "第一版想法 #工作/项目A".into(),
@@ -116,18 +122,20 @@ async fn two_device_sync_conflicts_flags_and_tombstones() {
     };
 
     let rep_a = client_a.sync_once(&store_a).await.unwrap();
-    assert!(rep_a.pushed_mutations >= 3);
+    assert!(rep_a.pushed_mutations >= 6);
 
     // 2. Device B pulls everything cleanly
     let rep_b = client_b.sync_once(&store_b).await.unwrap();
     assert_eq!(rep_b.pulled_memos, 1);
     assert_eq!(rep_b.pulled_tags, 1);
-    assert_eq!(rep_b.pulled_settings, 1);
+    assert_eq!(rep_b.pulled_settings, 4);
     {
         let s = store_b.lock().unwrap();
         let m = s.get_memo(&memo.memo.id).unwrap();
         assert_eq!(m.memo.content, "第一版想法 #工作/项目A");
-        assert_eq!(s.get_timezone_name().unwrap(), "Asia/Shanghai");
+        let rule = s.get_review_rule().unwrap();
+        assert_eq!(rule.daily_count, 8);
+        assert_eq!(rule.tag_blacklist, vec!["临时".to_string()]);
     }
 
     // 3. NO FALSE CONFLICT: Device A stars the memo (pushes server_updated_at forward),
@@ -351,22 +359,21 @@ async fn attachments_concurrent_merge_drive_upload_download_and_async_cleanup() 
 }
 
 #[tokio::test]
-async fn flush_monthly_mirror_dirty_rules_timezone_change_trash_and_backup_restore() {
+async fn flush_monthly_mirror_auckland_bucketing_trash_and_backup_restore() {
     let srv = spawn_test_server(true).await;
 
     let dir = TempDir::new().unwrap();
     let store = Mutex::new(CoolDogStore::open_in_memory(dir.path()).unwrap());
     let client = make_client(&srv.base_url, "Win-Main");
 
-    // Create 2 memos in 2026-12 and 1 old trashed memo (>30d) in 2026-10
+    // Create 1 memo crossing UTC month boundary (Pacific/Auckland NZDT = UTC+13) and 1 old trashed memo (>30d)
     let (m_dec_id, m_old_trash_id) = {
         let s = store.lock().unwrap();
-        s.set_timezone("Asia/Shanghai").unwrap();
         let m1 = s
             .create_memo(CreateMemoInput {
                 content: "十二月第一条 #复盘".into(),
-                // 2026-12-01 01:00 Asia/Shanghai == 2026-11-30 17:00Z! (Cross-month UTC boundary!)
-                created_at: Some("2026-11-30T17:00:00.000Z".into()),
+                // 2026-12-01 01:00:00 Pacific/Auckland (UTC+13) == 2026-11-30T12:00:00.000Z!
+                created_at: Some("2026-11-30T12:00:00.000Z".into()),
                 ..Default::default()
             })
             .unwrap();
@@ -402,7 +409,7 @@ async fn flush_monthly_mirror_dirty_rules_timezone_change_trash_and_backup_resto
     assert!(flush1.backup_created.is_some());
     assert!(flush1.errors.is_empty());
 
-    // Verify 2026-12.md content in Drive (uses Asia/Shanghai -> 2026-12-01 01:00:00!)
+    // Verify 2026-12.md content in Drive (fixed Pacific/Auckland -> 2026-12-01 01:00:00!)
     let dec_file_v1 = srv
         .drive
         .get_file_by_path("CoolDogFlomo/Memos/2026", "2026-12.md")
@@ -464,47 +471,14 @@ async fn flush_monthly_mirror_dirty_rules_timezone_change_trash_and_backup_resto
     assert_eq!(dec_file_v2.update_count, 2);
     assert!(String::from_utf8(dec_file_v2.bytes).unwrap().contains("十二月修订版 #复盘"));
 
-    // 4. Timezone change (Asia/Shanghai -> UTC) marks ALL historical months dirty (including 2026-11 & 2026-12)!
-    {
-        store.lock().unwrap().set_timezone("UTC").unwrap();
-    }
-    client.sync_once(&store).await.unwrap();
-    let dm_map = srv.repo.get_drive_months().await;
-    assert!(dm_map.get("2026-11").is_some_and(|m| m.dirty));
-    assert!(dm_map.get("2026-12").is_some_and(|m| m.dirty));
-
-    let flush4: FlushSummary = test_http()
-        .post(format!("{}/internal/flush", srv.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(flush4.rendered_months.contains(&"2026-11".to_string()));
-    assert!(flush4.rendered_months.contains(&"2026-12".to_string()));
-
-    // Under UTC, 2026-11-30T17:00:00Z now lives in 2026-11.md and is removed from 2026-12.md!
-    let nov_file = srv
-        .drive
-        .get_file_by_path("CoolDogFlomo/Memos/2026", "2026-11.md")
-        .await
-        .unwrap();
-    assert!(String::from_utf8(nov_file.bytes).unwrap().contains("十二月修订版 #复盘"));
-    let dec_after_tz = srv
-        .drive
-        .get_file_by_path("CoolDogFlomo/Memos/2026", "2026-12.md")
-        .await
-        .unwrap();
-    assert!(!String::from_utf8(dec_after_tz.bytes).unwrap().contains("十二月修订版"));
-
-    // 5. Streaming full backup excludes `embedding` and restores cleanly into a fresh repository!
+    // 4. Streaming full backup excludes `embedding`, records Pacific/Auckland, and restores cleanly!
     let gz = export_backup_jsonl_gz(srv.repo.as_ref()).await.unwrap();
     let mut jsonl_text = String::new();
     GzDecoder::new(Cursor::new(&gz))
         .read_to_string(&mut jsonl_text)
         .unwrap();
     assert!(!jsonl_text.contains("\"embedding\""));
+    assert!(jsonl_text.contains("\"Pacific/Auckland\""));
     assert!(jsonl_text.contains("十二月修订版 #复盘"));
 
     let restored_repo = MemoryRepository::new();

@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
-use core_rs::time::{format_utc_iso, local_month_utc_bounds, now_utc_iso, today_in_tz};
+use core_rs::time::{
+    format_utc_iso, local_month_utc_bounds, now_utc_iso, today_in_tz, BUCKET_TIMEZONE,
+};
 use core_rs::{render_monthly_markdown, FlushSummary};
 
 use crate::config::ServerConfig;
@@ -88,8 +90,8 @@ pub async fn run_flush(
             .push(format!("list_pending_drive_attachment_deletions failed: {e}")),
     }
 
-    // 3. Rewrite dirty monthly Markdown mirror files
-    let tz = repo.get_user_timezone().await?;
+    // 3. Rewrite dirty monthly Markdown mirror files (always bucketed in Pacific/Auckland)
+    let tz = BUCKET_TIMEZONE;
     match repo.list_dirty_months().await {
         Ok(dirty_months) => {
             for dm in dirty_months {

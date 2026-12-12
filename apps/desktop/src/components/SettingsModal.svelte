@@ -22,19 +22,6 @@
     onToast,
   }: Props = $props();
 
-  const COMMON_TIMEZONES = [
-    "Asia/Shanghai",
-    "Asia/Tokyo",
-    "Asia/Singapore",
-    "Pacific/Auckland",
-    "UTC",
-    "Europe/London",
-    "America/New_York",
-    "America/Los_Angeles",
-  ];
-
-  let tzMode = $state<"system" | "custom">("system");
-  let timezone = $state("");
   let dailyCount = $state(6);
   let range = $state("all");
   let whitelistText = $state("");
@@ -54,11 +41,9 @@
   let saving = $state(false);
   let errorMsg = $state("");
 
-  // Sync review/timezone form fields only when those specific settings change,
+  // Sync review & sync form fields only when settings reload,
   // so toggling desktop switches doesn't wipe unsaved text edits.
   $effect(() => {
-    tzMode = settings.using_system_timezone ? "system" : "custom";
-    timezone = settings.timezone;
     dailyCount = settings.review_rule.daily_count;
     range = settings.review_rule.range;
     whitelistText = settings.review_rule.tag_whitelist.join(", ");
@@ -173,7 +158,6 @@
     saving = true;
     errorMsg = "";
     try {
-      await api.setTimezone(tzMode === "system" ? "system" : timezone.trim());
       await api.setReviewRule({
         daily_count: Math.max(1, Math.min(50, Number(dailyCount) || 6)),
         range,
@@ -349,30 +333,6 @@
 
         {#if testSuccessMsg}
           <div class="ok-box"><CheckCircle2 size={13} /> {testSuccessMsg}</div>
-        {/if}
-      </div>
-
-      <hr />
-
-      <div class="field">
-        <label for="tz-mode">用户时区（决定热力图、每日回顾与归档分桶）</label>
-        <select id="tz-mode" bind:value={tzMode}>
-          <option value="system">跟随系统（当前：{settings.system_timezone}）</option>
-          <option value="custom">手动指定 IANA 时区</option>
-        </select>
-
-        {#if tzMode === "custom"}
-          <div class="tz-row">
-            <select bind:value={timezone}>
-              {#each COMMON_TIMEZONES as tz (tz)}
-                <option value={tz}>{tz}</option>
-              {/each}
-              {#if !COMMON_TIMEZONES.includes(timezone)}
-                <option value={timezone}>{timezone}</option>
-              {/if}
-            </select>
-            <input type="text" bind:value={timezone} placeholder="IANA 时区，如 Asia/Shanghai" />
-          </div>
         {/if}
       </div>
 
@@ -598,7 +558,6 @@
     border-color: var(--accent);
   }
 
-  .tz-row,
   .field-row {
     display: flex;
     gap: 10px;

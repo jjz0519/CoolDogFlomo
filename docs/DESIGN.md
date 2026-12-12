@@ -15,7 +15,7 @@
 | **附件边界** | 仅支持图片附件，独立展示在卡片底部缩略图网格，点击查看大图；不侵入 Markdown 正文，不做图片编辑 |
 | **云端成本** | 严格控制在 GCP 免费额度 + \$10/月赠金内（预计日常实际消耗 **< \$1/月**） |
 | **Google 生态友好** | 在 Google Drive 中按月聚合输出纯 `.md` 镜像，避免几万个小文件，方便 Gemini / NotebookLM 直接检索 |
-| **时间与时区** | 所有按天/按月的分桶（热力图、每日回顾、Drive 月度镜像）统一使用设置中固定的用户时区（默认 `Asia/Shanghai`），客户端与服务端一致；服务端运行在 UTC，不得直接按 UTC 分桶。修改时区属于极低频操作，变更后需触发所有历史月份重新标记 `dirty` 并重刷 Drive 镜像，避免跨月卡片重复或遗漏 |
+| **时间与时区** | 不提供时区设置；所有按天/按月的分桶与归档（热力图、每日回顾、附件归档目录、Drive 月度镜像、每周备份等）以及服务端全部统一固化为 **`Pacific/Auckland`** 时区；前端展示卡片时间时自动按当前设备本地时区调整显示 |
 
 ---
 
@@ -228,7 +228,7 @@ flowchart TB
 #### 3.3.3 Google Drive 三重职责（零小文件地狱）
 - **职责 A：按月聚合的纯 Markdown 镜像**
   - 目录结构：`CoolDogFlomo/Memos/2026/2026-12.md`（10 年仅约 120 个文件）。
-  - **更新机制**：当某个月份的卡片发生 **`content`、`attachment_ids`、`deleted_at`、`purged_at` 任一变化**，或**附件上传落库**时，后端在 Firestore 中标记该卡片归属月份为 `dirty`；修改设置中的 `timezone` 时将所有历史月份标记为 `dirty`。定时任务（每 10 分钟）重新渲染每个 dirty 月份的**单文件**，并按已记录的 `drive_file_id` 覆盖更新（Drive 按文件 ID 寻址，按名称上传会产生同名副本，见 4.5）。仅修改星标、置顶、回顾时间等不出现在镜像中的字段时不标记 dirty。月份按用户时区划分。
+  - **更新机制**：当某个月份的卡片发生 **`content`、`attachment_ids`、`deleted_at`、`purged_at` 任一变化**，或**附件上传落库**时，后端在 Firestore 中标记该卡片归属月份为 `dirty`。定时任务（每 10 分钟）重新渲染每个 dirty 月份的**单文件**，并按已记录的 `drive_file_id` 覆盖更新（Drive 按文件 ID 寻址，按名称上传会产生同名副本，见 4.5）。仅修改星标、置顶、回顾时间等不出现在镜像中的字段时不标记 dirty。月份固定按 `Pacific/Auckland` 时区划分。
   - **只读镜像**：镜像由后端单向生成，在 Drive 中直接修改 `.md` 会在下次重写时被覆盖。
   - **文件格式示例**：
     ```markdown
@@ -315,7 +315,7 @@ flowchart TB
 ### 4.4 设置 (`settings`)
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `key` | `TEXT` | 设置项，如 `timezone`、`review.daily_count`、`review.range`、`review.tag_whitelist`、`review.tag_blacklist` |
+| `key` | `TEXT` | 设置项，如 `review.daily_count`、`review.range`、`review.tag_whitelist`、`review.tag_blacklist` |
 | `value` | `JSON` | 设置值 |
 | `updated_at` / `server_updated_at` | `TIMESTAMP` | 同步字段（按项 LWW） |
 

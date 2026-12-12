@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Duration, Utc};
-use chrono_tz::Tz;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 
@@ -18,8 +17,8 @@ use crate::models::{
 use crate::parser::{normalize_tag, parse_content, rewrite_tag_in_content};
 use crate::schema::init_schema;
 use crate::time::{
-    days_in_month, detect_system_timezone, format_utc_iso, local_day_utc_bounds, next_ulid,
-    now_utc_iso, parse_timezone, parse_utc_iso, today_in_tz, today_start_utc, utc_to_local_date,
+    days_in_month, format_utc_iso, local_day_utc_bounds, next_ulid, now_utc_iso, parse_utc_iso,
+    today_in_tz, today_start_utc, utc_to_local_date, BUCKET_TIMEZONE,
 };
 
 pub struct CoolDogStore {
@@ -60,7 +59,7 @@ impl CoolDogStore {
     }
 
     // -------------------------------------------------------------------------
-    // Settings & Timezone
+    // Settings
     // -------------------------------------------------------------------------
 
     pub fn get_setting(&self, key: &str) -> CoreResult<Option<Value>> {
@@ -79,14 +78,6 @@ impl CoolDogStore {
     }
 
     pub fn set_setting(&self, key: &str, value: &Value) -> CoreResult<()> {
-        if key == "timezone" {
-            let tz_str = value
-                .as_str()
-                .ok_or_else(|| CoreError::InvalidArgument("timezone must be a string".into()))?;
-            if tz_str != "system" && !tz_str.is_empty() {
-                parse_timezone(tz_str)?;
-            }
-        }
         let now = now_utc_iso();
         let serialized = serde_json::to_string(value)?;
         self.conn.execute(
@@ -102,38 +93,6 @@ impl CoolDogStore {
             None,
         )?;
         Ok(())
-    }
-
-    pub fn is_using_system_timezone(&self) -> CoreResult<bool> {
-        match self.get_setting("timezone")? {
-            None => Ok(true),
-            Some(val) => Ok(matches!(val.as_str(), None | Some("") | Some("system"))),
-        }
-    }
-
-    pub fn get_timezone_name(&self) -> CoreResult<String> {
-        if let Some(val) = self.get_setting("timezone")? {
-            if let Some(s) = val.as_str() {
-                if !s.is_empty() && s != "system" && parse_timezone(s).is_ok() {
-                    return Ok(s.to_string());
-                }
-            }
-        }
-        Ok(detect_system_timezone())
-    }
-
-    pub fn get_timezone(&self) -> CoreResult<Tz> {
-        let name = self.get_timezone_name()?;
-        parse_timezone(&name)
-    }
-
-    pub fn set_timezone(&self, tz_name: &str) -> CoreResult<()> {
-        let trimmed = tz_name.trim();
-        if trimmed.is_empty() || trimmed == "system" {
-            return self.set_setting("timezone", &Value::String("system".to_string()));
-        }
-        parse_timezone(trimmed)?;
-        self.set_setting("timezone", &Value::String(trimmed.to_string()))
     }
 
     pub fn get_review_rule(&self) -> CoreResult<ReviewRule> {
@@ -605,7 +564,7 @@ impl CoolDogStore {
     }
 
     pub fn list_memos(&self, query: &ListMemosQuery) -> CoreResult<Vec<MemoDetail>> {
-        let tz = self.get_timezone()?;
+        let tz = BUCKET_TIMEZONE;
         let mut where_clauses: Vec<String> = Vec::new();
         let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -752,7 +711,7 @@ impl CoolDogStore {
 
     /// Process image bytes (resize <= 2048px, generate 300px thumb, save WebP) and insert as a staged attachment.
     pub fn stage_attachment(&self, bytes: &[u8]) -> CoreResult<Attachment> {
-        let tz = self.get_timezone()?;
+        let tz = BUCKET_TIMEZONE;
         let processed = process_and_save_image(&self.attachments_dir, bytes, tz)?;
 
         let local_path_str = processed.local_path.to_string_lossy().to_string();
@@ -1110,7 +1069,7 @@ impl CoolDogStore {
     // -------------------------------------------------------------------------
 
     pub fn get_overview_stats(&self) -> CoreResult<OverviewStats> {
-        let tz = self.get_timezone()?;
+        let tz = BUCKET_TIMEZONE;
 
         let total_memos: u32 = self.conn.query_row(
             "SELECT COUNT(*) FROM memos WHERE deleted_at IS NULL AND purged_at IS NULL",
@@ -1157,7 +1116,7 @@ impl CoolDogStore {
 
     /// Return daily counts for the trailing `days` calendar days (inclusive of today) in the user's timezone.
     pub fn get_heatmap(&self, days: u32) -> CoreResult<Vec<HeatmapDay>> {
-        let tz = self.get_timezone()?;
+        let tz = BUCKET_TIMEZONE;
         let days = days.clamp(7, 366);
         let today = today_in_tz(tz);
         let start_date = today - Duration::days((days - 1) as i64);
@@ -1203,7 +1162,7 @@ impl CoolDogStore {
 
     /// Return calendar heatmap & stats for ONLY the current calendar month in user timezone.
     pub fn get_current_month_heatmap(&self) -> CoreResult<MonthStats> {
-        let tz = self.get_timezone()?;
+        let tz = BUCKET_TIMEZONE;
         let today = today_in_tz(tz);
         let year = today.year();
         let month = today.month();
@@ -1260,7 +1219,7 @@ impl CoolDogStore {
 
     /// Return full multi-year / multi-month calendar statistics for the "记录统计" modal.
     pub fn get_calendar_stats(&self) -> CoreResult<CalendarStatsBundle> {
-        let tz = self.get_timezone()?;
+        let tz = BUCKET_TIMEZONE;
         let today = today_in_tz(tz);
         let current_year = today.year();
         let current_month = today.month();
@@ -1365,7 +1324,7 @@ impl CoolDogStore {
     // -------------------------------------------------------------------------
 
     pub fn get_daily_review(&self) -> CoreResult<DailyReviewResult> {
-        let tz = self.get_timezone()?;
+        let tz = BUCKET_TIMEZONE;
         let rule = self.get_review_rule()?;
         let today = today_in_tz(tz);
         let today_str = today.format("%Y-%m-%d").to_string();
@@ -1504,7 +1463,7 @@ impl CoolDogStore {
         visited_ids: &[String],
         current_id: Option<&str>,
     ) -> CoreResult<Option<MemoDetail>> {
-        let tz = self.get_timezone()?;
+        let tz = BUCKET_TIMEZONE;
         let visited: HashSet<&str> = visited_ids.iter().map(String::as_str).collect();
         let all = self.load_active_review_candidates()?;
         let unvisited: Vec<Memo> = all

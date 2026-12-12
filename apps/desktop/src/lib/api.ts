@@ -164,9 +164,7 @@ export interface DailyReviewResult {
 }
 
 export interface SettingsBundle {
-  timezone: string;
-  system_timezone: string;
-  using_system_timezone: boolean;
+  display_timezone: string;
   review_rule: ReviewRule;
   auto_launch: boolean;
   minimize_to_tray: boolean;
@@ -280,7 +278,6 @@ export const api = {
     }),
 
   getSettingsBundle: () => invoke<SettingsBundle>("get_settings_bundle"),
-  setTimezone: (timezone: string) => invoke<void>("set_timezone", { timezone }),
   setReviewRule: (rule: ReviewRule) => invoke<void>("set_review_rule", { rule }),
   setAutoLaunch: (enabled: boolean) =>
     invoke<boolean>("set_auto_launch_enabled", { enabled }),
@@ -320,19 +317,30 @@ export function attachmentMediaUrl(id: string, thumb = false): string {
   return `http://cooldog-media.localhost/${encodeURIComponent(id)}${thumb ? "?thumb=1" : ""}`;
 }
 
-export function formatMemoTimestamp(isoUtc: string, timezone: string): string {
+export function getLocalDisplayTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Pacific/Auckland";
+  } catch {
+    return "Pacific/Auckland";
+  }
+}
+
+export function formatMemoTimestamp(isoUtc: string, timezone?: string): string {
   if (!isoUtc) return "";
   try {
     const date = new Date(isoUtc);
-    const parts = new Intl.DateTimeFormat("zh-CN", {
-      timeZone: timezone,
+    const options: Intl.DateTimeFormatOptions = {
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
-    }).formatToParts(date);
+    };
+    if (timezone) {
+      options.timeZone = timezone;
+    }
+    const parts = new Intl.DateTimeFormat("zh-CN", options).formatToParts(date);
     const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "00";
     return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
   } catch {

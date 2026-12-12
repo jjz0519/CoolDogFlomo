@@ -24,5 +24,5 @@ pub use sync::*;
 pub use sync_client::{SyncClient, SyncClientConfig};
 pub use time::{
     detect_system_timezone, format_local_datetime, local_month_utc_bounds,
-    utc_to_local_year_month_str, DEFAULT_TIMEZONE,
+    utc_to_local_year_month_str, BUCKET_TIMEZONE, BUCKET_TIMEZONE_NAME,
 };

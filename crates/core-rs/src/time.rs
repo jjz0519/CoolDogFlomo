@@ -5,17 +5,20 @@ use ulid::{Generator, Ulid};
 
 use crate::error::{CoreError, CoreResult};
 
-pub const DEFAULT_TIMEZONE: &str = "Asia/Shanghai";
+/// Canonical fixed timezone used across clients, backend, and Google Drive for all
+/// daily/monthly bucketing (heatmap, calendar stats, daily review, Drive mirrors, attachments, backups).
+pub const BUCKET_TIMEZONE_NAME: &str = "Pacific/Auckland";
+pub const BUCKET_TIMEZONE: Tz = chrono_tz::Pacific::Auckland;
 
-/// Detect the OS system IANA timezone (e.g., "Pacific/Auckland", "Asia/Shanghai"),
-/// falling back to `DEFAULT_TIMEZONE` if unavailable or unrecognized.
+/// Detect the OS system IANA timezone (e.g., "Pacific/Auckland", "Asia/Shanghai") for UI display,
+/// falling back to `BUCKET_TIMEZONE_NAME` if unavailable or unrecognized.
 pub fn detect_system_timezone() -> String {
     if let Ok(name) = iana_time_zone::get_timezone() {
         if name.parse::<Tz>().is_ok() {
             return name;
         }
     }
-    DEFAULT_TIMEZONE.to_string()
+    BUCKET_TIMEZONE_NAME.to_string()
 }
 
 /// Number of calendar days in `(year, month)` where `month` is 1..=12.

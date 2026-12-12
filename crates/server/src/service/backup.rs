@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 
-use core_rs::time::now_utc_iso;
+use core_rs::time::{now_utc_iso, BUCKET_TIMEZONE_NAME};
 use core_rs::{BackupLine, SyncCursor};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -24,7 +24,6 @@ pub struct RestoreStats {
 /// into a gzipped JSONL byte buffer (Section 3.3.3).
 /// Streams directly into `GzEncoder` page-by-page without loading full vectors into memory.
 pub async fn export_backup_jsonl_gz(repo: &dyn CloudRepository) -> ServerResult<Vec<u8>> {
-    let tz = repo.get_user_timezone().await?;
     let exported_at = now_utc_iso();
 
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -34,7 +33,7 @@ pub async fn export_backup_jsonl_gz(repo: &dyn CloudRepository) -> ServerResult<
         &BackupLine::Meta {
             version: BACKUP_FORMAT_VERSION,
             exported_at,
-            timezone: tz.name().to_string(),
+            timezone: BUCKET_TIMEZONE_NAME.to_string(),
         },
     )?;
 

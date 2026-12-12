@@ -7,8 +7,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono_tz::Tz;
 use core_rs::time::{
-    format_local_datetime, next_ulid, now_utc_iso, parse_timezone, parse_utc_iso,
-    utc_to_local_year_month_str, DEFAULT_TIMEZONE,
+    format_local_datetime, next_ulid, now_utc_iso, parse_utc_iso, utc_to_local_year_month_str,
 };
 use core_rs::{
     content_hash, parse_content, FlagUpdatedAt, MemoSource, PushItemResult, PushItemStatus,
@@ -131,8 +130,6 @@ pub trait CloudRepository: Send + Sync {
         idempotency_key: Option<&str>,
         req: &WebhookMemoRequest,
     ) -> ServerResult<WebhookMemoResponse>;
-
-    async fn get_user_timezone(&self) -> ServerResult<Tz>;
 
     async fn list_expired_trash(&self, cutoff_iso: &str, limit: u32) -> ServerResult<Vec<String>>;
 
@@ -679,19 +676,6 @@ pub fn build_webhook_memo(req: &WebhookMemoRequest) -> ServerResult<CloudMemo> {
         is_active: true,
         embedding_pending: true,
     })
-}
-
-pub fn resolve_tz_from_setting_value(val: Option<&Value>) -> Tz {
-    if let Some(v) = val {
-        if let Some(s) = v.as_str() {
-            if !s.is_empty() && s != "system" {
-                if let Ok(tz) = parse_timezone(s) {
-                    return tz;
-                }
-            }
-        }
-    }
-    parse_timezone(DEFAULT_TIMEZONE).unwrap_or(chrono_tz::Asia::Shanghai)
 }
 
 pub fn memo_year_month(created_at: &str, tz: Tz) -> Option<String> {

@@ -80,7 +80,7 @@
     submitLabel = "发送",
     showCancel = false,
     compact = false,
-    timezone = "Asia/Shanghai",
+    timezone = undefined,
     onSubmit,
     onCancel,
   }: Props = $props();

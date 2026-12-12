@@ -2,8 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono_tz::Tz;
-use core_rs::time::now_utc_iso;
+use core_rs::time::{now_utc_iso, BUCKET_TIMEZONE};
 use core_rs::{
     tag_doc_id, PushItemResult, PushItemStatus, PushMutation, RemoteAttachment, RemoteMemo,
     RemoteSetting, RemoteTag, SyncCursor, WebhookMemoRequest, WebhookMemoResponse,
@@ -18,9 +17,9 @@ use crate::repository::firestore_value::{
     object_to_fs_fields,
 };
 use crate::repository::{
-    build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month,
-    resolve_tz_from_setting_value, BackupSnapshot, CloudAttachment, CloudMemo, CloudRepository,
-    DriveMonthState, MemoPushOutcome, PullPage, SystemState,
+    build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, BackupSnapshot,
+    CloudAttachment, CloudMemo, CloudRepository, DriveMonthState, MemoPushOutcome, PullPage,
+    SystemState,
 };
 
 const FIRESTORE_API_BASE: &str = "https://firestore.googleapis.com/v1";
@@ -404,7 +403,7 @@ impl FirestoreRepository {
         Ok(commit_time)
     }
 
-    async fn collect_all_memo_months(&self, extra_tz: Option<Tz>, current_tz: Tz) -> ServerResult<HashSet<String>> {
+    async fn collect_all_memo_months(&self) -> ServerResult<HashSet<String>> {
         let mut months = HashSet::new();
 
         // Include every month currently tracked in drive_months
@@ -447,13 +446,8 @@ impl FirestoreRepository {
             let count = rows.len();
             for (doc_id, map) in rows {
                 if let Some(created_at) = map.get("created_at").and_then(|v| v.as_str()) {
-                    if let Some(m) = memo_year_month(created_at, current_tz) {
+                    if let Some(m) = memo_year_month(created_at, BUCKET_TIMEZONE) {
                         months.insert(m);
-                    }
-                    if let Some(otz) = extra_tz {
-                        if let Some(m) = memo_year_month(created_at, otz) {
-                            months.insert(m);
-                        }
                     }
                 }
                 last_name = Some(doc_id);
@@ -474,7 +468,7 @@ impl CloudRepository for FirestoreRepository {
         device_name: &str,
         mutation: &PushMutation,
     ) -> ServerResult<MemoPushOutcome> {
-        let tz = self.get_user_timezone().await?;
+        let tz = BUCKET_TIMEZONE;
 
         // Retry up to 3 times on Firestore transaction contention
         for attempt in 0..3 {
@@ -713,14 +707,6 @@ impl CloudRepository for FirestoreRepository {
             }
         }
 
-        let old_tz = if key == "timezone" {
-            Some(resolve_tz_from_setting_value(existing.as_ref().map(|s| &s.value)))
-        } else {
-            None
-        };
-        let tz_changed = key == "timezone"
-            && existing.as_ref().map(|s| &s.value) != Some(&value);
-
         let write = json!({
             "update": {
                 "name": self.doc_name("settings", &key),
@@ -736,22 +722,6 @@ impl CloudRepository for FirestoreRepository {
         });
 
         let commit_time = self.commit_writes(vec![write], Some(&tx)).await?;
-
-        // Section 1: Changing timezone must mark ALL historical months dirty so Drive mirrors are rewritten
-        if tz_changed {
-            let new_tz = resolve_tz_from_setting_value(Some(&value));
-            let months = self.collect_all_memo_months(old_tz, new_tz).await?;
-            let now = now_utc_iso();
-            for chunk in months.into_iter().collect::<Vec<_>>().chunks(200) {
-                let dirty_writes: Vec<Value> = chunk
-                    .iter()
-                    .map(|m| self.build_dirty_month_write(m, &now))
-                    .collect();
-                if !dirty_writes.is_empty() {
-                    self.commit_writes(dirty_writes, None).await?;
-                }
-            }
-        }
 
         Ok(PushItemResult {
             local_seq: mutation.local_seq,
@@ -909,10 +879,9 @@ impl CloudRepository for FirestoreRepository {
         })];
 
         if mark_memo_month_dirty && !att.remote.memo_id.is_empty() {
-            let tz = self.get_user_timezone().await?;
             if let Some((_id, map)) = self.get_document("memos", &att.remote.memo_id, None).await? {
                 if let Some(created_at) = map.get("created_at").and_then(|v| v.as_str()) {
-                    if let Some(ym) = memo_year_month(created_at, tz) {
+                    if let Some(ym) = memo_year_month(created_at, BUCKET_TIMEZONE) {
                         writes.push(self.build_dirty_month_write(&ym, &now_utc_iso()));
                     }
                 }
@@ -929,7 +898,7 @@ impl CloudRepository for FirestoreRepository {
         idempotency_key: Option<&str>,
         req: &WebhookMemoRequest,
     ) -> ServerResult<WebhookMemoResponse> {
-        let tz = self.get_user_timezone().await?;
+        let tz = BUCKET_TIMEZONE;
 
         if let Some(key) = idempotency_key.filter(|k| !k.trim().is_empty()) {
             let key_doc_id = core_rs::sha256_hex(key.trim().as_bytes());
@@ -1001,12 +970,6 @@ impl CloudRepository for FirestoreRepository {
             memo: memo.remote,
             idempotent_replay: false,
         })
-    }
-
-    async fn get_user_timezone(&self) -> ServerResult<Tz> {
-        let doc = self.get_document("settings", "timezone", None).await?;
-        let val = doc.and_then(|(_, map)| map.get("value").cloned());
-        Ok(resolve_tz_from_setting_value(val.as_ref()))
     }
 
     async fn list_expired_trash(&self, cutoff_iso: &str, limit: u32) -> ServerResult<Vec<String>> {
@@ -1146,8 +1109,7 @@ impl CloudRepository for FirestoreRepository {
     }
 
     async fn mark_all_months_dirty(&self, now_iso: &str) -> ServerResult<usize> {
-        let tz = self.get_user_timezone().await?;
-        let months = self.collect_all_memo_months(None, tz).await?;
+        let months = self.collect_all_memo_months().await?;
         let count = months.len();
         for chunk in months.into_iter().collect::<Vec<_>>().chunks(200) {
             let writes: Vec<Value> = chunk

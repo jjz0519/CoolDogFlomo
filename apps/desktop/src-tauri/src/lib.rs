@@ -39,9 +39,7 @@ struct AppState {
 
 #[derive(Debug, Serialize)]
 struct SettingsBundle {
-    timezone: String,
-    system_timezone: String,
-    using_system_timezone: bool,
+    display_timezone: String,
     review_rule: ReviewRule,
     auto_launch: bool,
     minimize_to_tray: bool,
@@ -343,9 +341,7 @@ fn random_walk_next(
 #[tauri::command]
 fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, String> {
     let store = lock_store(&state)?;
-    let timezone = store.get_timezone_name().map_err(map_err)?;
-    let using_system_timezone = store.is_using_system_timezone().map_err(map_err)?;
-    let system_timezone = detect_system_timezone();
+    let display_timezone = detect_system_timezone();
     let review_rule = store.get_review_rule().map_err(map_err)?;
     let auto_launch = is_auto_launch_enabled().unwrap_or(false);
     let minimize_to_tray = state.minimize_to_tray.load(Ordering::Relaxed);
@@ -360,9 +356,7 @@ fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, Str
         prefs.device_name
     };
     Ok(SettingsBundle {
-        timezone,
-        system_timezone,
-        using_system_timezone,
+        display_timezone,
         review_rule,
         auto_launch,
         minimize_to_tray,
@@ -371,13 +365,6 @@ fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, Str
         device_name,
         has_sync_token,
     })
-}
-
-#[tauri::command]
-fn set_timezone(state: State<'_, AppState>, timezone: String) -> Result<(), String> {
-    lock_store(&state)?.set_timezone(&timezone).map_err(map_err)?;
-    state.sync.notify_local_write();
-    Ok(())
 }
 
 #[tauri::command]
@@ -644,7 +631,6 @@ pub fn run() {
             get_daily_review,
             random_walk_next,
             get_settings_bundle,
-            set_timezone,
             set_review_rule,
             set_auto_launch_enabled,
             set_minimize_to_tray,

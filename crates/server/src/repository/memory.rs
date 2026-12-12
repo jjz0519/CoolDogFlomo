@@ -3,8 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use chrono_tz::Tz;
-use core_rs::time::{format_utc_iso, parse_utc_iso};
+use core_rs::time::{format_utc_iso, parse_utc_iso, BUCKET_TIMEZONE};
 use core_rs::{
     tag_doc_id, PushItemResult, PushItemStatus, PushMutation, RemoteAttachment, RemoteMemo,
     RemoteSetting, RemoteTag, SyncCursor, WebhookMemoRequest, WebhookMemoResponse,
@@ -14,9 +13,9 @@ use tokio::sync::RwLock;
 
 use crate::error::ServerResult;
 use crate::repository::{
-    build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month,
-    resolve_tz_from_setting_value, BackupSnapshot, CloudAttachment, CloudMemo, CloudRepository,
-    DriveMonthState, MemoPushOutcome, PullPage, SystemState,
+    build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, BackupSnapshot,
+    CloudAttachment, CloudMemo, CloudRepository, DriveMonthState, MemoPushOutcome, PullPage,
+    SystemState,
 };
 
 #[derive(Default)]
@@ -46,11 +45,6 @@ impl MemoryState {
         self.last_commit_ms = ts_ms;
         let dt = chrono::DateTime::<Utc>::from_timestamp_millis(ts_ms).unwrap_or_else(Utc::now);
         format_utc_iso(dt)
-    }
-
-    fn current_tz(&self) -> Tz {
-        let val = self.settings.get("timezone").map(|s| &s.value);
-        resolve_tz_from_setting_value(val)
     }
 
     fn mark_month_dirty_inner(&mut self, month: &str, now_iso: &str) {
@@ -114,7 +108,7 @@ impl CloudRepository for MemoryRepository {
         mutation: &PushMutation,
     ) -> ServerResult<MemoPushOutcome> {
         let mut guard = self.state.write().await;
-        let tz = guard.current_tz();
+        let tz = BUCKET_TIMEZONE;
         let server_ts = guard.next_server_ts();
         let existing = guard.memos.get(&mutation.entity_id).cloned();
 
@@ -269,35 +263,15 @@ impl CloudRepository for MemoryRepository {
             }
         }
 
-        let old_tz = guard.current_tz();
-        let tz_changed =
-            key == "timezone" && guard.settings.get("timezone").map(|s| &s.value) != Some(&value);
-
         guard.settings.insert(
             key.clone(),
             RemoteSetting {
                 key: key.clone(),
-                value: value.clone(),
+                value,
                 updated_at: incoming_updated,
                 server_updated_at: server_ts.clone(),
             },
         );
-
-        if tz_changed {
-            let new_tz = resolve_tz_from_setting_value(Some(&value));
-            let mut months: HashSet<String> = guard.drive_months.keys().cloned().collect();
-            for m in guard.memos.values() {
-                if let Some(ym) = memo_year_month(&m.remote.created_at, old_tz) {
-                    months.insert(ym);
-                }
-                if let Some(ym) = memo_year_month(&m.remote.created_at, new_tz) {
-                    months.insert(ym);
-                }
-            }
-            for ym in months {
-                guard.mark_month_dirty_inner(&ym, &server_ts);
-            }
-        }
 
         Ok(PushItemResult {
             local_seq: mutation.local_seq,
@@ -391,10 +365,9 @@ impl CloudRepository for MemoryRepository {
             .insert(att.remote.id.clone(), att.clone());
 
         if mark_memo_month_dirty && !memo_id.is_empty() {
-            let tz = guard.current_tz();
             if let Some(created_at) = guard.memos.get(&memo_id).map(|m| m.remote.created_at.clone())
             {
-                if let Some(ym) = memo_year_month(&created_at, tz) {
+                if let Some(ym) = memo_year_month(&created_at, BUCKET_TIMEZONE) {
                     guard.mark_month_dirty_inner(&ym, &server_ts);
                 }
             }
@@ -421,8 +394,7 @@ impl CloudRepository for MemoryRepository {
             let mut memo = build_webhook_memo(req)?;
             let server_ts = guard.next_server_ts();
             memo.remote.server_updated_at = server_ts.clone();
-            let tz = guard.current_tz();
-            if let Some(ym) = memo_year_month(&memo.remote.created_at, tz) {
+            if let Some(ym) = memo_year_month(&memo.remote.created_at, BUCKET_TIMEZONE) {
                 guard.mark_month_dirty_inner(&ym, &server_ts);
             }
             guard
@@ -439,8 +411,7 @@ impl CloudRepository for MemoryRepository {
         let mut memo = build_webhook_memo(req)?;
         let server_ts = guard.next_server_ts();
         memo.remote.server_updated_at = server_ts.clone();
-        let tz = guard.current_tz();
-        if let Some(ym) = memo_year_month(&memo.remote.created_at, tz) {
+        if let Some(ym) = memo_year_month(&memo.remote.created_at, BUCKET_TIMEZONE) {
             guard.mark_month_dirty_inner(&ym, &server_ts);
         }
         let remote = memo.remote.clone();
@@ -449,10 +420,6 @@ impl CloudRepository for MemoryRepository {
             memo: remote,
             idempotent_replay: false,
         })
-    }
-
-    async fn get_user_timezone(&self) -> ServerResult<Tz> {
-        Ok(self.state.read().await.current_tz())
     }
 
     async fn list_expired_trash(&self, cutoff_iso: &str, limit: u32) -> ServerResult<Vec<String>> {
@@ -531,10 +498,9 @@ impl CloudRepository for MemoryRepository {
 
     async fn mark_all_months_dirty(&self, now_iso: &str) -> ServerResult<usize> {
         let mut guard = self.state.write().await;
-        let tz = guard.current_tz();
         let mut months: HashSet<String> = guard.drive_months.keys().cloned().collect();
         for m in guard.memos.values() {
-            if let Some(ym) = memo_year_month(&m.remote.created_at, tz) {
+            if let Some(ym) = memo_year_month(&m.remote.created_at, BUCKET_TIMEZONE) {
                 months.insert(ym);
             }
         }

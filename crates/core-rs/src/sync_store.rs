@@ -296,8 +296,8 @@ impl CoolDogStore {
     ) -> CoreResult<PathBuf> {
         let att = self.get_attachment(id)?;
         let (year, month) = parse_year_month_from_rel_path(&att.drive_rel_path).unwrap_or_else(|| {
-            let tz = self.get_timezone().unwrap_or(chrono_tz::Asia::Shanghai);
-            utc_to_local_year_month(&att.updated_at, tz).unwrap_or((2026, 1))
+            utc_to_local_year_month(&att.updated_at, crate::time::BUCKET_TIMEZONE)
+                .unwrap_or((2026, 1))
         });
 
         let target_dir = self

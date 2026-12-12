@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
-use chrono_tz::Asia::Shanghai;
 use core_rs::{
     content_hash, render_monthly_markdown, CoolDogStore, CreateMemoInput, FlagUpdatedAt,
     MemoSource, PushItemResult, PushItemStatus, RemoteAttachment, RemoteMemo, SyncCursor,
-    SyncCursors, SyncPullResponse, SyncPushResponse, UpdateMemoInput,
+    SyncCursors, SyncPullResponse, SyncPushResponse, UpdateMemoInput, BUCKET_TIMEZONE,
 };
 use tempfile::TempDir;
 
@@ -134,10 +133,10 @@ fn monthly_markdown_mirror_format_and_cross_month_attachment_path() {
         review_excluded: false,
         flag_updated_at: FlagUpdatedAt::default(),
         last_reviewed_at: None,
-        // 2026-12-12 11:09:00 Asia/Shanghai == 03:09:00Z
-        created_at: "2026-12-12T03:09:00.000Z".into(),
-        updated_at: "2026-12-12T03:09:00.000Z".into(),
-        server_updated_at: "2026-12-12T03:09:01.000Z".into(),
+        // 2026-12-12 11:09:00 Pacific/Auckland (NZDT UTC+13) == 2026-12-11T22:09:00Z
+        created_at: "2026-12-11T22:09:00.000Z".into(),
+        updated_at: "2026-12-11T22:09:00.000Z".into(),
+        server_updated_at: "2026-12-11T22:09:01.000Z".into(),
         deleted_at: None,
         purged_at: None,
         source: MemoSource::Manual,
@@ -155,9 +154,10 @@ fn monthly_markdown_mirror_format_and_cross_month_attachment_path() {
         review_excluded: false,
         flag_updated_at: FlagUpdatedAt::default(),
         last_reviewed_at: None,
-        created_at: "2026-12-12T02:57:00.000Z".into(),
-        updated_at: "2026-12-12T02:57:00.000Z".into(),
-        server_updated_at: "2026-12-12T02:57:01.000Z".into(),
+        // 2026-12-12 10:57:00 Pacific/Auckland (NZDT UTC+13) == 2026-12-11T21:57:00Z
+        created_at: "2026-12-11T21:57:00.000Z".into(),
+        updated_at: "2026-12-11T21:57:00.000Z".into(),
+        server_updated_at: "2026-12-11T21:57:01.000Z".into(),
         deleted_at: None,
         purged_at: None,
         source: MemoSource::Manual,
@@ -187,7 +187,7 @@ fn monthly_markdown_mirror_format_and_cross_month_attachment_path() {
     let mut previews = HashMap::new();
     previews.insert(ref_id.clone(), "被引用的原始笔记摘要".into());
 
-    let md = render_monthly_markdown("2026-12", &[memo2, memo1], &atts, &previews, Shanghai);
+    let md = render_monthly_markdown("2026-12", &[memo2, memo1], &atts, &previews, BUCKET_TIMEZONE);
 
     assert!(md.starts_with("# 2026-12\n\n## 2026-12-12 11:09:00 <!-- id:01JFMEMO000000000000000002 -->\n"));
     assert!(md.contains("<!-- ref:01JFREF0000000000000000001 被引用的原始笔记摘要 -->"));

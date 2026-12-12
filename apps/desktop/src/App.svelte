@@ -19,6 +19,7 @@
 
   import {
     api,
+    getLocalDisplayTimezone,
     type Attachment,
     type CalendarStatsBundle,
     type DailyReviewResult,
@@ -99,9 +100,7 @@
   let tagTree = $state<TagTreeNode[]>([]);
   let dailyReview = $state<DailyReviewResult | null>(null);
   let settings = $state<SettingsBundle>({
-    timezone: "Asia/Shanghai",
-    system_timezone: "Asia/Shanghai",
-    using_system_timezone: true,
+    display_timezone: getLocalDisplayTimezone(),
     review_rule: {
       daily_count: 6,
       range: "all",
@@ -115,6 +114,7 @@
     device_name: "",
     has_sync_token: false,
   });
+  let displayTimezone = $derived(getLocalDisplayTimezone() || settings.display_timezone);
   let syncStatus = $state<SyncStatusSnapshot>({
     status: "unconfigured",
     enabled: false,
@@ -754,7 +754,7 @@
         {#if activeView === "daily_review"}
           <DailyReviewView
             review={dailyReview}
-            timezone={settings.timezone}
+            timezone={displayTimezone}
             onOpenSettings={openSettings}
             onTagClick={(tag) => handleSelectTag(tag, false)}
             onJumpMemo={handleJumpMemo}
@@ -764,7 +764,7 @@
           />
         {:else if activeView === "random_walk"}
           <RandomWalkView
-            timezone={settings.timezone}
+            timezone={displayTimezone}
             onTagClick={(tag) => handleSelectTag(tag, false)}
             onJumpMemo={handleJumpMemo}
             onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
@@ -777,7 +777,7 @@
             <section class="capture-section">
               <MemoEditor
                 placeholder="现在的想法是..."
-                timezone={settings.timezone}
+                timezone={displayTimezone}
                 onSubmit={handleCreateMemo}
               />
             </section>
@@ -804,7 +804,7 @@
               {#each memos as memo (memo.id)}
                 <MemoCard
                   {memo}
-                  timezone={settings.timezone}
+                  timezone={displayTimezone}
                   isTrash={activeView === "trash"}
                   {highlightKeyword}
                   focused={focusedMemoId === memo.id}
@@ -826,7 +826,7 @@
 <!-- Ctrl+K Search Modal -->
 {#if searchOpen}
   <SearchModal
-    timezone={settings.timezone}
+    timezone={displayTimezone}
     availableTags={flatTags}
     onClose={() => (searchOpen = false)}
     onSelectMemo={handleSearchSelect}
