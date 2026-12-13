@@ -269,7 +269,7 @@
   .stats-head h3 {
     margin: 0;
     text-align: center;
-    font-size: 16px;
+    font-size: calc(16px * var(--ui-scale));
     font-weight: 600;
     color: var(--text-primary);
   }
@@ -311,7 +311,7 @@
     background: transparent;
     padding: 5px 0;
     border-radius: 8px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-scale));
     font-weight: 500;
     color: var(--text-secondary);
     transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
@@ -351,7 +351,7 @@
     appearance: none;
     border: none;
     background: transparent;
-    font-size: 20px;
+    font-size: calc(20px * var(--ui-scale));
     font-weight: 700;
     color: var(--text-primary);
     padding: 2px 24px 2px 4px;
@@ -371,7 +371,7 @@
   }
 
   .year-summary {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     color: var(--text-muted);
   }
 
@@ -396,7 +396,7 @@
   }
 
   .mc-title {
-    font-size: 17px;
+    font-size: calc(17px * var(--ui-scale));
     font-weight: 700;
     color: var(--text-primary);
     margin-bottom: 4px;
@@ -406,7 +406,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
     margin-bottom: 12px;
     font-variant-numeric: tabular-nums;
@@ -421,7 +421,7 @@
     grid-template-columns: repeat(7, 1fr);
     gap: 5px;
     text-align: center;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     color: var(--text-muted);
     margin-bottom: 6px;
   }
@@ -440,7 +440,7 @@
   }
 
   .mc-day-num {
-    font-size: 10.5px;
+    font-size: min(calc(10.5px * var(--ui-scale)), 13px);
     line-height: 1.1;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
@@ -512,7 +512,7 @@
   }
 
   .yc-title {
-    font-size: 17px;
+    font-size: calc(17px * var(--ui-scale));
     font-weight: 700;
     color: var(--text-primary);
   }

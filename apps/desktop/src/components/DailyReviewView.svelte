@@ -184,7 +184,7 @@
 
   .review-banner h2 {
     margin: 0 0 4px;
-    font-size: 16px;
+    font-size: calc(16px * var(--ui-scale));
     display: flex;
     align-items: center;
     gap: 6px;
@@ -193,7 +193,7 @@
 
   .review-banner p {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     color: var(--text-secondary);
   }
 
@@ -205,7 +205,7 @@
     background: #fff;
     border-radius: 8px;
     padding: 6px 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     color: var(--text-secondary);
     flex-shrink: 0;
   }
@@ -224,12 +224,12 @@
   }
   .empty-review h3 {
     margin: 10px 0 6px;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-scale));
     color: var(--text-primary);
   }
   .empty-review p {
     margin: 0;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
   }
 
   .review-list {
@@ -256,7 +256,7 @@
   }
 
   .reason-tag {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     font-weight: 500;
     color: var(--accent-deep);
     background: var(--accent-soft);
@@ -268,7 +268,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
   }
 
@@ -287,7 +287,7 @@
     background: #fff;
     border-radius: 7px;
     padding: 4px 10px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .rq-btn:hover {

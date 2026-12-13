@@ -297,7 +297,7 @@
   }
 
   .brand-title {
-    font-size: 14.5px;
+    font-size: calc(14.5px * var(--ui-scale));
     font-weight: 700;
     letter-spacing: -0.02em;
     color: var(--text-primary);
@@ -318,7 +318,7 @@
     align-items: center;
     gap: 4px;
     border: none;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     line-height: 1.2;
     white-space: nowrap;
     flex-shrink: 0;
@@ -401,7 +401,7 @@
   }
 
   .stat-num {
-    font-size: 19px;
+    font-size: calc(19px * var(--ui-scale));
     font-weight: 700;
     color: var(--text-primary);
     line-height: 1.25;
@@ -409,7 +409,7 @@
   }
 
   .stat-label {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
     margin-top: 1px;
   }
@@ -432,13 +432,13 @@
     align-items: center;
     gap: 9px;
     min-width: 0;
-    height: 34px;
-    padding: 0 10px;
+    min-height: calc(34px * var(--ui-scale));
+    padding: 5px 10px;
     border: none;
     background: transparent;
     border-radius: 8px;
     color: var(--text-secondary);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-scale));
     font-weight: 500;
     text-align: left;
     transition: background 0.12s ease, color 0.12s ease;
@@ -477,7 +477,7 @@
     justify-content: space-between;
     gap: 4px;
     padding: 4px 8px 6px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     font-weight: 600;
     color: var(--text-muted);
     white-space: nowrap;
@@ -489,7 +489,7 @@
     gap: 3px;
     border: none;
     background: transparent;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     color: var(--text-muted);
     padding: 2px 5px;
     border-radius: 5px;
@@ -509,7 +509,7 @@
 
   .no-tags {
     padding: 12px 10px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-muted);
   }
 
@@ -526,7 +526,7 @@
   .trash-count {
     margin-left: auto;
     flex-shrink: 0;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     background: rgba(0, 0, 0, 0.08);
     padding: 1px 6px;
     border-radius: 99px;

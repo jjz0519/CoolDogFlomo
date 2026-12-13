@@ -547,7 +547,7 @@
   }
 
   .card-time {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -556,7 +556,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     padding: 1px 6px;
     border-radius: 5px;
     font-weight: 500;
@@ -642,7 +642,7 @@
     text-align: left;
     padding: 7px 10px;
     border-radius: 6px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     color: var(--text-primary);
     display: flex;
     align-items: center;
@@ -672,7 +672,7 @@
     background: #fff;
     border-radius: 6px;
     padding: 3px 9px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
   }
   .trash-action.restore:hover {
     border-color: var(--accent);
@@ -699,7 +699,7 @@
     border-radius: 0 6px 6px 0;
     padding: 4px 9px;
     margin-bottom: 8px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .annotation-parent-bar:hover:not(:disabled) {
@@ -761,7 +761,7 @@
     border: none;
     background: transparent;
     color: var(--text-muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     padding: 2px 4px;
     border-radius: 5px;
   }
@@ -787,7 +787,7 @@
   }
 
   .conn-title {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     font-weight: 600;
     color: var(--text-muted);
   }
@@ -802,7 +802,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
   }
   .conn-item:hover:not(:disabled) {
     border-color: var(--accent);
@@ -815,7 +815,7 @@
   }
 
   .conn-date {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     color: var(--text-muted);
     flex-shrink: 0;
   }
@@ -833,7 +833,7 @@
   }
 
   .inline-ann-title {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-muted);
     margin-bottom: 6px;
   }

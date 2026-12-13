@@ -239,7 +239,7 @@
 
   .walk-header h2 {
     margin: 0 0 4px;
-    font-size: 16px;
+    font-size: calc(16px * var(--ui-scale));
     display: flex;
     align-items: center;
     gap: 6px;
@@ -247,7 +247,7 @@
 
   .walk-header p {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     color: var(--text-muted);
   }
 
@@ -265,7 +265,7 @@
     background: var(--accent);
     color: #fff;
     font-weight: 600;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     padding: 7px 14px;
     border-radius: 8px;
   }
@@ -283,7 +283,7 @@
     border: 1px solid var(--border-light);
     background: #fff;
     color: var(--text-secondary);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     padding: 7px 12px;
     border-radius: 8px;
   }
@@ -305,19 +305,19 @@
   }
   .walk-empty h3 {
     margin: 0;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-scale));
     color: var(--text-primary);
   }
   .walk-empty p {
     margin: 0 0 8px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
   }
 
   .step-indicator {
     display: flex;
     align-items: center;
     gap: 10px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     color: var(--text-muted);
     padding: 0 4px;
   }
@@ -338,7 +338,7 @@
   }
 
   .trail-label {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-muted);
   }
 
@@ -347,7 +347,7 @@
     background: #fff;
     border-radius: 99px;
     padding: 3px 10px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .trail-chip:hover {
@@ -367,7 +367,7 @@
 
   .postcard-badge {
     width: fit-content;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     font-weight: 600;
     color: var(--accent-deep);
     background: var(--accent-soft);
@@ -377,7 +377,7 @@
 
   .postcard h3 {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--ui-scale));
   }
 
   .trail-timeline {
@@ -390,7 +390,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     background: #fff;
     border: 1px solid #eceef0;
     border-radius: 8px;
@@ -404,7 +404,7 @@
     background: var(--accent-soft);
     color: var(--accent-deep);
     font-weight: 600;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -413,7 +413,7 @@
 
   .step-date {
     color: var(--text-muted);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     flex-shrink: 0;
   }
 
@@ -428,7 +428,8 @@
     border: 1px solid var(--border-light);
     border-radius: 8px;
     padding: 10px 12px;
-    font-size: 13.5px;
+    font-family: var(--memo-font-family);
+    font-size: var(--memo-font-size);
     resize: vertical;
     outline: none;
   }

@@ -128,7 +128,9 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    height: 30px;
+    min-height: calc(30px * var(--ui-scale));
+    padding-top: 3px;
+    padding-bottom: 3px;
     padding-right: 8px;
     border-radius: 7px;
     color: var(--text-secondary);
@@ -201,7 +203,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
   }
 
   .pinned-dot {
@@ -211,7 +213,7 @@
   }
 
   .tag-count {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;

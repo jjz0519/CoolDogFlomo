@@ -169,7 +169,7 @@
     border-radius: 99px;
     background: rgba(25, 29, 36, 0.86);
     color: #fff;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     z-index: 1002;
   }
 

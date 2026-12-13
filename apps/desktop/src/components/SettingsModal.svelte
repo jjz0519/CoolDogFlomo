@@ -1,6 +1,21 @@
 <script lang="ts">
-  import { X, Save, Cloud, RefreshCw, KeyRound, CheckCircle2 } from "lucide-svelte";
+  import { X, Save, Cloud, RefreshCw, KeyRound, CheckCircle2, RotateCcw } from "lucide-svelte";
   import { api, type SettingsBundle, type SyncStatusSnapshot } from "../lib/api";
+  import {
+    applyTypographyPrefs,
+    DEFAULT_TYPOGRAPHY_PREFS,
+    isDefaultTypographyPrefs,
+    loadTypographyPrefs,
+    MEMO_FONT_PRESETS,
+    MEMO_FONT_SIZE_MAX,
+    MEMO_FONT_SIZE_MIN,
+    resolveMemoFontFamily,
+    saveTypographyPrefs,
+    UI_FONT_SIZE_MAX,
+    UI_FONT_SIZE_MIN,
+    type MemoFontPresetId,
+    type TypographyPrefs,
+  } from "../lib/typography";
 
   interface Props {
     settings: SettingsBundle;
@@ -28,6 +43,7 @@
   let blacklistText = $state("");
   let autoLaunch = $state(false);
   let minimizeToTray = $state(false);
+  let typography = $state<TypographyPrefs>(loadTypographyPrefs());
   let syncEnabled = $state(false);
   let serverUrl = $state("");
   let deviceName = $state("");
@@ -69,6 +85,24 @@
   $effect(() => {
     minimizeToTray = settings.minimize_to_tray;
   });
+
+  let isDefaultTypography = $derived(isDefaultTypographyPrefs(typography));
+  let previewMemoFontFamily = $derived(
+    resolveMemoFontFamily(typography.memoFontPreset, typography.customMemoFont)
+  );
+
+  function updateTypography(patch: Partial<TypographyPrefs>) {
+    const next = saveTypographyPrefs({ ...typography, ...patch });
+    typography = next;
+    applyTypographyPrefs(next);
+  }
+
+  function resetTypography() {
+    const next = saveTypographyPrefs({ ...DEFAULT_TYPOGRAPHY_PREFS });
+    typography = next;
+    applyTypographyPrefs(next);
+    onToast("已恢复默认字体与字号");
+  }
 
   function splitTags(s: string): string[] {
     return s
@@ -277,6 +311,137 @@
       <hr />
 
       <div class="section-group">
+        <div class="section-head-row">
+          <div class="section-title">外观与字体</div>
+          <button
+            type="button"
+            class="reset-typo-btn"
+            disabled={isDefaultTypography}
+            onclick={resetTypography}
+          >
+            <RotateCcw size={11} /> 恢复默认
+          </button>
+        </div>
+
+        <div class="typo-card">
+          <div class="slider-field">
+            <div class="slider-header">
+              <label for="ui-font-size">UI 字号</label>
+              <span class="size-value">{typography.uiFontSize} px</span>
+            </div>
+            <div class="slider-control">
+              <button
+                type="button"
+                class="step-btn"
+                aria-label="减小 UI 字号"
+                disabled={typography.uiFontSize <= UI_FONT_SIZE_MIN}
+                onclick={() => updateTypography({ uiFontSize: typography.uiFontSize - 1 })}
+              >
+                −
+              </button>
+              <input
+                id="ui-font-size"
+                type="range"
+                min={UI_FONT_SIZE_MIN}
+                max={UI_FONT_SIZE_MAX}
+                step="1"
+                value={typography.uiFontSize}
+                oninput={(e) =>
+                  updateTypography({ uiFontSize: Number(e.currentTarget.value) })
+                }
+              />
+              <button
+                type="button"
+                class="step-btn"
+                aria-label="增大 UI 字号"
+                disabled={typography.uiFontSize >= UI_FONT_SIZE_MAX}
+                onclick={() => updateTypography({ uiFontSize: typography.uiFontSize + 1 })}
+              >
+                +
+              </button>
+            </div>
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-header">
+              <label for="memo-font-size">笔记字号</label>
+              <span class="size-value">{typography.memoFontSize} px</span>
+            </div>
+            <div class="slider-control">
+              <button
+                type="button"
+                class="step-btn"
+                aria-label="减小笔记字号"
+                disabled={typography.memoFontSize <= MEMO_FONT_SIZE_MIN}
+                onclick={() => updateTypography({ memoFontSize: typography.memoFontSize - 1 })}
+              >
+                −
+              </button>
+              <input
+                id="memo-font-size"
+                type="range"
+                min={MEMO_FONT_SIZE_MIN}
+                max={MEMO_FONT_SIZE_MAX}
+                step="1"
+                value={typography.memoFontSize}
+                oninput={(e) =>
+                  updateTypography({ memoFontSize: Number(e.currentTarget.value) })
+                }
+              />
+              <button
+                type="button"
+                class="step-btn"
+                aria-label="增大笔记字号"
+                disabled={typography.memoFontSize >= MEMO_FONT_SIZE_MAX}
+                onclick={() => updateTypography({ memoFontSize: typography.memoFontSize + 1 })}
+              >
+                +
+              </button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="memo-font-family">笔记字体</label>
+            <select
+              id="memo-font-family"
+              value={typography.memoFontPreset}
+              onchange={(e) =>
+                updateTypography({
+                  memoFontPreset: e.currentTarget.value as MemoFontPresetId,
+                })
+              }
+            >
+              {#each MEMO_FONT_PRESETS as preset (preset.id)}
+                <option value={preset.id}>{preset.label}</option>
+              {/each}
+            </select>
+          </div>
+
+          {#if typography.memoFontPreset === "custom"}
+            <div class="field">
+              <label for="custom-memo-font">自定义系统字体名（多个字体可用英文逗号分隔）</label>
+              <input
+                id="custom-memo-font"
+                type="text"
+                value={typography.customMemoFont}
+                placeholder="例如：LXGW WenKai, HarmonyOS Sans SC, Georgia"
+                oninput={(e) => updateTypography({ customMemoFont: e.currentTarget.value })}
+              />
+            </div>
+          {/if}
+
+          <div
+            class="typo-preview"
+            style="font-family: {previewMemoFontFamily}; font-size: {typography.memoFontSize}px;"
+          >
+            记录此刻的灵感与思考，让零散想法逐渐生长。<span class="memo-tag-chip">#随笔/阅读</span> CoolDogFlomo 2026
+          </div>
+        </div>
+      </div>
+
+      <hr />
+
+      <div class="section-group">
         <div class="section-title">云端同步（GCP Cloud Run + Google Drive）</div>
 
         <div class="toggle-row">
@@ -470,7 +635,7 @@
   }
   .modal-head h3 {
     margin: 0;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-scale));
   }
   .close-btn {
     border: none;
@@ -508,11 +673,125 @@
     gap: 10px;
   }
 
+  .section-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
   .section-title {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     font-weight: 600;
     color: var(--text-muted);
     letter-spacing: 0.02em;
+  }
+
+  .reset-typo-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: calc(11.5px * var(--ui-scale));
+    color: var(--text-muted);
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+  .reset-typo-btn:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+  }
+  .reset-typo-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .typo-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px;
+    border-radius: 10px;
+    background: #f9fafb;
+    border: 1px solid var(--border-light);
+  }
+
+  .slider-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .slider-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .slider-header label {
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .size-value {
+    font-size: calc(12px * var(--ui-scale));
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+    padding: 1px 7px;
+    border-radius: 99px;
+  }
+
+  .slider-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .slider-control input[type="range"] {
+    flex: 1;
+    accent-color: var(--accent);
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .step-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 1px solid var(--border-light);
+    background: #fff;
+    color: var(--text-secondary);
+    font-size: calc(14px * var(--ui-scale));
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    padding: 0;
+  }
+  .step-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent-deep);
+  }
+  .step-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .typo-preview {
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #fff;
+    border: 1px solid var(--border-card);
+    color: var(--text-primary);
+    line-height: 1.7;
+    word-break: break-word;
   }
 
   .toggle-row {
@@ -534,14 +813,14 @@
   }
 
   .toggle-title {
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-scale));
     font-weight: 500;
     color: var(--text-primary);
     line-height: 1.35;
   }
 
   .toggle-desc {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
     line-height: 1.4;
   }
@@ -596,7 +875,7 @@
   }
 
   .field label {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     font-weight: 500;
     color: var(--text-secondary);
   }
@@ -606,7 +885,7 @@
     border: 1px solid var(--border-light);
     border-radius: 7px;
     padding: 7px 10px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     outline: none;
     background: #fff;
   }
@@ -625,7 +904,7 @@
     color: var(--danger);
     padding: 8px 10px;
     border-radius: 7px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
   }
 
   .ok-box {
@@ -636,7 +915,7 @@
     color: #16794c;
     padding: 7px 10px;
     border-radius: 7px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
   }
 
   .token-badge {
@@ -648,7 +927,7 @@
     border-radius: 99px;
     background: #e6f6ee;
     color: #16794c;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     font-weight: 500;
   }
 
@@ -667,7 +946,7 @@
     color: #b91c1c;
     border-radius: 7px;
     padding: 0 10px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     white-space: nowrap;
   }
   .btn-subtle-danger:hover {
@@ -687,7 +966,7 @@
   }
   .sync-meta-hint {
     margin-left: auto;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
   }
 
@@ -706,7 +985,7 @@
     background: #fff;
     border-radius: 7px;
     padding: 6px 14px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
   }
 
   .btn-primary {
@@ -719,7 +998,7 @@
     font-weight: 600;
     border-radius: 7px;
     padding: 6px 14px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
   }
   .btn-primary:hover:not(:disabled) {
     background: var(--accent-strong);

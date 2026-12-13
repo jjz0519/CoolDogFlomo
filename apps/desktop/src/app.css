@@ -27,6 +27,10 @@
   --shadow-popover: 0 8px 28px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.05);
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Hiragino Sans GB", sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --ui-font-size: 14px;
+  --ui-scale: 1;
+  --memo-font-size: 14px;
+  --memo-font-family: var(--font-sans);
 }
 
 *,
@@ -45,7 +49,7 @@ body,
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: var(--ui-font-size);
   line-height: 1.65;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
@@ -86,7 +90,8 @@ select {
   outline: none;
   min-height: 100%;
   padding-bottom: 28px;
-  font-size: 14px;
+  font-family: var(--memo-font-family);
+  font-size: var(--memo-font-size);
   line-height: 1.7;
   color: var(--text-primary);
   word-break: break-word;
@@ -123,7 +128,7 @@ select {
   padding: 1px 5px;
   border-radius: 4px;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.89em;
 }
 
 .ProseMirror pre {
@@ -139,7 +144,7 @@ select {
   background: none;
   color: var(--text-primary);
   padding: 0;
-  font-size: 12.5px;
+  font-size: 0.89em;
 }
 
 .ProseMirror mark {
@@ -161,7 +166,7 @@ select {
   border-collapse: collapse;
   width: 100%;
   margin: 8px 0;
-  font-size: 13px;
+  font-size: 0.93em;
   table-layout: auto;
   border-radius: 8px;
   overflow: hidden;
@@ -215,7 +220,7 @@ select {
   border-radius: 4px;
   padding: 1px 4px;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 0.86em;
 }
 
 /* Inline rich Memo Reference chip inside Tiptap editor */
@@ -230,7 +235,7 @@ select {
   border: 1px solid #d5e6ff;
   background: #f0f6ff;
   color: #1d4ed8;
-  font-size: 12.5px;
+  font-size: 0.89em;
   line-height: 1.45;
   vertical-align: baseline;
   user-select: none;
@@ -245,7 +250,7 @@ select {
 }
 
 .editor-memo-ref-chip .emr-date {
-  font-size: 11px;
+  font-size: 0.88em;
   color: #3b82f6;
   background: rgba(59, 130, 246, 0.1);
   padding: 0 4px;
@@ -274,6 +279,11 @@ select {
 }
 
 /* Rendered Markdown inside Memo Cards */
+.memo-markdown {
+  font-family: var(--memo-font-family);
+  font-size: var(--memo-font-size);
+  line-height: 1.7;
+}
 .memo-markdown p {
   margin: 0 0 6px 0;
 }
@@ -294,7 +304,7 @@ select {
   padding: 1px 5px;
   border-radius: 4px;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.89em;
 }
 .memo-markdown pre {
   background: #f6f8fa;
@@ -330,9 +340,9 @@ select {
   font-weight: 600;
   line-height: 1.4;
 }
-.memo-markdown h1 { font-size: 17px; }
-.memo-markdown h2 { font-size: 15.5px; }
-.memo-markdown h3 { font-size: 14.5px; }
+.memo-markdown h1 { font-size: 1.22em; }
+.memo-markdown h2 { font-size: 1.11em; }
+.memo-markdown h3 { font-size: 1.04em; }
 
 .memo-highlight {
   background: var(--highlight-bg);
@@ -356,7 +366,7 @@ select {
   color: var(--accent-deep);
   padding: 1px 7px;
   border-radius: 5px;
-  font-size: 13px;
+  font-size: 0.93em;
   font-weight: 500;
   line-height: 1.45;
   margin: 0 1px;
@@ -374,7 +384,7 @@ select {
   color: #1d4ed8;
   padding: 0 6px;
   border-radius: 5px;
-  font-size: 12.5px;
+  font-size: 0.89em;
   line-height: 1.5;
   margin: 0 2px;
   max-width: 240px;

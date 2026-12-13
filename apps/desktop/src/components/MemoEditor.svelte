@@ -1145,7 +1145,7 @@
     outline: none;
     resize: none;
     font-family: var(--font-mono);
-    font-size: 13px;
+    font-size: calc(var(--memo-font-size) * 0.93);
     line-height: 1.65;
     background: #fafbfc;
     border-radius: 6px;
@@ -1188,7 +1188,7 @@
     background: #f6f8fa;
     border: 1px solid var(--border-light);
     border-radius: 8px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
   }
 
   .table-bar-label {
@@ -1209,7 +1209,7 @@
     border: 1px solid var(--border-light);
     border-radius: 5px;
     padding: 2px 7px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .table-floating-bar button:hover {
@@ -1249,7 +1249,7 @@
   }
 
   .popup-header {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     color: var(--text-muted);
     padding: 4px 8px;
     border-bottom: 1px solid #f2f4f6;
@@ -1260,7 +1260,7 @@
     padding: 10px;
     text-align: center;
     color: var(--text-muted);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
   }
 
   .popup-item {
@@ -1273,7 +1273,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     color: var(--text-primary);
   }
   .popup-item.selected,
@@ -1294,12 +1294,12 @@
   }
 
   .ref-date {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     color: var(--text-muted);
   }
 
   .ref-preview {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1413,7 +1413,7 @@
   }
 
   .tool-btn.text-btn {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     font-weight: 600;
   }
 
@@ -1429,7 +1429,7 @@
     color: var(--text-secondary);
     border-radius: 7px;
     padding: 4px 12px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
   }
   .cancel-btn:hover {
     background: var(--bg-subtle);
@@ -1443,7 +1443,7 @@
     background: var(--accent);
     color: #fff;
     font-weight: 600;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     padding: 5px 14px;
     border-radius: 7px;
     transition: background 0.15s ease, transform 0.1s ease;

@@ -1397,9 +1397,9 @@
   .topbar {
     position: relative;
     z-index: 50;
-    height: 54px;
+    min-height: 54px;
     flex-shrink: 0;
-    padding: 0 24px;
+    padding: 8px 24px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1502,14 +1502,14 @@
   }
 
   .menu-item-label {
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-scale));
     font-weight: 500;
     color: var(--text-primary);
     line-height: 1.25;
   }
 
   .menu-item-sub {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
     line-height: 1.2;
     white-space: nowrap;
@@ -1552,7 +1552,7 @@
     background: transparent;
     border-radius: 8px;
     padding: 8px 12px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-scale));
     color: var(--text-primary);
     display: flex;
     align-items: center;
@@ -1575,7 +1575,7 @@
 
   .view-title {
     margin: 0;
-    font-size: 16px;
+    font-size: calc(16px * var(--ui-scale));
     font-weight: 700;
     color: var(--text-primary);
     white-space: nowrap;
@@ -1594,7 +1594,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     background: var(--accent-soft);
     color: var(--accent-deep);
     padding: 2px 8px;
@@ -1618,7 +1618,7 @@
   .clear-chips-btn {
     border: none;
     background: transparent;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-muted);
     white-space: nowrap;
     padding: 2px 6px;
@@ -1643,7 +1643,7 @@
     border-radius: 8px;
     padding: 5px 10px;
     color: var(--text-muted);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     min-width: 196px;
     transition: border-color 0.14s ease;
   }
@@ -1654,7 +1654,7 @@
   .search-trigger kbd {
     margin-left: auto;
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     padding: 1px 5px;
     background: var(--bg-subtle);
     border-radius: 4px;
@@ -1673,7 +1673,7 @@
     background: #fff;
     border-radius: 8px;
     padding: 5px 10px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .filter-btn:hover,
@@ -1710,7 +1710,7 @@
     text-align: left;
     padding: 7px 10px;
     border-radius: 6px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     display: flex;
     align-items: center;
     gap: 7px;
@@ -1734,7 +1734,7 @@
     color: var(--danger);
     border-radius: 8px;
     padding: 5px 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     font-weight: 500;
   }
 
@@ -1752,7 +1752,7 @@
   }
 
   .trash-notice {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     color: #92400e;
     background: #fffbeb;
     border: 1px solid #fde68a;
@@ -1777,7 +1777,7 @@
     background: #fff;
     border-radius: 8px;
     padding: 7px 18px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     color: var(--text-secondary);
     transition: border-color 0.14s ease, color 0.14s ease;
   }
@@ -1803,7 +1803,7 @@
     background: #fff;
     border-radius: 8px;
     padding: 6px 14px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .reset-btn:hover {
@@ -1831,11 +1831,11 @@
   }
   .rename-modal h3 {
     margin: 0 0 6px;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-scale));
   }
   .rename-modal p {
     margin: 0 0 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .rename-modal input {
@@ -1843,7 +1843,7 @@
     border: 1px solid var(--border-light);
     border-radius: 8px;
     padding: 8px 10px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-scale));
     outline: none;
     margin-bottom: 14px;
   }
@@ -1860,7 +1860,7 @@
     background: #fff;
     border-radius: 7px;
     padding: 6px 13px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
   }
   .btn-pri {
     border: none;
@@ -1869,7 +1869,7 @@
     font-weight: 600;
     border-radius: 7px;
     padding: 6px 14px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
   }
 
   .toast {
@@ -1882,7 +1882,7 @@
     color: #fff;
     padding: 8px 16px;
     border-radius: 99px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
     pointer-events: none;
   }

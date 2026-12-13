@@ -144,7 +144,7 @@
   }
 
   .mh-title {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     font-weight: 600;
     color: var(--text-secondary);
   }
@@ -201,7 +201,7 @@
     background: transparent;
     padding: 1px 4px;
     border-radius: 4px;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     color: var(--text-muted);
     white-space: nowrap;
     flex-shrink: 0;
@@ -216,7 +216,7 @@
     grid-template-columns: repeat(7, 1fr);
     gap: 4px;
     text-align: center;
-    font-size: 10.5px;
+    font-size: min(calc(10.5px * var(--ui-scale)), 13px);
     color: var(--text-muted);
     margin-bottom: 4px;
   }
@@ -234,7 +234,7 @@
     border-radius: 5px;
     border: none;
     padding: 0;
-    font-size: 10.5px;
+    font-size: min(calc(10.5px * var(--ui-scale)), 13px);
     font-variant-numeric: tabular-nums;
     display: inline-flex;
     align-items: center;

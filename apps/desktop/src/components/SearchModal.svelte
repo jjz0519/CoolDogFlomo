@@ -260,12 +260,12 @@
     flex: 1;
     border: none;
     outline: none;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-scale));
     color: var(--text-primary);
   }
 
   .mode-pill {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     padding: 2px 7px;
     border-radius: 99px;
     background: var(--accent-soft);
@@ -308,14 +308,14 @@
     border: 1px solid var(--border-light);
     border-radius: 6px;
     padding: 2px 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .filter-select select {
     border: none;
     outline: none;
     background: transparent;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     max-width: 140px;
   }
 
@@ -327,7 +327,7 @@
     background: #fff;
     border-radius: 6px;
     padding: 3px 8px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-secondary);
   }
   .filter-pill.active {
@@ -341,7 +341,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-muted);
     margin-left: auto;
   }
@@ -349,7 +349,7 @@
     border: 1px solid var(--border-light);
     border-radius: 6px;
     padding: 2px 5px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     background: #fff;
   }
 
@@ -392,7 +392,7 @@
   }
 
   .res-time {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
   }
 
@@ -403,7 +403,7 @@
   }
 
   .res-tag {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-scale));
     color: var(--accent-deep);
     background: rgba(48, 207, 121, 0.14);
     padding: 0 5px;
@@ -411,7 +411,8 @@
   }
 
   .res-body {
-    font-size: 13.5px;
+    font-family: var(--memo-font-family);
+    font-size: calc(13.5px * var(--ui-scale));
     color: var(--text-primary);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -425,7 +426,7 @@
     padding: 8px 16px;
     background: #fafbfc;
     border-top: 1px solid var(--border-light);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
   }
 </style>
