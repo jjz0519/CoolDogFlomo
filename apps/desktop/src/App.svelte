@@ -76,7 +76,54 @@
     return "created_desc";
   }
 
+  const SIDEBAR_DEFAULT_WIDTH = 268;
+  const SIDEBAR_MIN_WIDTH = 200;
+  const SIDEBAR_MAX_WIDTH = 520;
+  const MIN_WORKSPACE_WIDTH = 480;
+  const SIDEBAR_WIDTH_STORAGE_KEY = "cooldog.sidebarWidth";
+
+  function loadSavedSidebarWidth(): number {
+    try {
+      const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) {
+          return Math.round(
+            Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, parsed))
+          );
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+
+  function saveSidebarWidth(width: number) {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    } catch {
+      // ignore
+    }
+  }
+
   const PAGE_SIZE = 50;
+
+  let viewportWidth = $state(typeof window !== "undefined" ? window.innerWidth : 1180);
+  let sidebarWidth = $state<number>(loadSavedSidebarWidth());
+  let isResizingSidebar = $state(false);
+  let resizeStartX = 0;
+  let resizeStartWidth = SIDEBAR_DEFAULT_WIDTH;
+
+  let maxSidebarWidth = $derived(
+    Math.max(
+      SIDEBAR_MIN_WIDTH,
+      Math.min(SIDEBAR_MAX_WIDTH, viewportWidth - MIN_WORKSPACE_WIDTH)
+    )
+  );
+  let effectiveSidebarWidth = $derived(
+    Math.max(SIDEBAR_MIN_WIDTH, Math.min(maxSidebarWidth, sidebarWidth))
+  );
 
   let activeView = $state<NavView>("all");
   let loadedView = $state<NavView>("all");
@@ -151,7 +198,80 @@
     }, 2400);
   }
 
+  function clampSidebarWidth(width: number): number {
+    return Math.round(Math.max(SIDEBAR_MIN_WIDTH, Math.min(maxSidebarWidth, width)));
+  }
+
+  function handleWindowResize() {
+    viewportWidth = window.innerWidth;
+  }
+
+  function handleSidebarResizeMove(e: PointerEvent) {
+    if (!isResizingSidebar) return;
+    sidebarWidth = clampSidebarWidth(resizeStartWidth + (e.clientX - resizeStartX));
+  }
+
+  function stopSidebarResize(persist = true) {
+    if (!isResizingSidebar) return;
+    isResizingSidebar = false;
+    window.removeEventListener("pointermove", handleSidebarResizeMove);
+    window.removeEventListener("pointerup", handleSidebarResizeEnd);
+    window.removeEventListener("pointercancel", handleSidebarResizeEnd);
+    window.removeEventListener("blur", handleSidebarResizeEnd);
+    document.body.style.cursor = "";
+    if (persist) {
+      saveSidebarWidth(effectiveSidebarWidth);
+    }
+  }
+
+  function handleSidebarResizeEnd() {
+    stopSidebarResize(true);
+  }
+
+  function handleSidebarResizeStart(e: PointerEvent) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    resizeStartX = e.clientX;
+    resizeStartWidth = effectiveSidebarWidth;
+    isResizingSidebar = true;
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("pointermove", handleSidebarResizeMove);
+    window.addEventListener("pointerup", handleSidebarResizeEnd);
+    window.addEventListener("pointercancel", handleSidebarResizeEnd);
+    window.addEventListener("blur", handleSidebarResizeEnd);
+  }
+
+  function resetSidebarWidth() {
+    sidebarWidth = clampSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    saveSidebarWidth(sidebarWidth);
+  }
+
+  function handleSidebarResizerKeydown(e: KeyboardEvent) {
+    const step = e.shiftKey ? 24 : 12;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      sidebarWidth = clampSidebarWidth(effectiveSidebarWidth - step);
+      saveSidebarWidth(sidebarWidth);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      sidebarWidth = clampSidebarWidth(effectiveSidebarWidth + step);
+      saveSidebarWidth(sidebarWidth);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      sidebarWidth = SIDEBAR_MIN_WIDTH;
+      saveSidebarWidth(sidebarWidth);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      sidebarWidth = maxSidebarWidth;
+      saveSidebarWidth(sidebarWidth);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      resetSidebarWidth();
+    }
+  }
+
   onDestroy(() => {
+    stopSidebarResize(false);
     if (toastTimer) clearTimeout(toastTimer);
     if (focusTimer) clearTimeout(focusTimer);
   });
@@ -645,10 +765,11 @@
   }
 </script>
 
-<svelte:window onkeydown={handleGlobalKeydown} />
+<svelte:window onkeydown={handleGlobalKeydown} onresize={handleWindowResize} />
 
-<div class="app-shell">
+<div class="app-shell" class:resizing={isResizingSidebar}>
   <Sidebar
+    width={effectiveSidebarWidth}
     {activeView}
     {stats}
     {monthHeatmap}
@@ -666,6 +787,24 @@
     onOpenStatsModal={openStatsModal}
     onTriggerSync={handleTriggerSync}
   />
+
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class="sidebar-resizer"
+    class:active={isResizingSidebar}
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="调整左侧栏宽度"
+    aria-valuemin={SIDEBAR_MIN_WIDTH}
+    aria-valuemax={maxSidebarWidth}
+    aria-valuenow={effectiveSidebarWidth}
+    tabindex="0"
+    title="拖动调整侧栏宽度（双击恢复默认）"
+    onpointerdown={handleSidebarResizeStart}
+    ondblclick={resetSidebarWidth}
+    onkeydown={handleSidebarResizerKeydown}
+  ></div>
 
   <main class="workspace">
     <!-- Top Workspace Header -->
@@ -1119,6 +1258,40 @@
     width: 100vw;
     overflow: hidden;
     background: var(--bg-canvas);
+  }
+
+  .app-shell.resizing {
+    user-select: none;
+    cursor: col-resize;
+  }
+
+  .sidebar-resizer {
+    position: relative;
+    width: 7px;
+    margin-left: -4px;
+    margin-right: -3px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    z-index: 55;
+    touch-action: none;
+    outline: none;
+  }
+
+  .sidebar-resizer::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 3px;
+    width: 2px;
+    background: transparent;
+    transition: background-color 0.14s ease;
+  }
+
+  .sidebar-resizer:hover::after,
+  .sidebar-resizer:focus-visible::after,
+  .sidebar-resizer.active::after {
+    background: var(--accent);
   }
 
   .workspace {

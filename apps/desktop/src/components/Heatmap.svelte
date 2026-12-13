@@ -83,8 +83,10 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 4px;
     margin-bottom: 6px;
     padding: 0 2px;
+    white-space: nowrap;
   }
 
   .mh-title {
@@ -100,6 +102,8 @@
     border-radius: 4px;
     font-size: 11px;
     color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .mh-more:hover {
     background: var(--bg-hover);
@@ -123,7 +127,9 @@
   }
 
   .day-cell {
+    width: 100%;
     aspect-ratio: 1 / 1;
+    max-height: 30px;
     border-radius: 5px;
     border: none;
     padding: 0;

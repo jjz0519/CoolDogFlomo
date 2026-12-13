@@ -25,6 +25,7 @@
   export type NavView = "all" | "pinned_starred" | "daily_review" | "random_walk" | "trash";
 
   interface Props {
+    width?: number;
     activeView: NavView;
     stats: OverviewStats;
     monthHeatmap: MonthStats | null;
@@ -44,6 +45,7 @@
   }
 
   let {
+    width = 268,
     activeView,
     stats,
     monthHeatmap,
@@ -92,12 +94,12 @@
   }
 </script>
 
-<aside class="sidebar">
+<aside class="sidebar" style="width: {width}px">
   <!-- Brand Header -->
   <div class="brand-row">
     <div class="brand-left">
       <img class="brand-icon" src="/favicon.png" alt="CoolDogFlomo" />
-      <span class="brand-title">CoolDogFlomo</span>
+      <span class="brand-title" title="CoolDogFlomo">CoolDogFlomo</span>
     </div>
     <div class="brand-right">
       <button
@@ -248,6 +250,7 @@
 <style>
   .sidebar {
     width: 268px;
+    min-width: 200px;
     flex-shrink: 0;
     height: 100%;
     background: var(--bg-sidebar);
@@ -256,6 +259,7 @@
     flex-direction: column;
     padding: 14px 12px 10px;
     user-select: none;
+    overflow: hidden;
   }
 
   .brand-row {
@@ -271,6 +275,7 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    overflow: hidden;
   }
 
   .brand-icon {
@@ -288,6 +293,8 @@
     letter-spacing: -0.02em;
     color: var(--text-primary);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .brand-right {
@@ -415,6 +422,7 @@
     display: flex;
     align-items: center;
     gap: 9px;
+    min-width: 0;
     height: 34px;
     padding: 0 10px;
     border: none;
@@ -425,6 +433,16 @@
     font-weight: 500;
     text-align: left;
     transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .nav-item :global(svg) {
+    flex-shrink: 0;
+  }
+
+  .nav-item > span:not(.trash-count) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .nav-item:hover {
@@ -448,10 +466,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 4px;
     padding: 4px 8px 6px;
     font-size: 11.5px;
     font-weight: 600;
     color: var(--text-muted);
+    white-space: nowrap;
   }
 
   .clean-tags-btn {
@@ -464,6 +484,8 @@
     color: var(--text-muted);
     padding: 2px 5px;
     border-radius: 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .clean-tags-btn:hover {
     background: var(--bg-hover);
@@ -494,6 +516,7 @@
 
   .trash-count {
     margin-left: auto;
+    flex-shrink: 0;
     font-size: 11px;
     background: rgba(0, 0, 0, 0.08);
     padding: 1px 6px;

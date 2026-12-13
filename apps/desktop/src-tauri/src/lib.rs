@@ -1,5 +1,6 @@
 mod credentials;
 mod desktop_prefs;
+mod single_instance;
 mod sync_manager;
 
 use std::fs::File;
@@ -24,6 +25,7 @@ use desktop_prefs::{
     DesktopPrefs,
 };
 use serde::Serialize;
+use single_instance::InstanceGuard;
 use sync_manager::{SyncManager, SyncRuntimeConfig, SyncStatusSnapshot};
 use tauri::{
     http::{Method, Response},
@@ -44,8 +46,8 @@ struct AppState {
     prefs_lock: Mutex<()>,
     minimize_to_tray: AtomicBool,
     is_quitting: AtomicBool,
-    /// Keeps an exclusive OS-level instance lock file open for the lifetime of the process.
-    _instance_lock: Option<File>,
+    /// Keeps an exclusive OS-level instance lock and activation listener alive for the process.
+    instance_guard: InstanceGuard,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,7 +63,9 @@ struct SettingsBundle {
 
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -96,6 +100,7 @@ fn sync_tray_icon(app: &AppHandle, enabled: bool) -> Result<(), String> {
             "tray_quit" => {
                 if let Some(state) = app.try_state::<AppState>() {
                     state.is_quitting.store(true, Ordering::Release);
+                    state.instance_guard.shutdown();
                     state.sync.shutdown();
                 }
                 app.exit(0);
@@ -149,32 +154,6 @@ fn lock_prefs<'a>(
         .prefs_lock
         .lock()
         .map_err(|_| "prefs lock poisoned".to_string())
-}
-
-/// Acquire an OS-enforced single-instance lock file in `data_dir` on Windows so autostart +
-/// manual relaunch cannot open two processes against the same SQLite database simultaneously.
-fn acquire_instance_lock(data_dir: &Path) -> Result<Option<File>, String> {
-    let _ = std::fs::create_dir_all(data_dir);
-    let lock_path = data_dir.join(".cooldog.lock");
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(&lock_path)
-        {
-            Ok(f) => Ok(Some(f)),
-            Err(e) => Err(format!("CoolDogFlomo 已在运行中（无法获取实例锁: {e}）")),
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = lock_path;
-        Ok(None)
-    }
 }
 
 fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, String> {
@@ -1025,13 +1004,28 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .expect("failed to resolve app data dir");
-            let instance_lock = match acquire_instance_lock(&data_dir) {
+            let instance_lock = match single_instance::try_acquire(&data_dir) {
                 Ok(lock) => lock,
                 Err(msg) => {
+                    if !is_launched_from_autostart() {
+                        single_instance::signal_existing_instance(&data_dir);
+                    }
                     eprintln!("{msg}");
                     std::process::exit(0);
                 }
             };
+            let app_for_activate = app.handle().clone();
+            let instance_guard = instance_lock.into_guard_with_activation(move || {
+                let app_handle = app_for_activate.clone();
+                let _ = app_for_activate.run_on_main_thread(move || {
+                    if let Some(state) = app_handle.try_state::<AppState>() {
+                        if state.is_quitting.load(Ordering::Acquire) {
+                            return;
+                        }
+                    }
+                    show_main_window(&app_handle);
+                });
+            });
             let store = CoolDogStore::open(&data_dir).expect("failed to open CoolDogStore");
             let attachments_dir = store.attachments_dir().to_path_buf();
             // Auto-purge trash items older than 30 days on startup
@@ -1072,20 +1066,26 @@ pub fn run() {
                 prefs_lock: Mutex::new(()),
                 minimize_to_tray: AtomicBool::new(minimize_to_tray),
                 is_quitting: AtomicBool::new(false),
-                _instance_lock: instance_lock,
+                instance_guard,
             });
 
-            if minimize_to_tray {
-                if let Err(err) = sync_tray_icon(app.handle(), true) {
-                    eprintln!("failed to initialize system tray: {err}");
-                    if let Some(state) = app.try_state::<AppState>() {
-                        state.minimize_to_tray.store(false, Ordering::Release);
-                    }
-                } else if is_launched_from_autostart() {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.hide();
+            let should_start_hidden = if minimize_to_tray {
+                match sync_tray_icon(app.handle(), true) {
+                    Ok(()) => is_launched_from_autostart(),
+                    Err(err) => {
+                        eprintln!("failed to initialize system tray: {err}");
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.minimize_to_tray.store(false, Ordering::Release);
+                        }
+                        false
                     }
                 }
+            } else {
+                false
+            };
+
+            if !should_start_hidden {
+                show_main_window(app.handle());
             }
             Ok(())
         })
@@ -1161,6 +1161,7 @@ pub fn run() {
         RunEvent::ExitRequested { .. } => {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.is_quitting.store(true, Ordering::Release);
+                state.instance_guard.shutdown();
                 state.sync.shutdown();
             }
         }
