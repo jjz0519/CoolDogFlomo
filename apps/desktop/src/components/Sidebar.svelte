@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy, onMount, tick } from "svelte";
   import {
     FileText,
     Star,
@@ -7,6 +8,8 @@
     Trash2,
     Settings,
     Eraser,
+    Search,
+    X,
     WifiOff,
     RefreshCw,
     Cloud,
@@ -19,6 +22,7 @@
     type SyncStatusSnapshot,
     type TagTreeNode,
   } from "../lib/api";
+  import { filterTagTree, findFirstMatchedTag } from "../lib/tag-tree";
   import Heatmap from "./Heatmap.svelte";
   import TagTree from "./TagTree.svelte";
 
@@ -70,6 +74,197 @@
     onTriggerSync,
   }: Props = $props();
 
+  const TAGS_MIN_HEIGHT = 110;
+  const TAGS_RESIZER_HEIGHT = 12;
+  const TAGS_HEIGHT_STORAGE_KEY = "cooldog.sidebarTagsHeight";
+
+  function loadSavedTagsHeight(): number | null {
+    try {
+      const raw = localStorage.getItem(TAGS_HEIGHT_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= TAGS_MIN_HEIGHT) {
+          return Math.round(parsed);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function saveTagsHeight(height: number | null) {
+    try {
+      if (height === null) {
+        localStorage.removeItem(TAGS_HEIGHT_STORAGE_KEY);
+      } else {
+        localStorage.setItem(TAGS_HEIGHT_STORAGE_KEY, String(Math.round(height)));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  let splitContainerEl = $state<HTMLDivElement | null>(null);
+  let tagsSectionEl = $state<HTMLDivElement | null>(null);
+  let splitHeight = $state(0);
+  let tagsHeight = $state<number | null>(loadSavedTagsHeight());
+  let isResizingTags = $state(false);
+  let resizeStartY = 0;
+  let resizeStartHeight = 220;
+
+  let maxTagsHeight = $derived(
+    splitHeight > 0
+      ? Math.max(TAGS_MIN_HEIGHT, Math.floor(splitHeight - TAGS_RESIZER_HEIGHT))
+      : 600
+  );
+  let effectiveTagsHeight = $derived(
+    tagsHeight === null
+      ? null
+      : Math.round(Math.max(TAGS_MIN_HEIGHT, Math.min(maxTagsHeight, tagsHeight)))
+  );
+
+  let tagSearchOpen = $state(false);
+  let tagSearchQuery = $state("");
+  let tagSearchInputEl = $state<HTMLInputElement | null>(null);
+
+  let hasTagQuery = $derived(tagSearchQuery.trim().replace(/^#+/, "").length > 0);
+  let filteredTagTree = $derived(filterTagTree(tagTree, tagSearchQuery));
+
+  function clampTagsHeight(height: number): number {
+    return Math.round(Math.max(TAGS_MIN_HEIGHT, Math.min(maxTagsHeight, height)));
+  }
+
+  function handleTagsResizeMove(e: PointerEvent) {
+    if (!isResizingTags) return;
+    const delta = resizeStartY - e.clientY;
+    tagsHeight = clampTagsHeight(resizeStartHeight + delta);
+  }
+
+  function stopTagsResize(persist = true) {
+    if (!isResizingTags) return;
+    isResizingTags = false;
+    window.removeEventListener("pointermove", handleTagsResizeMove);
+    window.removeEventListener("pointerup", handleTagsResizeEnd);
+    window.removeEventListener("pointercancel", handleTagsResizeEnd);
+    window.removeEventListener("blur", handleTagsResizeEnd);
+    document.body.style.cursor = "";
+    if (persist && effectiveTagsHeight !== null) {
+      saveTagsHeight(effectiveTagsHeight);
+    }
+  }
+
+  function handleTagsResizeEnd() {
+    stopTagsResize(true);
+  }
+
+  function handleTagsResizeStart(e: PointerEvent) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    if (splitContainerEl) {
+      splitHeight = splitContainerEl.getBoundingClientRect().height;
+    }
+    resizeStartY = e.clientY;
+    resizeStartHeight =
+      tagsSectionEl?.getBoundingClientRect().height ?? effectiveTagsHeight ?? 220;
+    isResizingTags = true;
+    document.body.style.cursor = "row-resize";
+    window.addEventListener("pointermove", handleTagsResizeMove);
+    window.addEventListener("pointerup", handleTagsResizeEnd);
+    window.addEventListener("pointercancel", handleTagsResizeEnd);
+    window.addEventListener("blur", handleTagsResizeEnd);
+  }
+
+  function resetTagsHeight() {
+    tagsHeight = null;
+    saveTagsHeight(null);
+  }
+
+  function handleTagsResizerKeydown(e: KeyboardEvent) {
+    const step = e.shiftKey ? 32 : 16;
+    const current =
+      effectiveTagsHeight ??
+      Math.round(tagsSectionEl?.getBoundingClientRect().height ?? 220);
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      tagsHeight = clampTagsHeight(current + step);
+      saveTagsHeight(tagsHeight);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      tagsHeight = clampTagsHeight(current - step);
+      saveTagsHeight(tagsHeight);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      tagsHeight = TAGS_MIN_HEIGHT;
+      saveTagsHeight(tagsHeight);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      tagsHeight = maxTagsHeight;
+      saveTagsHeight(tagsHeight);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      resetTagsHeight();
+    }
+  }
+
+  async function toggleTagSearch() {
+    if (tagSearchOpen) {
+      tagSearchOpen = false;
+      tagSearchQuery = "";
+      return;
+    }
+    tagSearchOpen = true;
+    await tick();
+    tagSearchInputEl?.focus();
+    tagSearchInputEl?.select();
+  }
+
+  function handleClearOrCloseTagSearch() {
+    if (tagSearchQuery) {
+      tagSearchQuery = "";
+      tagSearchInputEl?.focus();
+    } else {
+      tagSearchOpen = false;
+    }
+  }
+
+  function handleTagSearchKeydown(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      tagSearchQuery = "";
+      tagSearchOpen = false;
+    } else if (e.key === "Enter" && hasTagQuery) {
+      const hit = findFirstMatchedTag(filteredTagTree, tagSearchQuery);
+      if (hit) {
+        e.preventDefault();
+        onSelectTag(hit.full_path, e.ctrlKey || e.metaKey || e.shiftKey);
+      }
+    }
+  }
+
+  onMount(() => {
+    const el = splitContainerEl;
+    if (!el) return;
+    splitHeight = el.getBoundingClientRect().height;
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry) {
+        splitHeight = entry.contentRect.height;
+      }
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  });
+
+  onDestroy(() => {
+    stopTagsResize(false);
+  });
+
   let syncTooltip = $derived.by(() => {
     if (syncStatus.status === "unconfigured") {
       return "仅本地存储（点击配置云端同步）";
@@ -100,7 +295,7 @@
   }
 </script>
 
-<aside class="sidebar" style="width: {width}px">
+<aside class="sidebar" class:resizing-tags={isResizingTags} style="width: {width}px">
   <!-- Brand Header -->
   <div class="brand-row">
     <div class="brand-left">
@@ -136,106 +331,177 @@
     </div>
   </div>
 
-  <!-- 3-Item Overview Stats -->
-  <div class="stats-row">
-    <div class="stat-cell">
-      <div class="stat-num">{stats.total_memos}</div>
-      <div class="stat-label">笔记</div>
-    </div>
-    <div class="stat-cell">
-      <div class="stat-num">{stats.total_tags}</div>
-      <div class="stat-label">标签</div>
-    </div>
-    <button
-      type="button"
-      class="stat-cell stat-clickable"
-      title="点击查看所有月份与年度记录统计"
-      onclick={onOpenStatsModal}
-    >
-      <div class="stat-num">{stats.total_days}</div>
-      <div class="stat-label">天</div>
-    </button>
-  </div>
+  <!-- Vertically Resizable Upper / Tags Split -->
+  <div class="sidebar-split" bind:this={splitContainerEl}>
+    <div class="sidebar-upper" class:custom-split={effectiveTagsHeight !== null}>
+      <!-- 3-Item Overview Stats -->
+      <div class="stats-row">
+        <div class="stat-cell">
+          <div class="stat-num">{stats.total_memos}</div>
+          <div class="stat-label">笔记</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-num">{stats.total_tags}</div>
+          <div class="stat-label">标签</div>
+        </div>
+        <button
+          type="button"
+          class="stat-cell stat-clickable"
+          title="点击查看所有月份与年度记录统计"
+          onclick={onOpenStatsModal}
+        >
+          <div class="stat-num">{stats.total_days}</div>
+          <div class="stat-label">天</div>
+        </button>
+      </div>
 
-  <!-- Monthly Calendar Heatmap -->
-  <div class="heatmap-box">
-    <Heatmap
-      monthStats={monthHeatmap}
-      {selectedDate}
-      {isCurrentMonth}
-      {onSelectDate}
-      {onStepMonth}
-      onResetToCurrentMonth={onResetMonth}
-      onOpenAllStats={onOpenStatsModal}
-    />
-  </div>
-
-  <!-- Core Views Navigation -->
-  <nav class="nav-list">
-    <button
-      type="button"
-      class="nav-item"
-      class:active={activeView === "all" && selectedTags.length === 0 && !selectedDate}
-      onclick={() => onSelectView("all")}
-    >
-      <FileText size={15} />
-      <span>全部笔记</span>
-    </button>
-    <button
-      type="button"
-      class="nav-item"
-      class:active={activeView === "pinned_starred"}
-      onclick={() => onSelectView("pinned_starred")}
-    >
-      <Star size={15} />
-      <span>置顶与星标</span>
-    </button>
-    <button
-      type="button"
-      class="nav-item"
-      class:active={activeView === "daily_review"}
-      onclick={() => onSelectView("daily_review")}
-    >
-      <Sparkles size={15} />
-      <span>每日回顾</span>
-    </button>
-    <button
-      type="button"
-      class="nav-item"
-      class:active={activeView === "random_walk"}
-      onclick={() => onSelectView("random_walk")}
-    >
-      <Compass size={15} />
-      <span>随机漫步</span>
-    </button>
-  </nav>
-
-  <!-- Scrollable Tag Tree -->
-  <div class="tags-section">
-    <div class="tags-header">
-      <span>全部标签</span>
-      <button
-        type="button"
-        class="clean-tags-btn"
-        title="清理无卡片的空标签"
-        onclick={onCleanEmptyTags}
-      >
-        <Eraser size={12} /> 清理空标签
-      </button>
-    </div>
-
-    <div class="tags-scroll">
-      {#if tagTree.length === 0}
-        <div class="no-tags">输入 #标签 自动创建</div>
-      {:else}
-        <TagTree
-          nodes={tagTree}
-          {selectedTags}
-          {onSelectTag}
-          onTogglePin={onToggleTagPin}
-          {onRenameTag}
+      <!-- Monthly Calendar Heatmap -->
+      <div class="heatmap-box">
+        <Heatmap
+          monthStats={monthHeatmap}
+          {selectedDate}
+          {isCurrentMonth}
+          {onSelectDate}
+          {onStepMonth}
+          onResetToCurrentMonth={onResetMonth}
+          onOpenAllStats={onOpenStatsModal}
         />
+      </div>
+
+      <!-- Core Views Navigation -->
+      <nav class="nav-list">
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeView === "all" && selectedTags.length === 0 && !selectedDate}
+          onclick={() => onSelectView("all")}
+        >
+          <FileText size={15} />
+          <span>全部笔记</span>
+        </button>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeView === "pinned_starred"}
+          onclick={() => onSelectView("pinned_starred")}
+        >
+          <Star size={15} />
+          <span>置顶与星标</span>
+        </button>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeView === "daily_review"}
+          onclick={() => onSelectView("daily_review")}
+        >
+          <Sparkles size={15} />
+          <span>每日回顾</span>
+        </button>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeView === "random_walk"}
+          onclick={() => onSelectView("random_walk")}
+        >
+          <Compass size={15} />
+          <span>随机漫步</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Vertical Resize Handle for Tag Area -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="tags-resizer"
+      class:active={isResizingTags}
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="调整标签区域高度"
+      aria-valuemin={TAGS_MIN_HEIGHT}
+      aria-valuemax={maxTagsHeight}
+      aria-valuenow={effectiveTagsHeight ?? undefined}
+      tabindex="0"
+      title="上下拖动调整标签区域高度（双击恢复默认）"
+      onpointerdown={handleTagsResizeStart}
+      ondblclick={resetTagsHeight}
+      onkeydown={handleTagsResizerKeydown}
+    >
+      <span class="tags-resizer-grip"></span>
+    </div>
+
+    <!-- Scrollable Tag Tree -->
+    <div
+      class="tags-section"
+      class:custom-height={effectiveTagsHeight !== null}
+      style={effectiveTagsHeight !== null ? `height: ${effectiveTagsHeight}px` : undefined}
+      bind:this={tagsSectionEl}
+    >
+      <div class="tags-header">
+        <span>全部标签</span>
+        <div class="tags-header-actions">
+          <button
+            type="button"
+            class="tag-search-btn"
+            class:active={tagSearchOpen || hasTagQuery}
+            title={tagSearchOpen ? "关闭标签搜索" : "搜索标签"}
+            aria-label="搜索标签"
+            aria-expanded={tagSearchOpen}
+            onclick={toggleTagSearch}
+          >
+            <Search size={12} />
+          </button>
+          <button
+            type="button"
+            class="clean-tags-btn"
+            title="清理无卡片的空标签"
+            onclick={onCleanEmptyTags}
+          >
+            <Eraser size={12} /> 清理空标签
+          </button>
+        </div>
+      </div>
+
+      {#if tagSearchOpen}
+        <div class="tag-search-box">
+          <span class="tag-search-icon"><Search size={12} /></span>
+          <input
+            bind:this={tagSearchInputEl}
+            type="text"
+            class="tag-search-input"
+            bind:value={tagSearchQuery}
+            placeholder="搜索标签..."
+            aria-label="搜索标签"
+            onkeydown={handleTagSearchKeydown}
+          />
+          <button
+            type="button"
+            class="tag-search-clear"
+            title={tagSearchQuery ? "清空搜索" : "关闭搜索"}
+            aria-label={tagSearchQuery ? "清空搜索" : "关闭搜索"}
+            onclick={handleClearOrCloseTagSearch}
+          >
+            <X size={12} />
+          </button>
+        </div>
       {/if}
+
+      <div class="tags-scroll">
+        {#if tagTree.length === 0}
+          <div class="no-tags">输入 #标签 自动创建</div>
+        {:else if filteredTagTree.length === 0}
+          <div class="no-tags">未找到匹配的标签</div>
+        {:else}
+          <TagTree
+            nodes={filteredTagTree}
+            {selectedTags}
+            forceExpand={hasTagQuery}
+            {onSelectTag}
+            onTogglePin={onToggleTagPin}
+            {onRenameTag}
+          />
+        {/if}
+      </div>
     </div>
   </div>
 
@@ -269,6 +535,77 @@
     padding: 14px 12px 10px;
     user-select: none;
     overflow: hidden;
+  }
+
+  .sidebar.resizing-tags {
+    cursor: row-resize;
+  }
+
+  .sidebar-split {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .sidebar-upper {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .sidebar-upper.custom-split {
+    flex: 1 1 0;
+  }
+
+  .tags-resizer {
+    position: relative;
+    height: 12px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: row-resize;
+    touch-action: none;
+    outline: none;
+    margin: 0;
+  }
+
+  .tags-resizer::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    top: 50%;
+    height: 1px;
+    background: var(--border-light);
+    transform: translateY(-50%);
+    transition: background-color 0.14s ease;
+  }
+
+  .tags-resizer-grip {
+    position: relative;
+    z-index: 1;
+    width: 32px;
+    height: 3px;
+    border-radius: 99px;
+    background: #d5dae0;
+    transition: width 0.14s ease, background-color 0.14s ease;
+  }
+
+  .tags-resizer:hover::before,
+  .tags-resizer:focus-visible::before,
+  .tags-resizer.active::before {
+    background: rgba(48, 207, 121, 0.35);
+  }
+
+  .tags-resizer:hover .tags-resizer-grip,
+  .tags-resizer:focus-visible .tags-resizer-grip,
+  .tags-resizer.active .tags-resizer-grip {
+    width: 48px;
+    background: var(--accent);
   }
 
   .brand-row {
@@ -424,7 +761,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    margin-bottom: 12px;
+    margin-bottom: 6px;
   }
 
   .nav-item {
@@ -465,10 +802,15 @@
   }
 
   .tags-section {
-    flex: 1;
-    min-height: 0;
+    flex: 1 0 120px;
+    min-height: 110px;
     display: flex;
     flex-direction: column;
+    overflow: hidden;
+  }
+
+  .tags-section.custom-height {
+    flex: 0 0 auto;
   }
 
   .tags-header {
@@ -481,6 +823,94 @@
     font-weight: 600;
     color: var(--text-muted);
     white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .tags-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .tag-search-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+  .tag-search-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+  }
+  .tag-search-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+  }
+
+  .tag-search-box {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin: 0 4px 6px;
+    padding: 4px 6px 4px 8px;
+    background: #fff;
+    border: 1px solid var(--border-light);
+    border-radius: 7px;
+    flex-shrink: 0;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .tag-search-box:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(48, 207, 121, 0.12);
+  }
+
+  .tag-search-icon {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .tag-search-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    font-size: calc(12.5px * var(--ui-scale));
+    color: var(--text-primary);
+    line-height: 1.4;
+    padding: 0;
+  }
+  .tag-search-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .tag-search-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .tag-search-clear:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   .clean-tags-btn {
@@ -503,6 +933,7 @@
 
   .tags-scroll {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding-right: 2px;
   }

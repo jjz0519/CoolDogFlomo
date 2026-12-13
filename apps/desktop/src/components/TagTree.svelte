@@ -7,6 +7,7 @@
     nodes: TagTreeNode[];
     selectedTags: string[];
     depth?: number;
+    forceExpand?: boolean;
     onSelectTag: (path: string, multi: boolean) => void;
     onTogglePin: (path: string) => void;
     onRenameTag: (path: string) => void;
@@ -16,6 +17,7 @@
     nodes,
     selectedTags,
     depth = 0,
+    forceExpand = false,
     onSelectTag,
     onTogglePin,
     onRenameTag,
@@ -24,7 +26,7 @@
   let expanded = $state<Record<string, boolean>>({});
 
   function isExpanded(path: string): boolean {
-    return expanded[path] ?? depth < 1;
+    return forceExpand || (expanded[path] ?? depth < 1);
   }
 
   function toggleExpand(path: string, e: MouseEvent) {
@@ -109,6 +111,7 @@
         nodes={node.children}
         {selectedTags}
         depth={depth + 1}
+        {forceExpand}
         {onSelectTag}
         {onTogglePin}
         {onRenameTag}
