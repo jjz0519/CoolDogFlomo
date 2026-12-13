@@ -10,7 +10,7 @@ android {
     defaultConfig {
         applicationId = "com.cooldog.flomo"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
 
@@ -30,6 +30,7 @@ android {
                 keyAlias = System.getenv("COOLDOG_KEY_ALIAS") ?: ""
                 keyPassword = System.getenv("COOLDOG_KEY_PASSWORD") ?: ""
             } else {
+                logger.warn("COOLDOG_KEYSTORE_FILE not set; signing release APK with debug keystore (for personal/local install only).")
                 val debugCfg = signingConfigs.getByName("debug")
                 storeFile = debugCfg.storeFile
                 storePassword = debugCfg.storePassword
@@ -89,7 +90,11 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.kotlinx.coroutines.android)
-    implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
+    implementation(libs.jna) {
+        artifact {
+            type = "aar"
+        }
+    }
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)

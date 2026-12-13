@@ -33,6 +33,7 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$ToolchainBin;$env:PATH"
 $env:CC_aarch64_linux_android = $ClangCmd
 $env:AR_aarch64_linux_android = $ArExe
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $ClangCmd
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384"
 
 Write-Host "Cross-compiling core-uniffi for aarch64-linux-android using $ClangCmd..."
 $cargoArgs = @("build", "-p", "core-uniffi", "--target", "aarch64-linux-android", "--release")
@@ -73,8 +74,9 @@ if ($InstallAppLibs) {
     Write-Host "Generating UniFFI Kotlin bindings..."
     $bindgenOut = "apps\android\app\src\main\java"
     $smokeOut = "apps\android\bindings-smoke\generated"
+    $uniffiConfig = "crates\core-uniffi\uniffi.toml"
     & cargo run -p core-uniffi --features bindgen-cli --bin uniffi-bindgen -- `
-        generate --library $SoPath --language kotlin --out-dir $bindgenOut
+        generate --library $SoPath --config $uniffiConfig --language kotlin --out-dir $bindgenOut
     if ($LASTEXITCODE -ne 0) {
         throw "uniffi-bindgen failed with exit code $LASTEXITCODE"
     }

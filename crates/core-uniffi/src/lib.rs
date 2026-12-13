@@ -1,35 +1,34 @@
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use core_rs::{
-    parse_content, sanitize_image_mime, validate_safe_id, validate_server_url, Attachment,
-    CalendarStatsBundle, CoolDogStore, CoreError, CreateMemoInput, DailyReviewItem,
-    DailyReviewResult, HeatmapDay, ListMemosQuery, MemoDetail, MemoSortOrder, MemoSummary,
-    MemoViewFilter, MonthStats, OverviewStats, ReviewRule, SyncClient, SyncClientConfig,
-    SyncReport, TagTreeNode, UpdateMemoInput, YearStats,
+    parse_content, process_and_save_image, sanitize_image_mime, validate_safe_id,
+    validate_server_url, Attachment, CalendarStatsBundle, CoolDogStore, CoreError,
+    CreateMemoInput, DailyReviewItem, DailyReviewResult, HeatmapDay, ListMemosQuery, MemoDetail,
+    MemoSortOrder, MemoSummary, MemoViewFilter, MonthStats, OverviewStats, ReviewRule, SyncClient,
+    SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput, YearStats, BUCKET_TIMEZONE,
 };
 use thiserror::Error;
 use tokio::runtime::{Builder as TokioBuilder, Runtime};
 
 uniffi::setup_scaffolding!();
 
-static SHARED_RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static SHARED_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
 fn shared_runtime() -> Result<&'static Runtime, FfiError> {
-    if let Some(rt) = SHARED_RUNTIME.get() {
-        return Ok(rt);
+    let init = SHARED_RUNTIME.get_or_init(|| {
+        TokioBuilder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("cooldog-ffi-rt")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to initialize async runtime: {e}"))
+    });
+    match init {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(FfiError::Internal { msg: msg.clone() }),
     }
-    let rt = TokioBuilder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("cooldog-ffi-rt")
-        .enable_all()
-        .build()
-        .map_err(|e| FfiError::Internal {
-            msg: format!("failed to initialize async runtime: {e}"),
-        })?;
-    let _ = SHARED_RUNTIME.set(rt);
-    SHARED_RUNTIME.get().ok_or_else(|| FfiError::Internal {
-        msg: "async runtime unavailable".into(),
-    })
 }
 
 #[derive(Debug, Error, uniffi::Error)]
@@ -489,10 +488,19 @@ pub fn test_sync_connection(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncClientCacheKey {
+    server_url: String,
+    master_token: String,
+    device_name: String,
+}
+
 #[derive(uniffi::Object)]
 pub struct CoolDogClient {
     store: Mutex<CoolDogStore>,
+    attachments_dir: PathBuf,
     sync_cycle_lock: Mutex<()>,
+    cached_sync_client: Mutex<Option<(SyncClientCacheKey, SyncClient)>>,
 }
 
 #[uniffi::export]
@@ -500,9 +508,12 @@ impl CoolDogClient {
     #[uniffi::constructor]
     pub fn open(data_dir: String) -> Result<Self, FfiError> {
         let store = CoolDogStore::open(data_dir)?;
+        let attachments_dir = store.attachments_dir().to_path_buf();
         Ok(Self {
             store: Mutex::new(store),
+            attachments_dir,
             sync_cycle_lock: Mutex::new(()),
+            cached_sync_client: Mutex::new(None),
         })
     }
 
@@ -603,8 +614,27 @@ impl CoolDogClient {
     // -------------------------------------------------------------------------
 
     pub fn stage_attachment(&self, bytes: Vec<u8>) -> Result<FfiAttachment, FfiError> {
-        let guard = self.lock_store()?;
-        Ok(guard.stage_attachment(&bytes)?.into())
+        // Decode, apply EXIF orientation, resize, and encode outside the SQLite mutex
+        // so concurrent UI queries are never blocked by heavy image processing.
+        let processed = process_and_save_image(&self.attachments_dir, &bytes, BUCKET_TIMEZONE)?;
+        let main_path = processed.local_path.clone();
+        let thumb_path = processed.local_thumb_path.clone();
+        let guard = match self.lock_store() {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = fs::remove_file(&main_path);
+                let _ = fs::remove_file(&thumb_path);
+                return Err(e);
+            }
+        };
+        match guard.record_staged_attachment(processed) {
+            Ok(att) => Ok(att.into()),
+            Err(e) => {
+                let _ = fs::remove_file(&main_path);
+                let _ = fs::remove_file(&thumb_path);
+                Err(e.into())
+            }
+        }
     }
 
     pub fn cancel_staged_attachment(&self, id: String) -> Result<(), FfiError> {
@@ -676,11 +706,8 @@ impl CoolDogClient {
                 server_url.filter(|s| !s.trim().is_empty()),
                 master_token.filter(|s| !s.trim().is_empty()),
             ) {
-                if let Ok(client) = SyncClient::new(SyncClientConfig {
-                    server_url: url,
-                    master_token: token,
-                    device_name: device_name.unwrap_or_else(|| "Android".to_string()),
-                }) {
+                let dev = device_name.unwrap_or_else(|| "Android".to_string());
+                if let Ok(client) = self.get_or_create_sync_client(url, token, dev) {
                     if let Ok(rt) = shared_runtime() {
                         if let Ok((mime, bytes)) = rt.block_on(client.ensure_attachment_bytes(
                             &self.store,
@@ -831,11 +858,7 @@ impl CoolDogClient {
         pull_only: bool,
     ) -> Result<FfiSyncReport, FfiError> {
         let _sync_guard = self.lock_sync_cycle()?;
-        let client = SyncClient::new(SyncClientConfig {
-            server_url,
-            master_token,
-            device_name,
-        })?;
+        let client = self.get_or_create_sync_client(server_url, master_token, device_name)?;
         let rt = shared_runtime()?;
         let report = if pull_only {
             rt.block_on(client.pull_only(&self.store))?
@@ -857,6 +880,35 @@ impl CoolDogClient {
         self.sync_cycle_lock.lock().map_err(|_| FfiError::Internal {
             msg: "sync lock poisoned".into(),
         })
+    }
+
+    fn get_or_create_sync_client(
+        &self,
+        server_url: String,
+        master_token: String,
+        device_name: String,
+    ) -> Result<SyncClient, FfiError> {
+        let key = SyncClientCacheKey {
+            server_url: server_url.trim().to_string(),
+            master_token: master_token.trim().to_string(),
+            device_name: device_name.trim().to_string(),
+        };
+        if let Ok(guard) = self.cached_sync_client.lock() {
+            if let Some((cached_key, cached_client)) = guard.as_ref() {
+                if *cached_key == key {
+                    return Ok(cached_client.clone());
+                }
+            }
+        }
+        let client = SyncClient::new(SyncClientConfig {
+            server_url: key.server_url.clone(),
+            master_token: key.master_token.clone(),
+            device_name: key.device_name.clone(),
+        })?;
+        if let Ok(mut guard) = self.cached_sync_client.lock() {
+            *guard = Some((key, client.clone()));
+        }
+        Ok(client)
     }
 }
 

@@ -1,11 +1,16 @@
 package com.cooldog.flomo
 
 import com.cooldog.flomo.ui.components.MdBlock
+import com.cooldog.flomo.ui.components.buildMemoInlineText
+import com.cooldog.flomo.ui.components.formatCompactChars
 import com.cooldog.flomo.ui.components.isSafeExternalUrl
 import com.cooldog.flomo.ui.components.normalizeParsedTag
 import com.cooldog.flomo.ui.components.parseMarkdownBlocks
+import com.cooldog.flomo.ui.components.parseValidatedIsoDate
+import com.cooldog.flomo.ui.components.stripTrailingBareUrlPunctuation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -81,5 +86,60 @@ class MarkdownParserTest {
         assertTrue(isSafeExternalUrl("http://localhost:8080"))
         assertFalse(isSafeExternalUrl("javascript:alert(1)"))
         assertFalse(isSafeExternalUrl("file:///etc/passwd"))
+    }
+
+    @Test
+    fun bareUrlDoesNotSwallowAdjacentChineseAndKeepsBalancedParens() {
+        val annotated = buildMemoInlineText(
+            text = "看这个https://en.wikipedia.org/wiki/Kotlin_(programming_language)很有用",
+            references = emptyMap(),
+            highlightKeyword = "",
+            onTagClick = {},
+            onMemoRefClick = {},
+            onUrlClick = {},
+        )
+        val links = annotated.getLinkAnnotations(0, annotated.length)
+        assertEquals(1, links.size)
+        val urlSlice = annotated.text.substring(links[0].start, links[0].end)
+        assertEquals("https://en.wikipedia.org/wiki/Kotlin_(programming_language)", urlSlice)
+        assertTrue(annotated.text.endsWith("很有用"))
+
+        val (cleaned, trailing) = stripTrailingBareUrlPunctuation("https://example.com/a).")
+        assertEquals("https://example.com/a", cleaned)
+        assertEquals(").", trailing)
+    }
+
+    @Test
+    fun searchHighlightHandlesUnicodeCaseLengthExpansionWithoutCrash() {
+        // Turkish capital I with dot (\u0130) expands to 2 chars when lowercased in some locales.
+        val text = "prefix \u0130stanbul and Kotlin suffix"
+        val annotated = buildMemoInlineText(
+            text = text,
+            references = emptyMap(),
+            highlightKeyword = "kotlin",
+            onTagClick = {},
+            onMemoRefClick = {},
+            onUrlClick = {},
+        )
+        assertEquals(text, annotated.text)
+        assertTrue(annotated.spanStyles.isNotEmpty())
+    }
+
+    @Test
+    fun validatesIsoDatesProperly() {
+        assertEquals(null to null, parseValidatedIsoDate(""))
+        assertEquals("2026-04-05" to null, parseValidatedIsoDate("2026-04-05"))
+        val (badFmtVal, badFmtErr) = parseValidatedIsoDate("2026-4-5")
+        assertNull(badFmtVal)
+        assertNotNull(badFmtErr)
+        val (badCalVal, badCalErr) = parseValidatedIsoDate("2026-02-31")
+        assertNull(badCalVal)
+        assertNotNull(badCalErr)
+    }
+
+    @Test
+    fun formatsCompactCharsWithUsDecimalSeparator() {
+        assertEquals("9999", formatCompactChars(9999uL))
+        assertEquals("1.2w", formatCompactChars(12345uL))
     }
 }

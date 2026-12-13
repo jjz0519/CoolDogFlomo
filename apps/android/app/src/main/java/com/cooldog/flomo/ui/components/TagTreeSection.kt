@@ -15,10 +15,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
-import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PushPin
@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -260,6 +261,7 @@ private fun TagTreeNodeList(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
         nodes.forEach { node ->
+            key(node.fullPath) {
             val isSelected = node.fullPath in selectedTags
             val hasChildren = node.children.isNotEmpty()
             val isExpanded = forceExpand || (expandedMap[node.fullPath] ?: (depth == 0))
@@ -288,7 +290,7 @@ private fun TagTreeNodeList(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = if (isExpanded) Icons.Outlined.ExpandMore else Icons.Outlined.ExpandLess,
+                            imageVector = if (isExpanded) Icons.Outlined.ExpandMore else Icons.Outlined.ChevronRight,
                             contentDescription = null,
                             tint = if (isSelected) Color.White else FlomoColors.TextMuted,
                             modifier = Modifier.size(15.dp),
@@ -392,6 +394,7 @@ private fun TagTreeNodeList(
                     onTogglePinTag = onTogglePinTag,
                     onStartRename = onStartRename,
                 )
+            }
             }
         }
     }

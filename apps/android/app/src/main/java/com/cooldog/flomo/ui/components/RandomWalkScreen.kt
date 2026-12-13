@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.theme.FlomoColors
 import com.cooldog.flomo.util.TimeFormat
+import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiAttachment
 import uniffi.core_uniffi.FfiMemoDetail
 
@@ -68,7 +70,7 @@ fun RandomWalkScreen(
     onNextHop: () -> Unit,
     onFinish: (Boolean) -> Unit,
     onRestart: () -> Unit,
-    onSavePostcard: (String) -> Unit,
+    onSavePostcard: suspend (String) -> Result<Unit>,
     onEdit: (FfiMemoDetail) -> Unit,
     onAnnotate: (FfiMemoDetail) -> Unit,
     onTogglePin: (String) -> Unit,
@@ -80,7 +82,9 @@ fun RandomWalkScreen(
     onOpenLightbox: (List<FfiAttachment>, Int) -> Unit,
     onToast: (String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var reflection by remember { mutableStateOf("") }
+    var savingPostcard by remember { mutableStateOf(false) }
     val currentMemo = trail.lastOrNull()
     val uniqueTagsCount = remember(trail) { trail.flatMap { it.tags }.toSet().size }
 
@@ -347,10 +351,18 @@ fun RandomWalkScreen(
                                 Spacer(Modifier.width(8.dp))
                                 Button(
                                     onClick = {
+                                        if (savingPostcard) return@Button
+                                        savingPostcard = true
                                         val text = reflection
-                                        reflection = ""
-                                        onSavePostcard(text)
+                                        scope.launch {
+                                            val res = onSavePostcard(text)
+                                            if (res.isSuccess) {
+                                                reflection = ""
+                                            }
+                                            savingPostcard = false
+                                        }
                                     },
+                                    enabled = !savingPostcard,
                                     colors = ButtonDefaults.buttonColors(containerColor = FlomoColors.Accent),
                                     shape = RoundedCornerShape(8.dp),
                                 ) {

@@ -243,8 +243,8 @@ fun DrawerContent(
 private fun StatCell(
     number: String,
     label: String,
-    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
 ) {
     Column(
         modifier = modifier

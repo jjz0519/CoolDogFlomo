@@ -1,5 +1,6 @@
 package com.cooldog.flomo.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,6 +23,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -40,64 +43,90 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.cooldog.flomo.ui.theme.FlomoColors
 import uniffi.core_uniffi.FfiCalendarStatsBundle
+import java.time.LocalDate
+import java.util.Locale
 
 @Composable
 fun CalendarStatsSheet(
     bundle: FfiCalendarStatsBundle?,
+    isLoading: Boolean,
+    errorMessage: String?,
     selectedDate: String?,
     onSelectDate: (String) -> Unit,
+    onRetry: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val years = bundle?.years.orEmpty()
+    val fallbackYear = remember { LocalDate.now().year }
     var activeYear by remember(bundle) {
-        mutableIntStateOf(bundle?.currentYear ?: years.firstOrNull()?.year ?: 2026)
+        mutableIntStateOf(bundle?.currentYear ?: years.firstOrNull()?.year ?: fallbackYear)
     }
     val yearStats = years.find { it.year == activeYear } ?: years.firstOrNull()
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
+    BackHandler(onBack = onDismiss)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(FlomoColors.BgCanvas)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(FlomoColors.BgCanvas)
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-        ) {
-            // Top bar
-            Surface(color = FlomoColors.BgCard, shadowElevation = 1.dp) {
-                Row(
+        // Top bar
+        Surface(color = FlomoColors.BgCard, shadowElevation = 1.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "全部月份与年度统计",
+                    fontSize = 16.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = FlomoColors.TextPrimary,
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Outlined.Close, contentDescription = "关闭")
+                }
+            }
+        }
+
+        when {
+            bundle == null && isLoading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = FlomoColors.Accent)
+                }
+            }
+
+            bundle == null && errorMessage != null -> {
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        text = "全部月份与年度统计",
-                        fontSize = 16.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = FlomoColors.TextPrimary,
+                        text = "加载日历统计失败：$errorMessage",
+                        fontSize = 13.5.sp,
+                        color = FlomoColors.Danger,
                     )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Outlined.Close, contentDescription = "关闭")
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = onRetry,
+                        colors = ButtonDefaults.buttonColors(containerColor = FlomoColors.Accent),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text("重新加载", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
 
-            if (bundle == null) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = FlomoColors.Accent)
-                }
-            } else {
+            bundle != null -> {
                 // Year chips
                 Row(
                     modifier = Modifier
@@ -184,13 +213,13 @@ fun CalendarStatsSheet(
                                         monthStats = m,
                                         selectedDate = selectedDate,
                                         isCurrentMonth = m.year == bundle.currentYear && m.month == bundle.currentMonth,
-                                        showNavigation = false,
                                         onSelectDate = { d ->
                                             if (d != null) {
                                                 onSelectDate(d)
                                                 onDismiss()
                                             }
                                         },
+                                        showNavigation = false,
                                     )
                                 }
                             }
@@ -210,7 +239,7 @@ private fun YearMetric(value: String, label: String) {
     }
 }
 
-private fun formatCompactChars(chars: ULong): String {
+internal fun formatCompactChars(chars: ULong): String {
     val n = chars.toLong()
-    return if (n >= 10_000L) String.format("%.1fw", n / 10_000.0) else n.toString()
+    return if (n >= 10_000L) String.format(Locale.US, "%.1fw", n / 10_000.0) else n.toString()
 }

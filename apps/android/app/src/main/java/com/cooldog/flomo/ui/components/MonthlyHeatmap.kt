@@ -47,12 +47,12 @@ fun MonthlyHeatmap(
     monthStats: FfiMonthStats?,
     selectedDate: String?,
     isCurrentMonth: Boolean,
-    showNavigation: Boolean = true,
     onSelectDate: (String?) -> Unit,
+    modifier: Modifier = Modifier,
+    showNavigation: Boolean = true,
     onStepMonth: ((Int) -> Unit)? = null,
     onResetToCurrentMonth: (() -> Unit)? = null,
     onOpenAllStats: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
 ) {
     val cells: List<HeatmapCell?> = remember(monthStats) {
         if (monthStats == null || monthStats.days.isEmpty()) {

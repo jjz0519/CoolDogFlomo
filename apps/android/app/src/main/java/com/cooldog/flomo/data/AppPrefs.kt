@@ -2,6 +2,7 @@ package com.cooldog.flomo.data
 
 import android.content.Context
 import android.os.Build
+import androidx.core.content.edit
 
 data class SyncSettingsConfig(
     val enabled: Boolean,
@@ -18,11 +19,11 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
 
     var syncEnabled: Boolean
         get() = prefs.getBoolean(KEY_SYNC_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_SYNC_ENABLED, value).apply()
+        set(value) = prefs.edit { putBoolean(KEY_SYNC_ENABLED, value) }
 
     var serverUrl: String
         get() = prefs.getString(KEY_SERVER_URL, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_SERVER_URL, value.trim().trimEnd('/')).apply()
+        set(value) = prefs.edit { putString(KEY_SERVER_URL, value.trim().trimEnd('/')) }
 
     var deviceName: String
         get() {
@@ -30,20 +31,25 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
             if (!saved.isNullOrBlank()) return saved
             return defaultDeviceName()
         }
-        set(value) = prefs.edit().putString(KEY_DEVICE_NAME, value.trim()).apply()
+        set(value) = prefs.edit { putString(KEY_DEVICE_NAME, value.trim()) }
 
     var launchToCapture: Boolean
         get() = prefs.getBoolean(KEY_LAUNCH_TO_CAPTURE, false)
-        set(value) = prefs.edit().putBoolean(KEY_LAUNCH_TO_CAPTURE, value).apply()
+        set(value) = prefs.edit { putBoolean(KEY_LAUNCH_TO_CAPTURE, value) }
 
     /** Font size multiplier for memo card body: 0.9f, 1.0f, 1.1f, 1.2f */
     var memoFontScale: Float
         get() = prefs.getFloat(KEY_MEMO_FONT_SCALE, 1.0f).coerceIn(0.85f, 1.35f)
-        set(value) = prefs.edit().putFloat(KEY_MEMO_FONT_SCALE, value.coerceIn(0.85f, 1.35f)).apply()
+        set(value) = prefs.edit { putFloat(KEY_MEMO_FONT_SCALE, value.coerceIn(0.85f, 1.35f)) }
 
     var lastSyncAt: String?
         get() = prefs.getString(KEY_LAST_SYNC_AT, null)
-        set(value) = prefs.edit().putString(KEY_LAST_SYNC_AT, value).apply()
+        set(value) = prefs.edit { putString(KEY_LAST_SYNC_AT, value) }
+
+    /** Persisted draft for new quick-capture memos so accidental dismiss never loses text. */
+    var captureDraft: String
+        get() = prefs.getString(KEY_CAPTURE_DRAFT, "") ?: ""
+        set(value) = prefs.edit { putString(KEY_CAPTURE_DRAFT, value) }
 
     fun getSyncConfig(): SyncSettingsConfig = SyncSettingsConfig(
         enabled = syncEnabled,
@@ -69,6 +75,7 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
         private const val KEY_LAUNCH_TO_CAPTURE = "launch_to_capture"
         private const val KEY_MEMO_FONT_SCALE = "memo_font_scale"
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
+        private const val KEY_CAPTURE_DRAFT = "capture_draft"
 
         fun defaultDeviceName(): String {
             val model = Build.MODEL?.trim().orEmpty()

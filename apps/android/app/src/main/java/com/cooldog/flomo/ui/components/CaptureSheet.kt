@@ -2,6 +2,7 @@ package com.cooldog.flomo.ui.components
 
 import android.content.Context
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -9,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +48,7 @@ import androidx.compose.material.icons.outlined.StrikethroughS
 import androidx.compose.material.icons.outlined.SubdirectoryArrowRight
 import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material.icons.outlined.Tag
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -54,13 +57,16 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,7 +85,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.state.CaptureTarget
@@ -91,6 +96,7 @@ import uniffi.core_uniffi.FfiAttachment
 import uniffi.core_uniffi.FfiListMemosQuery
 import uniffi.core_uniffi.FfiMemoDetail
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TABLE_TEMPLATE =
     "\n| 列1 | 列2 | 列3 |\n| --- | --- | --- |\n|  |  |  |\n"
@@ -123,6 +129,8 @@ private fun findActiveTagPrefix(text: String, cursor: Int): Pair<Int, String>? {
 fun CaptureSheet(
     target: CaptureTarget,
     repository: CoolDogRepository,
+    initialDraft: String,
+    onSaveDraft: (String) -> Unit,
     onStageFromUri: suspend (Uri) -> Result<FfiAttachment>,
     onStageFromFile: suspend (File) -> Result<FfiAttachment>,
     onCancelStaged: (String) -> Unit,
@@ -134,10 +142,14 @@ fun CaptureSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
+    val isPlainNewCapture = target.editingMemo == null && target.annotationParent == null
+    val isDisposed = remember { AtomicBoolean(false) }
 
     val initialText = remember(target) {
         when {
             target.editingMemo != null -> target.editingMemo.content
+            target.annotationParent != null -> ""
+            initialDraft.isNotBlank() -> initialDraft
             !target.initialTagPrefix.isNullOrBlank() -> "#${target.initialTagPrefix} "
             else -> ""
         }
@@ -164,12 +176,56 @@ fun CaptureSheet(
     var saving by remember { mutableStateOf(false) }
     var tagSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var showRefPicker by remember { mutableStateOf(false) }
-    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var confirmDiscard by remember { mutableStateOf(false) }
+    var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    fun dismissAndCleanup() {
+    // Persist draft automatically for plain new capture so text is never lost accidentally.
+    LaunchedEffect(textField.text, isPlainNewCapture) {
+        if (isPlainNewCapture) {
+            delay(200)
+            onSaveDraft(textField.text)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            isDisposed.set(true)
+        }
+    }
+
+    fun cleanupAndClose(clearDraft: Boolean = false) {
+        isDisposed.set(true)
         newlyStaged.forEach { onCancelStaged(it.id) }
         newlyStaged.clear()
+        if (clearDraft && isPlainNewCapture) {
+            onSaveDraft("")
+        }
         onDismiss()
+    }
+
+    fun requestDismiss() {
+        val hasDirtyChanges = when {
+            target.editingMemo != null ->
+                textField.text != target.editingMemo.content ||
+                    newlyStaged.isNotEmpty() ||
+                    removedExistingIds.isNotEmpty()
+            target.annotationParent != null ->
+                textField.text.isNotBlank() || newlyStaged.isNotEmpty()
+            else -> newlyStaged.isNotEmpty()
+        }
+        if (hasDirtyChanges) {
+            confirmDiscard = true
+        } else {
+            if (isPlainNewCapture && textField.text.isNotBlank()) {
+                onSaveDraft(textField.text)
+                onToast("草稿已暂存")
+            }
+            cleanupAndClose(clearDraft = false)
+        }
+    }
+
+    BackHandler(enabled = !showRefPicker && !confirmDiscard) {
+        requestDismiss()
     }
 
     // Photo Picker launcher (gallery)
@@ -182,11 +238,17 @@ fun CaptureSheet(
             var failed = 0
             for (uri in uris) {
                 onStageFromUri(uri)
-                    .onSuccess { att -> newlyStaged.add(att) }
+                    .onSuccess { att ->
+                        if (isDisposed.get()) {
+                            onCancelStaged(att.id)
+                        } else {
+                            newlyStaged.add(att)
+                        }
+                    }
                     .onFailure { failed++ }
             }
             stagingImage = false
-            if (failed > 0) onToast("$failed 张图片处理失败")
+            if (failed > 0 && !isDisposed.get()) onToast("$failed 张图片处理失败")
         }
     }
 
@@ -194,14 +256,23 @@ fun CaptureSheet(
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture(),
     ) { success ->
-        val file = pendingCameraFile
-        pendingCameraFile = null
+        val path = pendingCameraPath
+        pendingCameraPath = null
+        val file = path?.let { File(it) }
         if (success && file != null && file.exists()) {
             scope.launch {
                 stagingImage = true
                 onStageFromFile(file)
-                    .onSuccess { att -> newlyStaged.add(att) }
-                    .onFailure { err -> onToast("拍照处理失败：${err.message}") }
+                    .onSuccess { att ->
+                        if (isDisposed.get()) {
+                            onCancelStaged(att.id)
+                        } else {
+                            newlyStaged.add(att)
+                        }
+                    }
+                    .onFailure { err ->
+                        if (!isDisposed.get()) onToast("拍照处理失败：${err.message}")
+                    }
                 runCatching { file.delete() }
                 stagingImage = false
             }
@@ -218,7 +289,7 @@ fun CaptureSheet(
                 "${context.packageName}.fileprovider",
                 file,
             )
-            pendingCameraFile = file
+            pendingCameraPath = file.absolutePath
             cameraLauncher.launch(uri)
         }.onFailure { err ->
             onToast("无法启动相机：${err.message}")
@@ -319,6 +390,7 @@ fun CaptureSheet(
             }
             saving = false
             res.onSuccess {
+                isDisposed.set(true)
                 newlyStaged.clear()
                 onDismiss()
             }.onFailure { err ->
@@ -327,289 +399,295 @@ fun CaptureSheet(
         }
     }
 
-    Dialog(
-        onDismissRequest = { dismissAndCleanup() },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
+    // Sibling scrim + sheet inside the main Window: clicks inside the sheet never leak to the scrim,
+    // and global SnackbarHost remains visible above the overlay.
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.BottomCenter,
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.35f))
-                .clickable(onClick = { dismissAndCleanup() })
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { requestDismiss() },
+                ),
+        )
+
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
                 .imePadding()
-                .navigationBarsPadding(),
-            contentAlignment = Alignment.BottomCenter,
+                .navigationBarsPadding()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+            color = FlomoColors.BgCard,
+            shadowElevation = 8.dp,
         ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = false, onClick = {}),
-                shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
-                color = FlomoColors.BgCard,
-                shadowElevation = 8.dp,
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    // Header bar (when editing or annotating, or subtle drag handle)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Header bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    val headerText = when {
+                        target.editingMemo != null -> "编辑卡片"
+                        target.annotationParent != null -> "添加批注"
+                        else -> "快速记录"
+                    }
+                    Text(
+                        text = headerText,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = FlomoColors.TextSecondary,
+                    )
+                    IconButton(
+                        onClick = { requestDismiss() },
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = "关闭",
+                            tint = FlomoColors.TextMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                // Parent memo preview banner when annotating
+                if (target.annotationParent != null) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FlomoColors.AccentSoft)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        val headerText = when {
-                            target.editingMemo != null -> "编辑卡片"
-                            target.annotationParent != null -> "添加批注"
-                            else -> "快速记录"
-                        }
-                        Text(
-                            text = headerText,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = FlomoColors.TextSecondary,
+                        Icon(
+                            Icons.Outlined.SubdirectoryArrowRight,
+                            contentDescription = null,
+                            tint = FlomoColors.AccentDeep,
+                            modifier = Modifier.size(14.dp),
                         )
-                        IconButton(
-                            onClick = { dismissAndCleanup() },
-                            modifier = Modifier.size(30.dp),
-                        ) {
-                            Icon(
-                                Icons.Outlined.Close,
-                                contentDescription = "关闭",
-                                tint = FlomoColors.TextMuted,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = target.annotationParent.content.replace("\n", " "),
+                            fontSize = 12.sp,
+                            color = FlomoColors.AccentDeep,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
+                }
 
-                    // Parent memo preview banner when annotating
-                    if (target.annotationParent != null) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 4.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(FlomoColors.AccentSoft)
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Outlined.SubdirectoryArrowRight,
-                                contentDescription = null,
-                                tint = FlomoColors.AccentDeep,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = target.annotationParent.content.replace("\n", " "),
-                                fontSize = 12.sp,
-                                color = FlomoColors.AccentDeep,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    // Plain-text Markdown input box (per DESIGN.md Section 2.8 & 3.2.3)
-                    Box(
+                // Plain-text Markdown input box
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 124.dp, max = 260.dp)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    BasicTextField(
+                        value = textField,
+                        onValueChange = { textField = it },
+                        textStyle = TextStyle(
+                            fontSize = 15.5.sp,
+                            lineHeight = 24.sp,
+                            color = FlomoColors.TextPrimary,
+                        ),
+                        cursorBrush = SolidColor(FlomoColors.Accent),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 124.dp, max = 260.dp)
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                            .heightIn(min = 108.dp)
+                            .focusRequester(focusRequester),
+                        decorationBox = { inner ->
+                            if (textField.text.isEmpty()) {
+                                Text(
+                                    text = if (target.annotationParent != null) {
+                                        "基于当下视角写下你的新思考..."
+                                    } else {
+                                        "现在的想法是...（支持 #标签 与 Markdown）"
+                                    },
+                                    fontSize = 15.5.sp,
+                                    lineHeight = 24.sp,
+                                    color = FlomoColors.TextMuted,
+                                )
+                            }
+                            inner()
+                        },
+                    )
+                }
+
+                // Staged image thumbnails strip
+                if (allAttachments.isNotEmpty() || stagingImage) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        BasicTextField(
-                            value = textField,
-                            onValueChange = { textField = it },
-                            textStyle = TextStyle(
-                                fontSize = 15.5.sp,
-                                lineHeight = 24.sp,
-                                color = FlomoColors.TextPrimary,
-                            ),
-                            cursorBrush = SolidColor(FlomoColors.Accent),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 108.dp)
-                                .focusRequester(focusRequester),
-                            decorationBox = { inner ->
-                                if (textField.text.isEmpty()) {
-                                    Text(
-                                        text = if (target.annotationParent != null) {
-                                            "基于当下视角写下你的新思考..."
-                                        } else {
-                                            "现在的想法是...（支持 #标签 与 Markdown）"
-                                        },
-                                        fontSize = 15.5.sp,
-                                        lineHeight = 24.sp,
-                                        color = FlomoColors.TextMuted,
-                                    )
-                                }
-                                inner()
-                            },
-                        )
-                    }
-
-                    // Staged image thumbnails strip
-                    if (allAttachments.isNotEmpty() || stagingImage) {
-                        LazyRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            items(allAttachments, key = { it.id }) { att ->
-                                Box(modifier = Modifier.size(64.dp)) {
-                                    AttachmentThumbTile(
-                                        attachment = att,
-                                        repository = repository,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .clip(RoundedCornerShape(8.dp)),
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(3.dp)
-                                            .size(18.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.Black.copy(alpha = 0.6f))
-                                            .clickable {
-                                                if (newlyStaged.any { it.id == att.id }) {
-                                                    newlyStaged.removeAll { it.id == att.id }
-                                                    onCancelStaged(att.id)
-                                                } else {
-                                                    existingAttachments.removeAll { it.id == att.id }
-                                                    removedExistingIds.add(att.id)
-                                                }
-                                            },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            Icons.Outlined.Close,
-                                            contentDescription = "移除图片",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(12.dp),
-                                        )
-                                    }
-                                }
-                            }
-                            if (stagingImage) {
-                                item {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(64.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(FlomoColors.BgSubtle),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(22.dp),
-                                            color = FlomoColors.Accent,
-                                            strokeWidth = 2.dp,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Live #tag autocomplete strip docked above toolbar
-                    if (tagSuggestions.isNotEmpty()) {
-                        HorizontalDivider(color = FlomoColors.BorderLight)
-                        LazyRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Color(0xFFFAFBFC))
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            items(tagSuggestions) { tagPath ->
+                        items(allAttachments, key = { it.id }) { att ->
+                            Box(modifier = Modifier.size(64.dp)) {
+                                AttachmentThumbTile(
+                                    attachment = att,
+                                    repository = repository,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(8.dp)),
+                                )
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(FlomoColors.AccentSoft)
-                                        .clickable { completeTagSuggestion(tagPath) }
-                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                        .align(Alignment.TopEnd)
+                                        .padding(3.dp)
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.6f))
+                                        .clickable {
+                                            if (newlyStaged.any { it.id == att.id }) {
+                                                newlyStaged.removeAll { it.id == att.id }
+                                                onCancelStaged(att.id)
+                                            } else {
+                                                existingAttachments.removeAll { it.id == att.id }
+                                                removedExistingIds.add(att.id)
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(
-                                        text = "#$tagPath",
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = FlomoColors.AccentDeep,
+                                    Icon(
+                                        Icons.Outlined.Close,
+                                        contentDescription = "移除图片",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (stagingImage) {
+                            item {
+                                Box(
+                                    modifier = Modifier
+                                        .size(64.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(FlomoColors.BgSubtle),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        color = FlomoColors.Accent,
+                                        strokeWidth = 2.dp,
                                     )
                                 }
                             }
                         }
                     }
+                }
 
+                // Live #tag autocomplete strip docked above toolbar
+                if (tagSuggestions.isNotEmpty()) {
                     HorizontalDivider(color = FlomoColors.BorderLight)
-
-                    // Single-row scrollable Markdown & Media Toolbar + Emerald Send Button
-                    Row(
+                    LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .background(Color(0xFFFAFBFC))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            ToolbarIconBtn(Icons.Outlined.Tag, "标签") { insertAtCursor("#") }
-                            ToolbarIconBtn(Icons.Outlined.CameraAlt, "拍照") { launchCamera() }
-                            ToolbarIconBtn(Icons.Outlined.PhotoLibrary, "相册选图") {
-                                galleryLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        items(tagSuggestions) { tagPath ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(FlomoColors.AccentSoft)
+                                    .clickable { completeTagSuggestion(tagPath) }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                            ) {
+                                Text(
+                                    text = "#$tagPath",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = FlomoColors.AccentDeep,
                                 )
-                            }
-                            ToolbarIconBtn(Icons.Outlined.FormatBold, "加粗") { wrapSelection("**") }
-                            ToolbarIconBtn(Icons.Outlined.FormatItalic, "斜体") { wrapSelection("*") }
-                            ToolbarIconBtn(Icons.Outlined.Highlight, "高亮") { wrapSelection("==") }
-                            ToolbarIconBtn(Icons.Outlined.StrikethroughS, "删除线") { wrapSelection("~~") }
-                            ToolbarIconBtn(Icons.AutoMirrored.Filled.FormatListBulleted, "无序列表") {
-                                insertLinePrefix("- ")
-                            }
-                            ToolbarIconBtn(Icons.Outlined.FormatListNumbered, "有序列表") {
-                                insertLinePrefix("1. ")
-                            }
-                            ToolbarIconBtn(Icons.Outlined.TableChart, "插入表格模板") {
-                                insertAtCursor(TABLE_TEMPLATE)
-                            }
-                            ToolbarIconBtn(Icons.Outlined.AlternateEmail, "引用历史卡片") {
-                                showRefPicker = true
                             }
                         }
+                    }
+                }
 
-                        Spacer(Modifier.width(8.dp))
+                HorizontalDivider(color = FlomoColors.BorderLight)
 
-                        // Iconic Flomo Emerald Send Button
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (canSend) FlomoColors.Accent else FlomoColors.BgHover)
-                                .clickable(enabled = canSend) { handleSend() }
-                                .padding(horizontal = 16.dp, vertical = 9.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (saving) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "发送",
-                                    tint = if (canSend) Color.White else FlomoColors.TextMuted,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
+                // Single-row scrollable Markdown & Media Toolbar + Emerald Send Button
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        ToolbarIconBtn(Icons.Outlined.Tag, "标签") { insertAtCursor("#") }
+                        ToolbarIconBtn(Icons.Outlined.CameraAlt, "拍照") { launchCamera() }
+                        ToolbarIconBtn(Icons.Outlined.PhotoLibrary, "相册选图") {
+                            galleryLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }
+                        ToolbarIconBtn(Icons.Outlined.FormatBold, "加粗") { wrapSelection("**") }
+                        ToolbarIconBtn(Icons.Outlined.FormatItalic, "斜体") { wrapSelection("*") }
+                        ToolbarIconBtn(Icons.Outlined.Highlight, "高亮") { wrapSelection("==") }
+                        ToolbarIconBtn(Icons.Outlined.StrikethroughS, "删除线") { wrapSelection("~~") }
+                        ToolbarIconBtn(Icons.AutoMirrored.Filled.FormatListBulleted, "无序列表") {
+                            insertLinePrefix("- ")
+                        }
+                        ToolbarIconBtn(Icons.Outlined.FormatListNumbered, "有序列表") {
+                            insertLinePrefix("1. ")
+                        }
+                        ToolbarIconBtn(Icons.Outlined.TableChart, "插入表格模板") {
+                            insertAtCursor(TABLE_TEMPLATE)
+                        }
+                        ToolbarIconBtn(Icons.Outlined.AlternateEmail, "引用历史卡片") {
+                            showRefPicker = true
+                        }
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    // Iconic Flomo Emerald Send Button
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (canSend) FlomoColors.Accent else FlomoColors.BgHover)
+                            .clickable(enabled = canSend) { handleSend() }
+                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (saving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "发送",
+                                tint = if (canSend) Color.White else FlomoColors.TextMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
                     }
                 }
@@ -626,6 +704,36 @@ fun CaptureSheet(
                 insertAtCursor("@memo:$memoId ")
             },
             onDismiss = { showRefPicker = false },
+        )
+    }
+
+    if (confirmDiscard) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscard = false },
+            containerColor = FlomoColors.BgCard,
+            title = { Text("放弃未保存的内容？") },
+            text = {
+                Text(
+                    if (newlyStaged.isNotEmpty()) {
+                        "关闭后将放弃本次编辑及已选择的 ${newlyStaged.size} 张图片附件。"
+                    } else {
+                        "关闭后将放弃本次未保存的修改。"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDiscard = false
+                        cleanupAndClose(clearDraft = false)
+                    },
+                ) {
+                    Text("放弃并关闭", color = FlomoColors.Danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDiscard = false }) { Text("继续编辑") }
+            },
         )
     }
 }

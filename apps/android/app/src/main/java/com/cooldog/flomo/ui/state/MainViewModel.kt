@@ -7,6 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.cooldog.flomo.CoolDogApp
 import com.cooldog.flomo.data.SyncSettingsConfig
 import com.cooldog.flomo.data.SyncUiStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -51,6 +55,8 @@ data class MainUiState(
     val sortOrder: String = "created_desc",
     val searchQuery: String = "",
     val memos: List<FfiMemoDetail> = emptyList(),
+    val hasMoreMemos: Boolean = false,
+    val isLoadingMore: Boolean = false,
     val focusedMemoId: String? = null,
     val stats: FfiOverviewStats = FfiOverviewStats(0u, 0u, 0u, 0u),
     val monthHeatmap: FfiMonthStats? = null,
@@ -66,12 +72,15 @@ data class MainUiState(
     val walkExhausted: Boolean = false,
     val walkLoading: Boolean = false,
     val calendarStats: FfiCalendarStatsBundle? = null,
+    val calendarStatsLoading: Boolean = false,
+    val calendarStatsError: String? = null,
     val syncStatus: SyncUiStatus = SyncUiStatus(),
     val syncConfig: SyncSettingsConfig = SyncSettingsConfig(false, "", "Android", false),
     val memoFontScale: Float = 1.0f,
     val launchToCapture: Boolean = false,
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
+    val dataRevision: Long = 0L,
 ) {
     val isCurrentMonth: Boolean
         get() = viewingYear == null ||
@@ -92,6 +101,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val repository = app.repository
     val prefs = app.prefs
     val syncCoordinator = app.syncCoordinator
+
+    private var refreshJob: Job? = null
+    private var loadMoreJob: Job? = null
+    private var heatmapNavJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -114,6 +127,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             syncCoordinator.remoteChanges.collect {
+                bumpDataRevision()
                 refreshAll()
             }
         }
@@ -124,51 +138,117 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastEvents.tryEmit(message)
     }
 
+    private fun bumpDataRevision() {
+        _uiState.update { it.copy(dataRevision = it.dataRevision + 1L) }
+    }
+
+    fun loadCaptureDraft(): String = prefs.captureDraft
+
+    fun saveCaptureDraft(text: String) {
+        prefs.captureDraft = text
+    }
+
+    fun clearCaptureDraft() {
+        prefs.captureDraft = ""
+    }
+
     fun refreshAll(showPullRefresh: Boolean = false) {
-        viewModelScope.launch {
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             if (showPullRefresh) {
                 _uiState.update { it.copy(isRefreshing = true) }
             }
             try {
                 val cur = _uiState.value
-                val stats = repository.getOverviewStats()
-                val tagTree = repository.getTagTree()
-                val rule = repository.getReviewRule()
-                val currentHeatmap = repository.getCurrentMonthHeatmap()
-                val displayHeatmap = if (cur.viewingYear != null && cur.viewingMonth != null) {
-                    repository.getMonthHeatmap(cur.viewingYear, cur.viewingMonth)
-                } else {
-                    currentHeatmap
+                val (stats, tagTree, rule, currentHeatmap, displayHeatmap, memosPage, review) = coroutineScope {
+                    val statsDef = async { repository.getOverviewStats() }
+                    val tagTreeDef = async { repository.getTagTree() }
+                    val ruleDef = async { repository.getReviewRule() }
+                    val currentHeatmapDef = async { repository.getCurrentMonthHeatmap() }
+                    val displayHeatmapDef = if (cur.viewingYear != null && cur.viewingMonth != null) {
+                        async { repository.getMonthHeatmap(cur.viewingYear, cur.viewingMonth) }
+                    } else {
+                        null
+                    }
+                    val memosDef = when (cur.activeView) {
+                        NavView.DAILY_REVIEW, NavView.RANDOM_WALK -> null
+                        else -> async { repository.listMemos(buildCurrentQuery(cur, limit = PAGE_SIZE + 1u, offset = 0u)) }
+                    }
+                    val reviewDef = if (cur.activeView == NavView.DAILY_REVIEW) {
+                        async { repository.getDailyReview() }
+                    } else {
+                        null
+                    }
+                    val curHm = currentHeatmapDef.await()
+                    RefreshBundle(
+                        stats = statsDef.await(),
+                        tagTree = tagTreeDef.await(),
+                        rule = ruleDef.await(),
+                        currentHeatmap = curHm,
+                        displayHeatmap = displayHeatmapDef?.await() ?: curHm,
+                        memosPage = memosDef?.await(),
+                        review = reviewDef?.await(),
+                    )
                 }
 
-                val memos = when (cur.activeView) {
-                    NavView.DAILY_REVIEW, NavView.RANDOM_WALK -> cur.memos
-                    else -> repository.listMemos(buildCurrentQuery(cur))
-                }
-                val review = if (cur.activeView == NavView.DAILY_REVIEW) {
-                    repository.getDailyReview()
-                } else {
-                    cur.dailyReview
-                }
+                val hasMore = if (memosPage != null) memosPage.size > PAGE_SIZE.toInt() else _uiState.value.hasMoreMemos
+                val trimmedMemos = if (memosPage != null) memosPage.take(PAGE_SIZE.toInt()) else _uiState.value.memos
 
-                _uiState.update {
-                    it.copy(
+                _uiState.update { latest ->
+                    latest.copy(
                         stats = stats,
                         tagTree = tagTree,
                         reviewRule = rule,
                         currentMonthYear = currentHeatmap.year,
                         currentMonthNum = currentHeatmap.month,
                         monthHeatmap = displayHeatmap,
-                        memos = memos,
-                        dailyReview = review,
+                        memos = trimmedMemos,
+                        hasMoreMemos = hasMore,
+                        isLoadingMore = false,
+                        dailyReview = review ?: latest.dailyReview,
                         syncConfig = prefs.getSyncConfig(),
                         isLoading = false,
                         isRefreshing = false,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _uiState.update { it.copy(isLoading = false, isRefreshing = false) }
+                _uiState.update { it.copy(isLoading = false, isRefreshing = false, isLoadingMore = false) }
                 showToast("加载失败：${e.message ?: e}")
+            }
+        }
+    }
+
+    fun loadMoreMemos() {
+        val cur = _uiState.value
+        if (cur.isLoading || cur.isLoadingMore || !cur.hasMoreMemos) return
+        if (cur.activeView == NavView.DAILY_REVIEW || cur.activeView == NavView.RANDOM_WALK) return
+
+        val offset = cur.memos.size.toUInt()
+        _uiState.update { it.copy(isLoadingMore = true) }
+        loadMoreJob?.cancel()
+        loadMoreJob = viewModelScope.launch {
+            try {
+                val page = repository.listMemos(buildCurrentQuery(cur, limit = PAGE_SIZE + 1u, offset = offset))
+                val hasMore = page.size > PAGE_SIZE.toInt()
+                val nextChunk = page.take(PAGE_SIZE.toInt())
+                _uiState.update { latest ->
+                    val existingIds = latest.memos.asSequence().map { it.id }.toHashSet()
+                    val merged = latest.memos + nextChunk.filterNot { it.id in existingIds }
+                    latest.copy(
+                        memos = merged,
+                        hasMoreMemos = hasMore,
+                        isLoadingMore = false,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isLoadingMore = false) }
+                showToast("加载更多失败：${e.message ?: e}")
             }
         }
     }
@@ -177,9 +257,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             val cfg = prefs.getSyncConfig()
+            var triggeredRemoteRefresh = false
             if (cfg.isReady) {
                 val res = syncCoordinator.syncNow()
                 res.onSuccess { report ->
+                    if (report.hasRemoteChanges) {
+                        triggeredRemoteRefresh = true
+                    }
                     if (report.pushedMutations > 0uL || report.pulledMemos > 0uL || report.uploadedAttachments > 0uL) {
                         showToast("同步完成：推送 ${report.pushedMutations}，拉取 ${report.pulledMemos} 条")
                     }
@@ -187,11 +271,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("同步失败：${err.message ?: err}")
                 }
             }
-            refreshAll(showPullRefresh = false)
+            if (!triggeredRemoteRefresh) {
+                refreshAll(showPullRefresh = false)
+            }
         }
     }
 
-    private fun buildCurrentQuery(state: MainUiState): FfiListMemosQuery {
+    private fun buildCurrentQuery(
+        state: MainUiState,
+        limit: UInt = PAGE_SIZE,
+        offset: UInt? = null,
+    ): FfiListMemosQuery {
         val viewStr = when (state.activeView) {
             NavView.PINNED_STARRED -> "pinned_starred"
             NavView.TRASH -> "trash"
@@ -208,8 +298,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isPinned = null,
             sort = state.sortOrder,
             search = state.searchQuery.trim().ifEmpty { null },
-            limit = 200u,
-            offset = null,
+            limit = limit,
+            offset = offset,
         )
     }
 
@@ -217,13 +307,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 activeView = view,
-                selectedTags = if (view == NavView.ALL) emptyList() else it.selectedTags,
-                selectedDate = if (view == NavView.ALL) null else it.selectedDate,
-                dateFrom = if (view == NavView.ALL) null else it.dateFrom,
-                dateTo = if (view == NavView.ALL) null else it.dateTo,
-                filterHasAttachments = if (view == NavView.ALL) false else it.filterHasAttachments,
-                filterStarred = if (view == NavView.ALL) false else it.filterStarred,
-                searchQuery = if (view == NavView.ALL) "" else it.searchQuery,
+                selectedTags = emptyList(),
+                selectedDate = null,
+                dateFrom = null,
+                dateTo = null,
+                filterHasAttachments = false,
+                filterStarred = false,
+                searchQuery = "",
                 focusedMemoId = null,
             )
         }
@@ -262,6 +352,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 focusedMemoId = null,
             )
         }
+        refreshAll()
+    }
+
+    fun clearDateRange() {
+        _uiState.update { it.copy(dateFrom = null, dateTo = null) }
+        refreshAll()
+    }
+
+    fun clearStarredFilter() {
+        _uiState.update { it.copy(filterStarred = false) }
+        refreshAll()
+    }
+
+    fun clearHasAttachmentsFilter() {
+        _uiState.update { it.copy(filterHasAttachments = false) }
+        refreshAll()
+    }
+
+    fun clearSearchQuery() {
+        _uiState.update { it.copy(searchQuery = "") }
         refreshAll()
     }
 
@@ -330,7 +440,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         focusedMemoId = memoId,
                     )
                 }
-                refreshAll()
+                loadMoreJob?.cancel()
+                refreshJob?.cancel()
+                val baseState = _uiState.value
+                try {
+                    val accumulated = mutableListOf<FfiMemoDetail>()
+                    var offset = 0u
+                    var hasMore = false
+                    var found = false
+                    // Load pages up to 1000 items so deep @memo references can still be scrolled to.
+                    for (pageIdx in 0 until MAX_JUMP_PAGES) {
+                        val page = repository.listMemos(buildCurrentQuery(baseState, limit = PAGE_SIZE + 1u, offset = offset))
+                        hasMore = page.size > PAGE_SIZE.toInt()
+                        val chunk = page.take(PAGE_SIZE.toInt())
+                        accumulated.addAll(chunk)
+                        if (chunk.any { it.id == memoId }) {
+                            found = true
+                            break
+                        }
+                        if (!hasMore || chunk.isEmpty()) break
+                        offset += chunk.size.toUInt()
+                    }
+                    if (!found) {
+                        accumulated.add(0, target)
+                    }
+                    val stats = repository.getOverviewStats()
+                    val tagTree = repository.getTagTree()
+                    _uiState.update {
+                        it.copy(
+                            stats = stats,
+                            tagTree = tagTree,
+                            memos = accumulated,
+                            hasMoreMemos = hasMore,
+                            isLoading = false,
+                            isRefreshing = false,
+                            isLoadingMore = false,
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    showToast("定位卡片失败：${e.message ?: e}")
+                }
             }.onFailure {
                 showToast("无法定位该卡片（可能已彻底删除）")
             }
@@ -352,7 +503,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val totalMonths = curY * 12 + (curM - 1) + delta
         val nextY = Math.floorDiv(totalMonths, 12)
         val nextM = (Math.floorMod(totalMonths, 12) + 1).toUInt()
-        viewModelScope.launch {
+        heatmapNavJob?.cancel()
+        heatmapNavJob = viewModelScope.launch {
             runCatching { repository.getMonthHeatmap(nextY, nextM) }.onSuccess { stats ->
                 _uiState.update {
                     it.copy(
@@ -366,7 +518,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resetHeatmapToCurrentMonth() {
-        viewModelScope.launch {
+        heatmapNavJob?.cancel()
+        heatmapNavJob = viewModelScope.launch {
             runCatching { repository.getCurrentMonthHeatmap() }.onSuccess { stats ->
                 _uiState.update {
                     it.copy(
@@ -383,10 +536,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadCalendarStats() {
         viewModelScope.launch {
+            _uiState.update { it.copy(calendarStatsLoading = true, calendarStatsError = null) }
             runCatching { repository.getCalendarStats() }.onSuccess { bundle ->
-                _uiState.update { it.copy(calendarStats = bundle) }
-            }.onFailure {
-                showToast("加载日历统计失败：${it.message}")
+                _uiState.update {
+                    it.copy(
+                        calendarStats = bundle,
+                        calendarStatsLoading = false,
+                        calendarStatsError = null,
+                    )
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: err.toString()
+                _uiState.update {
+                    it.copy(
+                        calendarStatsLoading = false,
+                        calendarStatsError = msg,
+                    )
+                }
+                showToast("加载日历统计失败：$msg")
             }
         }
     }
@@ -405,7 +572,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (annotationOf != null && _uiState.value.activeView == NavView.DAILY_REVIEW) {
                 runCatching { repository.markReviewed(annotationOf) }
             }
+            if (annotationOf == null) {
+                clearCaptureDraft()
+            }
             syncCoordinator.notifyLocalWrite()
+            bumpDataRevision()
             refreshAll()
             created
         }
@@ -421,6 +592,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val updated = repository.updateMemo(id, content, addAttachmentIds, removeAttachmentIds)
             syncCoordinator.notifyLocalWrite()
             updateWalkMemoIfPresent(updated)
+            bumpDataRevision()
             refreshAll()
             updated
         }
@@ -431,6 +603,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { repository.togglePin(id) }.onSuccess { updated ->
                 syncCoordinator.notifyLocalWrite()
                 updateWalkMemoIfPresent(updated)
+                bumpDataRevision()
                 refreshAll()
                 showToast(if (updated.isPinned) "已置顶" else "已取消置顶")
             }.onFailure { showToast("操作失败：${it.message}") }
@@ -442,6 +615,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { repository.toggleStar(id) }.onSuccess { updated ->
                 syncCoordinator.notifyLocalWrite()
                 updateWalkMemoIfPresent(updated)
+                bumpDataRevision()
                 refreshAll()
                 showToast(if (updated.isStarred) "已加入星标收藏" else "已取消星标")
             }.onFailure { showToast("操作失败：${it.message}") }
@@ -453,6 +627,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { repository.softDeleteMemo(id) }.onSuccess {
                 syncCoordinator.notifyLocalWrite()
                 _uiState.update { st -> st.copy(walkTrail = st.walkTrail.filterNot { it.id == id }) }
+                bumpDataRevision()
                 refreshAll()
                 showToast("已移入回收站")
             }.onFailure { showToast("删除失败：${it.message}") }
@@ -463,6 +638,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.restoreMemo(id) }.onSuccess {
                 syncCoordinator.notifyLocalWrite()
+                bumpDataRevision()
                 refreshAll()
                 showToast("已恢复卡片")
             }.onFailure { showToast("恢复失败：${it.message}") }
@@ -473,6 +649,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.purgeMemo(id) }.onSuccess {
                 syncCoordinator.notifyLocalWrite()
+                bumpDataRevision()
                 refreshAll()
                 showToast("已彻底删除")
             }.onFailure { showToast("彻底删除失败：${it.message}") }
@@ -483,6 +660,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.emptyTrash() }.onSuccess { count ->
                 syncCoordinator.notifyLocalWrite()
+                bumpDataRevision()
                 refreshAll()
                 showToast("已清空回收站（$count 条）")
             }.onFailure { showToast("清空失败：${it.message}") }
@@ -513,6 +691,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.toggleTagPin(path) }.onSuccess { pinned ->
                 syncCoordinator.notifyLocalWrite()
+                bumpDataRevision()
                 refreshAll()
                 showToast(if (pinned) "已置顶 #$path" else "已取消置顶 #$path")
             }.onFailure { showToast("操作失败：${it.message}") }
@@ -531,6 +710,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     st.copy(selectedTags = replaced)
                 }
+                bumpDataRevision()
                 refreshAll()
                 showToast("已重命名标签（更新 $affected 条卡片）")
             }.onFailure { showToast("重命名失败：${it.message}") }
@@ -541,6 +721,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.cleanEmptyTags() }.onSuccess { count ->
                 if (count > 0u) syncCoordinator.notifyLocalWrite()
+                bumpDataRevision()
                 refreshAll()
                 showToast(if (count > 0u) "已清理 $count 个空标签" else "没有需要清理的空标签")
             }.onFailure { showToast("清理失败：${it.message}") }
@@ -555,6 +736,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.markReviewed(id) }.onSuccess {
                 syncCoordinator.notifyLocalWrite()
+                bumpDataRevision()
                 refreshAll()
                 showToast("已标记今日已看")
             }.onFailure { showToast("操作失败：${it.message}") }
@@ -565,6 +747,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.setReviewExcluded(id, true) }.onSuccess {
                 syncCoordinator.notifyLocalWrite()
+                bumpDataRevision()
                 refreshAll()
                 showToast("已移出每日回顾")
             }.onFailure { showToast("操作失败：${it.message}") }
@@ -575,6 +758,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.setReviewRule(rule) }.onSuccess {
                 syncCoordinator.notifyLocalWrite()
+                bumpDataRevision()
                 refreshAll()
                 showToast("已保存每日回顾规则")
             }.onFailure { showToast("保存规则失败：${it.message}") }
@@ -633,33 +817,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         walkNextHop()
     }
 
-    fun saveWalkPostcard(reflection: String) {
+    suspend fun saveWalkPostcard(reflection: String): Result<Unit> {
         val trail = _uiState.value.walkTrail
-        if (trail.isEmpty()) return
-        viewModelScope.launch {
-            val refs = trail.joinToString("\n") { "- @memo:${it.id}" }
-            val header = reflection.trim().ifEmpty { "本次随机漫步的灵感串联：" }
-            val body = listOf(
-                header,
-                "",
-                "漫步轨迹（共 ${trail.size} 张卡片）：",
-                refs,
-                "#随机漫步",
-            ).joinToString("\n")
-            runCatching { repository.createMemo(body, null, emptyList()) }.onSuccess {
-                syncCoordinator.notifyLocalWrite()
-                _uiState.update {
-                    it.copy(
-                        walkTrail = emptyList(),
-                        walkFinished = false,
-                        walkExhausted = false,
-                    )
-                }
-                refreshAll()
-                showToast("已将漫步感悟保存为新卡片")
-            }.onFailure {
-                showToast("保存失败：${it.message}")
+        if (trail.isEmpty()) return Result.failure(IllegalStateException("漫步轨迹为空"))
+        val refs = trail.joinToString("\n") { "- @memo:${it.id}" }
+        val header = reflection.trim().ifEmpty { "本次随机漫步的灵感串联：" }
+        val body = listOf(
+            header,
+            "",
+            "漫步轨迹（共 ${trail.size} 张卡片）：",
+            refs,
+            "#随机漫步",
+        ).joinToString("\n")
+        return runCatching {
+            repository.createMemo(body, null, emptyList())
+            syncCoordinator.notifyLocalWrite()
+            _uiState.update {
+                it.copy(
+                    walkTrail = emptyList(),
+                    walkFinished = false,
+                    walkExhausted = false,
+                )
             }
+            bumpDataRevision()
+            refreshAll()
+            showToast("已将漫步感悟保存为新卡片")
+        }.onFailure {
+            showToast("保存失败：${it.message}")
         }
     }
 
@@ -713,13 +897,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             ""
         }
-        if (tokenInput.trim().isNotEmpty()) {
-            prefs.saveMasterToken(tokenInput.trim())
+        val trimmedToken = tokenInput.trim()
+        val hasTokenAfterSave = trimmedToken.isNotEmpty() || prefs.getSyncConfig().hasToken
+        if (enabled && normalizedUrl.isEmpty()) {
+            throw IllegalArgumentException("开启同步前请填写有效的服务器地址")
+        }
+        if (enabled && !hasTokenAfterSave) {
+            throw IllegalArgumentException("开启同步前请输入 MASTER_API_TOKEN")
+        }
+        if (trimmedToken.isNotEmpty()) {
+            prefs.saveMasterToken(trimmedToken)
         }
         prefs.serverUrl = normalizedUrl
         prefs.deviceName = deviceName.trim().ifEmpty { prefs.deviceName }
-        val canEnable = enabled && normalizedUrl.isNotEmpty() && prefs.getSyncConfig().hasToken
-        prefs.syncEnabled = canEnable
+        prefs.syncEnabled = enabled
         syncCoordinator.onConfigChanged()
         _uiState.update { it.copy(syncConfig = prefs.getSyncConfig()) }
     }
@@ -736,6 +927,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = syncCoordinator.syncNow()
             res.onSuccess { report ->
                 showToast("同步完成：推送 ${report.pushedMutations}，拉取 ${report.pulledMemos} 条卡片")
+                bumpDataRevision()
                 refreshAll()
             }.onFailure { err ->
                 showToast("同步失败：${err.message ?: err}")
@@ -748,10 +940,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = syncCoordinator.forceFullResync()
             res.onSuccess { report ->
                 showToast("全量重同步完成：推送 ${report.pushedMutations}，拉取 ${report.pulledMemos} 条")
+                bumpDataRevision()
                 refreshAll()
             }.onFailure { err ->
                 showToast("全量重同步失败：${err.message ?: err}")
             }
         }
+    }
+
+    private data class RefreshBundle(
+        val stats: FfiOverviewStats,
+        val tagTree: List<FfiTagNode>,
+        val rule: FfiReviewRule,
+        val currentHeatmap: FfiMonthStats,
+        val displayHeatmap: FfiMonthStats,
+        val memosPage: List<FfiMemoDetail>?,
+        val review: FfiDailyReviewResult?,
+    )
+
+    companion object {
+        private const val PAGE_SIZE: UInt = 100u
+        private const val MAX_JUMP_PAGES = 10
     }
 }

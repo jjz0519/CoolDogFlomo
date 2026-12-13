@@ -1,10 +1,10 @@
 package com.cooldog.flomo
 
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -60,7 +62,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +78,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cooldog.flomo.ui.components.CalendarStatsSheet
 import com.cooldog.flomo.ui.components.CaptureSheet
@@ -124,7 +128,7 @@ private fun CoolDogRootScreen(
     vm: MainViewModel = viewModel(),
 ) {
     val context = LocalContext.current
-    val state by vm.uiState.collectAsState()
+    val state by vm.uiState.collectAsStateWithLifecycle()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -138,6 +142,17 @@ private fun CoolDogRootScreen(
     var sortMenuOpen by remember { mutableStateOf(false) }
     var confirmEmptyTrash by remember { mutableStateOf(false) }
     var handledColdLaunchCapture by remember { mutableStateOf(false) }
+
+    // Close drawer first on system back when open (and no fullscreen overlay is above it)
+    val hasOverlay = captureTarget != null || searchOpen || settingsOpen || statsOpen || lightboxState != null
+    BackHandler(enabled = drawerState.isOpen && !hasOverlay) {
+        scope.launch { drawerState.close() }
+    }
+    BackHandler(
+        enabled = !drawerState.isOpen && !hasOverlay && (state.activeView != NavView.ALL || state.hasActiveFilters),
+    ) {
+        vm.clearAllFilters()
+    }
 
     // Optional launch-straight-to-capture (DESIGN.md Section 2.8)
     LaunchedEffect(state.launchToCapture) {
@@ -169,10 +184,26 @@ private fun CoolDogRootScreen(
         }
     }
 
+    // Trigger pagination when scrolling near the end of the feed
+    val shouldLoadMore by remember(state.hasMoreMemos, state.isLoadingMore) {
+        derivedStateOf {
+            if (!state.hasMoreMemos || state.isLoadingMore) return@derivedStateOf false
+            val layoutInfo = listState.layoutInfo
+            val total = layoutInfo.totalItemsCount
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            total > 0 && lastVisible >= total - 8
+        }
+    }
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) {
+            vm.loadMoreMemos()
+        }
+    }
+
     fun openExternalUrl(url: String) {
         if (!isSafeExternalUrl(url)) return
         runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            val intent = Intent(Intent.ACTION_VIEW, url.toUri())
             context.startActivity(intent)
         }.onFailure {
             vm.showToast("无法打开链接")
@@ -181,302 +212,325 @@ private fun CoolDogRootScreen(
 
     val topTitle = buildTopBarTitle(state)
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        drawerContent = {
-            DrawerContent(
-                state = state,
-                onSelectView = { view ->
-                    vm.selectView(view)
-                    scope.launch { drawerState.close() }
-                },
-                onSelectDate = { date ->
-                    vm.selectDate(date)
-                    scope.launch { drawerState.close() }
-                },
-                onStepMonth = { delta -> vm.stepHeatmapMonth(delta) },
-                onResetMonth = { vm.resetHeatmapToCurrentMonth() },
-                onOpenAllStats = {
-                    vm.loadCalendarStats()
-                    statsOpen = true
-                    scope.launch { drawerState.close() }
-                },
-                onSelectTag = { path ->
-                    vm.selectTag(path, multi = false)
-                    scope.launch { drawerState.close() }
-                },
-                onToggleTagPin = { path -> vm.toggleTagPin(path) },
-                onRenameTag = { oldPath, newPath -> vm.renameTag(oldPath, newPath) },
-                onCleanEmptyTags = { vm.cleanEmptyTags() },
-                onOpenSettings = {
-                    settingsOpen = true
-                    scope.launch { drawerState.close() }
-                },
-                onTriggerSync = { vm.triggerSyncNow() },
-            )
-        },
-    ) {
-        Scaffold(
-            containerColor = FlomoColors.BgCanvas,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            topBar = {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = FlomoColors.BgCanvas,
-                        titleContentColor = FlomoColors.TextPrimary,
-                    ),
-                    navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                            Icon(
-                                imageVector = Icons.Outlined.Menu,
-                                contentDescription = "打开抽屉菜单",
-                                tint = FlomoColors.TextPrimary,
+    Box(modifier = Modifier.fillMaxSize()) {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            gesturesEnabled = !hasOverlay,
+            drawerContent = {
+                DrawerContent(
+                    state = state,
+                    onSelectView = { view ->
+                        vm.selectView(view)
+                        scope.launch { drawerState.close() }
+                    },
+                    onSelectDate = { date ->
+                        vm.selectDate(date)
+                        scope.launch { drawerState.close() }
+                    },
+                    onStepMonth = { delta -> vm.stepHeatmapMonth(delta) },
+                    onResetMonth = { vm.resetHeatmapToCurrentMonth() },
+                    onOpenAllStats = {
+                        vm.loadCalendarStats()
+                        statsOpen = true
+                        scope.launch { drawerState.close() }
+                    },
+                    onSelectTag = { path ->
+                        vm.selectTag(path, multi = false)
+                        scope.launch { drawerState.close() }
+                    },
+                    onToggleTagPin = { path -> vm.toggleTagPin(path) },
+                    onRenameTag = { oldPath, newPath -> vm.renameTag(oldPath, newPath) },
+                    onCleanEmptyTags = { vm.cleanEmptyTags() },
+                    onOpenSettings = {
+                        settingsOpen = true
+                        scope.launch { drawerState.close() }
+                    },
+                    onTriggerSync = { vm.triggerSyncNow() },
+                )
+            },
+        ) {
+            Scaffold(
+                containerColor = FlomoColors.BgCanvas,
+                topBar = {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = FlomoColors.BgCanvas,
+                            titleContentColor = FlomoColors.TextPrimary,
+                        ),
+                        navigationIcon = {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Menu,
+                                    contentDescription = "打开抽屉菜单",
+                                    tint = FlomoColors.TextPrimary,
+                                )
+                            }
+                        },
+                        title = {
+                            Text(
+                                text = topTitle,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                        }
-                    },
-                    title = {
-                        Text(
-                            text = topTitle,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    actions = {
-                        if (state.activeView == NavView.ALL || state.activeView == NavView.PINNED_STARRED) {
-                            Box {
-                                IconButton(onClick = { sortMenuOpen = true }) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.Sort,
-                                        contentDescription = "排序",
-                                        tint = FlomoColors.TextSecondary,
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = sortMenuOpen,
-                                    onDismissRequest = { sortMenuOpen = false },
-                                    containerColor = FlomoColors.BgCard,
-                                ) {
-                                    listOf(
-                                        "created_desc" to "创建时间（最新在前）",
-                                        "created_asc" to "创建时间（最早在前）",
-                                        "updated_desc" to "修改时间（最新在前）",
-                                        "updated_asc" to "修改时间（最早在前）",
-                                    ).forEach { (key, label) ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    text = label,
-                                                    fontWeight = if (state.sortOrder == key) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = if (state.sortOrder == key) FlomoColors.AccentDeep else FlomoColors.TextPrimary,
-                                                )
-                                            },
-                                            onClick = {
-                                                sortMenuOpen = false
-                                                vm.updateSortOrder(key)
-                                            },
+                        },
+                        actions = {
+                            if (state.activeView == NavView.ALL || state.activeView == NavView.PINNED_STARRED) {
+                                Box {
+                                    IconButton(onClick = { sortMenuOpen = true }) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.Sort,
+                                            contentDescription = "排序",
+                                            tint = FlomoColors.TextSecondary,
                                         )
+                                    }
+                                    DropdownMenu(
+                                        expanded = sortMenuOpen,
+                                        onDismissRequest = { sortMenuOpen = false },
+                                        containerColor = FlomoColors.BgCard,
+                                    ) {
+                                        listOf(
+                                            "created_desc" to "创建时间（最新在前）",
+                                            "created_asc" to "创建时间（最早在前）",
+                                            "updated_desc" to "修改时间（最新在前）",
+                                            "updated_asc" to "修改时间（最早在前）",
+                                        ).forEach { (key, label) ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = label,
+                                                        fontWeight = if (state.sortOrder == key) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (state.sortOrder == key) FlomoColors.AccentDeep else FlomoColors.TextPrimary,
+                                                    )
+                                                },
+                                                onClick = {
+                                                    sortMenuOpen = false
+                                                    vm.updateSortOrder(key)
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }
-                        }
-                        IconButton(onClick = { searchOpen = true }) {
-                            Icon(
-                                imageVector = Icons.Outlined.Search,
-                                contentDescription = "搜索",
-                                tint = FlomoColors.TextPrimary,
-                            )
-                        }
-                    },
-                )
-            },
-            floatingActionButton = {
-                if (state.activeView != NavView.TRASH) {
-                    FloatingActionButton(
-                        onClick = {
-                            captureTarget = CaptureTarget(
-                                initialTagPrefix = state.selectedTags.firstOrNull(),
-                            )
+                            IconButton(onClick = { searchOpen = true }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Search,
+                                    contentDescription = "搜索",
+                                    tint = FlomoColors.TextPrimary,
+                                )
+                            }
                         },
-                        containerColor = FlomoColors.Accent,
-                        contentColor = Color.White,
-                        shape = CircleShape,
-                        elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
-                        modifier = Modifier.size(58.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Edit,
-                            contentDescription = "速记",
-                            modifier = Modifier.size(24.dp),
-                        )
-                    }
-                }
-            },
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-            ) {
-                when (state.activeView) {
-                    NavView.DAILY_REVIEW -> {
-                        DailyReviewScreen(
-                            review = state.dailyReview,
-                            repository = vm.repository,
-                            fontScale = state.memoFontScale,
-                            onOpenRules = { settingsOpen = true },
-                            onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
-                            onMarkReviewed = { id -> vm.markReviewed(id) },
-                            onExclude = { id -> vm.excludeFromReview(id) },
-                            onSoftDelete = { id -> vm.softDeleteMemo(id) },
-                            onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
-                            onTogglePin = { id -> vm.togglePin(id) },
-                            onToggleStar = { id -> vm.toggleStar(id) },
-                            onTagClick = { tag -> vm.selectTag(tag) },
-                            onJumpMemo = { id -> vm.jumpToMemo(id) },
-                            onUrlClick = ::openExternalUrl,
-                            onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
-                            onToast = vm::showToast,
-                        )
-                    }
-
-                    NavView.RANDOM_WALK -> {
-                        RandomWalkScreen(
-                            trail = state.walkTrail,
-                            finished = state.walkFinished,
-                            exhausted = state.walkExhausted,
-                            loading = state.walkLoading,
-                            repository = vm.repository,
-                            fontScale = state.memoFontScale,
-                            onNextHop = { vm.walkNextHop() },
-                            onFinish = { fin -> vm.setWalkFinished(fin) },
-                            onRestart = { vm.restartWalk() },
-                            onSavePostcard = { text -> vm.saveWalkPostcard(text) },
-                            onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
-                            onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
-                            onTogglePin = { id -> vm.togglePin(id) },
-                            onToggleStar = { id -> vm.toggleStar(id) },
-                            onSoftDelete = { id -> vm.softDeleteMemo(id) },
-                            onTagClick = { tag -> vm.selectTag(tag) },
-                            onJumpMemo = { id -> vm.jumpToMemo(id) },
-                            onUrlClick = ::openExternalUrl,
-                            onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
-                            onToast = vm::showToast,
-                        )
-                    }
-
-                    else -> {
-                        PullToRefreshBox(
-                            isRefreshing = state.isRefreshing,
-                            onRefresh = { vm.pullToRefresh() },
-                            modifier = Modifier.fillMaxSize(),
+                    )
+                },
+                floatingActionButton = {
+                    if (state.activeView != NavView.TRASH) {
+                        FloatingActionButton(
+                            onClick = {
+                                captureTarget = CaptureTarget(
+                                    initialTagPrefix = state.selectedTags.firstOrNull(),
+                                )
+                            },
+                            containerColor = FlomoColors.Accent,
+                            contentColor = Color.White,
+                            shape = CircleShape,
+                            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
+                            modifier = Modifier.size(58.dp),
                         ) {
-                            Column(modifier = Modifier.fillMaxSize()) {
-                                // Active filter chips bar
-                                if (state.hasActiveFilters && state.activeView != NavView.TRASH) {
-                                    ActiveFiltersStrip(
-                                        state = state,
-                                        onRemoveTag = vm::removeTagFilter,
-                                        onClearDate = { vm.selectDate(null) },
-                                        onClearAll = vm::clearAllFilters,
-                                    )
-                                }
+                            Icon(
+                                imageVector = Icons.Filled.Edit,
+                                contentDescription = "速记",
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
+                },
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                ) {
+                    when (state.activeView) {
+                        NavView.DAILY_REVIEW -> {
+                            DailyReviewScreen(
+                                review = state.dailyReview,
+                                repository = vm.repository,
+                                fontScale = state.memoFontScale,
+                                onOpenRules = { settingsOpen = true },
+                                onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
+                                onMarkReviewed = { id -> vm.markReviewed(id) },
+                                onExclude = { id -> vm.excludeFromReview(id) },
+                                onSoftDelete = { id -> vm.softDeleteMemo(id) },
+                                onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
+                                onTogglePin = { id -> vm.togglePin(id) },
+                                onToggleStar = { id -> vm.toggleStar(id) },
+                                onTagClick = { tag -> vm.selectTag(tag) },
+                                onJumpMemo = { id -> vm.jumpToMemo(id) },
+                                onUrlClick = ::openExternalUrl,
+                                onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
+                                onToast = vm::showToast,
+                            )
+                        }
 
-                                // Trash banner
-                                if (state.activeView == NavView.TRASH) {
-                                    Surface(
-                                        color = FlomoColors.DangerSoft,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                                    ) {
-                                        Row(
+                        NavView.RANDOM_WALK -> {
+                            RandomWalkScreen(
+                                trail = state.walkTrail,
+                                finished = state.walkFinished,
+                                exhausted = state.walkExhausted,
+                                loading = state.walkLoading,
+                                repository = vm.repository,
+                                fontScale = state.memoFontScale,
+                                onNextHop = { vm.walkNextHop() },
+                                onFinish = { fin -> vm.setWalkFinished(fin) },
+                                onRestart = { vm.restartWalk() },
+                                onSavePostcard = vm::saveWalkPostcard,
+                                onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
+                                onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
+                                onTogglePin = { id -> vm.togglePin(id) },
+                                onToggleStar = { id -> vm.toggleStar(id) },
+                                onSoftDelete = { id -> vm.softDeleteMemo(id) },
+                                onTagClick = { tag -> vm.selectTag(tag) },
+                                onJumpMemo = { id -> vm.jumpToMemo(id) },
+                                onUrlClick = ::openExternalUrl,
+                                onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
+                                onToast = vm::showToast,
+                            )
+                        }
+
+                        else -> {
+                            PullToRefreshBox(
+                                isRefreshing = state.isRefreshing,
+                                onRefresh = { vm.pullToRefresh() },
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    // Active filter chips bar
+                                    if (state.hasActiveFilters && state.activeView != NavView.TRASH) {
+                                        ActiveFiltersStrip(
+                                            state = state,
+                                            onRemoveTag = vm::removeTagFilter,
+                                            onClearDate = { vm.selectDate(null) },
+                                            onClearDateRange = vm::clearDateRange,
+                                            onClearStarred = vm::clearStarredFilter,
+                                            onClearHasAttachments = vm::clearHasAttachmentsFilter,
+                                            onClearSearch = vm::clearSearchQuery,
+                                            onClearAll = vm::clearAllFilters,
+                                        )
+                                    }
+
+                                    // Trash banner
+                                    if (state.activeView == NavView.TRASH) {
+                                        Surface(
+                                            color = FlomoColors.DangerSoft,
+                                            shape = RoundedCornerShape(10.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                .padding(horizontal = 14.dp, vertical = 6.dp),
                                         ) {
-                                            Text(
-                                                text = "回收站卡片保留 30 天后自动清理",
-                                                fontSize = 12.sp,
-                                                color = FlomoColors.Danger,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            if (state.memos.isNotEmpty()) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .clip(RoundedCornerShape(6.dp))
-                                                        .background(FlomoColors.Danger)
-                                                        .clickable { confirmEmptyTrash = true }
-                                                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    Icon(
-                                                        Icons.Outlined.DeleteSweep,
-                                                        contentDescription = null,
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(14.dp),
-                                                    )
-                                                    Spacer(Modifier.width(4.dp))
-                                                    Text("清空", fontSize = 12.sp, color = Color.White, fontWeight = FontWeight.Medium)
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text(
+                                                    text = "回收站卡片保留 30 天后自动清理",
+                                                    fontSize = 12.sp,
+                                                    color = FlomoColors.Danger,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                if (state.memos.isNotEmpty()) {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(FlomoColors.Danger)
+                                                            .clickable { confirmEmptyTrash = true }
+                                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Outlined.DeleteSweep,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(14.dp),
+                                                        )
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("清空", fontSize = 12.sp, color = Color.White, fontWeight = FontWeight.Medium)
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
 
-                                when {
-                                    state.isLoading -> {
-                                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                            CircularProgressIndicator(color = FlomoColors.Accent)
+                                    when {
+                                        state.isLoading -> {
+                                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                CircularProgressIndicator(color = FlomoColors.Accent)
+                                            }
                                         }
-                                    }
 
-                                    state.memos.isEmpty() -> {
-                                        EmptyFeedPlaceholder(
-                                            isTrash = state.activeView == NavView.TRASH,
-                                            hasFilters = state.hasActiveFilters,
-                                            onClearFilters = vm::clearAllFilters,
-                                            onStartCapture = { captureTarget = CaptureTarget() },
-                                        )
-                                    }
+                                        state.memos.isEmpty() -> {
+                                            EmptyFeedPlaceholder(
+                                                isTrash = state.activeView == NavView.TRASH,
+                                                hasFilters = state.hasActiveFilters,
+                                                onClearFilters = vm::clearAllFilters,
+                                                onStartCapture = { captureTarget = CaptureTarget() },
+                                            )
+                                        }
 
-                                    else -> {
-                                        LazyColumn(
-                                            state = listState,
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentPadding = PaddingValues(
-                                                start = 14.dp,
-                                                end = 14.dp,
-                                                top = 6.dp,
-                                                bottom = 100.dp,
-                                            ),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            items(state.memos, key = { it.id }) { memo ->
-                                                MemoCard(
-                                                    memo = memo,
-                                                    repository = vm.repository,
-                                                    fontScale = state.memoFontScale,
-                                                    isTrash = state.activeView == NavView.TRASH,
-                                                    focused = state.focusedMemoId == memo.id,
-                                                    highlightKeyword = state.searchQuery,
-                                                    onTagClick = { tag -> vm.selectTag(tag) },
-                                                    onJumpMemo = { id -> vm.jumpToMemo(id) },
-                                                    onUrlClick = ::openExternalUrl,
-                                                    onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
-                                                    onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
-                                                    onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
-                                                    onTogglePin = vm::togglePin,
-                                                    onToggleStar = vm::toggleStar,
-                                                    onSoftDelete = vm::softDeleteMemo,
-                                                    onRestore = vm::restoreMemo,
-                                                    onPurge = vm::purgeMemo,
-                                                    onToast = vm::showToast,
-                                                )
+                                        else -> {
+                                            LazyColumn(
+                                                state = listState,
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentPadding = PaddingValues(
+                                                    start = 14.dp,
+                                                    end = 14.dp,
+                                                    top = 6.dp,
+                                                    bottom = 100.dp,
+                                                ),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                items(state.memos, key = { it.id }) { memo ->
+                                                    MemoCard(
+                                                        memo = memo,
+                                                        repository = vm.repository,
+                                                        fontScale = state.memoFontScale,
+                                                        isTrash = state.activeView == NavView.TRASH,
+                                                        focused = state.focusedMemoId == memo.id,
+                                                        highlightKeyword = state.searchQuery,
+                                                        onTagClick = { tag -> vm.selectTag(tag) },
+                                                        onJumpMemo = { id -> vm.jumpToMemo(id) },
+                                                        onUrlClick = ::openExternalUrl,
+                                                        onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
+                                                        onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
+                                                        onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
+                                                        onTogglePin = vm::togglePin,
+                                                        onToggleStar = vm::toggleStar,
+                                                        onSoftDelete = vm::softDeleteMemo,
+                                                        onRestore = vm::restoreMemo,
+                                                        onPurge = vm::purgeMemo,
+                                                        onToast = vm::showToast,
+                                                    )
+                                                }
+
+                                                if (state.isLoadingMore) {
+                                                    item(key = "__loading_more__") {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(vertical = 12.dp),
+                                                            contentAlignment = Alignment.Center,
+                                                        ) {
+                                                            CircularProgressIndicator(
+                                                                modifier = Modifier.size(22.dp),
+                                                                color = FlomoColors.Accent,
+                                                                strokeWidth = 2.dp,
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -487,91 +541,109 @@ private fun CoolDogRootScreen(
                 }
             }
         }
-    }
 
-    // Instant Capture / Edit / Annotate Sheet
-    val curCapture = captureTarget
-    if (curCapture != null) {
-        CaptureSheet(
-            target = curCapture,
-            repository = vm.repository,
-            onStageFromUri = vm::stageAttachmentFromUri,
-            onStageFromFile = vm::stageAttachmentFromFile,
-            onCancelStaged = vm::cancelStagedAttachment,
-            onSubmitNew = vm::createMemo,
-            onSubmitEdit = vm::updateMemo,
-            onDismiss = { captureTarget = null },
-            onToast = vm::showToast,
-        )
-    }
+        // Fullscreen overlays rendered in the same Window so the global SnackbarHost stays visible on top.
 
-    // Full Local Search & Structured Filter Sheet
-    if (searchOpen) {
-        SearchSheet(
-            initialQuery = state.searchQuery,
-            initialTags = state.selectedTags,
-            initialDateFrom = state.dateFrom,
-            initialDateTo = state.dateTo,
-            initialHasAttachments = state.filterHasAttachments,
-            initialStarredOnly = state.filterStarred,
-            initialSort = state.sortOrder,
-            tagTree = state.tagTree,
-            repository = vm.repository,
-            fontScale = state.memoFontScale,
-            onApplyToFeed = vm::applySearchFilters,
-            onJumpMemo = vm::jumpToMemo,
-            onTagClick = { tag -> vm.selectTag(tag) },
-            onUrlClick = ::openExternalUrl,
-            onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
-            onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
-            onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
-            onTogglePin = vm::togglePin,
-            onToggleStar = vm::toggleStar,
-            onSoftDelete = vm::softDeleteMemo,
-            onToast = vm::showToast,
-            onDismiss = { searchOpen = false },
-        )
-    }
+        // Full Local Search & Structured Filter Sheet
+        if (searchOpen) {
+            SearchSheet(
+                initialQuery = state.searchQuery,
+                initialTags = state.selectedTags,
+                initialDateFrom = state.dateFrom,
+                initialDateTo = state.dateTo,
+                initialHasAttachments = state.filterHasAttachments,
+                initialStarredOnly = state.filterStarred,
+                initialSort = state.sortOrder,
+                tagTree = state.tagTree,
+                dataRevision = state.dataRevision,
+                repository = vm.repository,
+                fontScale = state.memoFontScale,
+                onApplyToFeed = vm::applySearchFilters,
+                onJumpMemo = vm::jumpToMemo,
+                onTagClick = { tag -> vm.selectTag(tag) },
+                onUrlClick = ::openExternalUrl,
+                onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
+                onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
+                onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
+                onTogglePin = vm::togglePin,
+                onToggleStar = vm::toggleStar,
+                onSoftDelete = vm::softDeleteMemo,
+                onToast = vm::showToast,
+                onDismiss = { searchOpen = false },
+            )
+        }
 
-    // Settings Sheet (Phase 2 Sync + Keystore + Review Rules + Quick Launch)
-    if (settingsOpen) {
-        SettingsSheet(
-            syncConfig = state.syncConfig,
-            syncStatus = state.syncStatus,
-            reviewRule = state.reviewRule,
-            launchToCapture = state.launchToCapture,
-            memoFontScale = state.memoFontScale,
-            onTestConnection = vm::testSyncConnection,
-            onSaveSyncSettings = vm::saveSyncSettings,
-            onClearSyncToken = vm::clearSyncToken,
-            onTriggerSyncNow = vm::triggerSyncNow,
-            onTriggerFullResync = vm::triggerFullResync,
-            onSaveReviewRule = vm::saveReviewRule,
-            onSetLaunchToCapture = vm::setLaunchToCapture,
-            onSetMemoFontScale = vm::setMemoFontScale,
-            onToast = vm::showToast,
-            onDismiss = { settingsOpen = false },
-        )
-    }
+        // Settings Sheet (Phase 2 Sync + Keystore + Review Rules + Quick Launch)
+        if (settingsOpen) {
+            SettingsSheet(
+                syncConfig = state.syncConfig,
+                syncStatus = state.syncStatus,
+                reviewRule = state.reviewRule,
+                launchToCapture = state.launchToCapture,
+                memoFontScale = state.memoFontScale,
+                onTestConnection = vm::testSyncConnection,
+                onSaveSyncSettings = vm::saveSyncSettings,
+                onClearSyncToken = vm::clearSyncToken,
+                onTriggerSyncNow = vm::triggerSyncNow,
+                onTriggerFullResync = vm::triggerFullResync,
+                onSaveReviewRule = vm::saveReviewRule,
+                onSetLaunchToCapture = vm::setLaunchToCapture,
+                onSetMemoFontScale = vm::setMemoFontScale,
+                onToast = vm::showToast,
+                onDismiss = { settingsOpen = false },
+            )
+        }
 
-    // All Months & Yearly Calendar Stats Sheet
-    if (statsOpen) {
-        CalendarStatsSheet(
-            bundle = state.calendarStats,
-            selectedDate = state.selectedDate,
-            onSelectDate = { d -> vm.selectDate(d) },
-            onDismiss = { statsOpen = false },
-        )
-    }
+        // All Months & Yearly Calendar Stats Sheet
+        if (statsOpen) {
+            CalendarStatsSheet(
+                bundle = state.calendarStats,
+                isLoading = state.calendarStatsLoading,
+                errorMessage = state.calendarStatsError,
+                selectedDate = state.selectedDate,
+                onSelectDate = { d -> vm.selectDate(d) },
+                onRetry = { vm.loadCalendarStats() },
+                onDismiss = { statsOpen = false },
+            )
+        }
 
-    // Full-screen Zoomable Image Lightbox
-    val lb = lightboxState
-    if (lb != null) {
-        LightboxDialog(
-            attachments = lb.first,
-            initialIndex = lb.second,
-            repository = vm.repository,
-            onDismiss = { lightboxState = null },
+        // Instant Capture / Edit / Annotate Sheet
+        val curCapture = captureTarget
+        if (curCapture != null) {
+            CaptureSheet(
+                target = curCapture,
+                repository = vm.repository,
+                initialDraft = vm.loadCaptureDraft(),
+                onSaveDraft = vm::saveCaptureDraft,
+                onStageFromUri = vm::stageAttachmentFromUri,
+                onStageFromFile = vm::stageAttachmentFromFile,
+                onCancelStaged = vm::cancelStagedAttachment,
+                onSubmitNew = vm::createMemo,
+                onSubmitEdit = vm::updateMemo,
+                onDismiss = { captureTarget = null },
+                onToast = vm::showToast,
+            )
+        }
+
+        // Full-screen Zoomable Image Lightbox
+        val lb = lightboxState
+        if (lb != null) {
+            LightboxDialog(
+                attachments = lb.first,
+                initialIndex = lb.second,
+                repository = vm.repository,
+                onDismiss = { lightboxState = null },
+            )
+        }
+
+        // Global SnackbarHost sits on top of every fullscreen sheet/overlay so feedback is never occluded
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(bottom = 8.dp),
         )
     }
 
@@ -616,6 +688,10 @@ private fun ActiveFiltersStrip(
     state: MainUiState,
     onRemoveTag: (String) -> Unit,
     onClearDate: () -> Unit,
+    onClearDateRange: () -> Unit,
+    onClearStarred: () -> Unit,
+    onClearHasAttachments: () -> Unit,
+    onClearSearch: () -> Unit,
     onClearAll: () -> Unit,
 ) {
     Row(
@@ -633,16 +709,16 @@ private fun ActiveFiltersStrip(
             RemovableChip("日期 $date") { onClearDate() }
         }
         if (state.dateFrom != null || state.dateTo != null) {
-            RemovableChip("${state.dateFrom ?: "..."} ~ ${state.dateTo ?: "..."}") { onClearAll() }
+            RemovableChip("${state.dateFrom ?: "..."} ~ ${state.dateTo ?: "..."}") { onClearDateRange() }
         }
         if (state.filterStarred) {
-            RemovableChip("仅星标") { onClearAll() }
+            RemovableChip("仅星标") { onClearStarred() }
         }
         if (state.filterHasAttachments) {
-            RemovableChip("含图片") { onClearAll() }
+            RemovableChip("含图片") { onClearHasAttachments() }
         }
         if (state.searchQuery.isNotBlank()) {
-            RemovableChip("关键词：${state.searchQuery}") { onClearAll() }
+            RemovableChip("关键词：${state.searchQuery}") { onClearSearch() }
         }
         Text(
             text = "清除全部",

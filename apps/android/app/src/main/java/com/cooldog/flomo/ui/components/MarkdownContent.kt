@@ -8,13 +8,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -36,6 +34,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -221,8 +220,9 @@ fun parseMarkdownBlocks(raw: String): List<MdBlock> {
 // Inline Tokenization (Tags, @memo:<ULID>, Links, Code, Bold, Italic, Highlight, Strike)
 // -----------------------------------------------------------------------------
 
+// Bare URLs match only RFC 3986 ASCII URL characters so adjacent CJK text is never swallowed.
 private val INLINE_TOKEN_RE = Regex(
-    """(`[^`\n]+`)|(\[[^\]\n]+\]\((https?://[^\s)]+)\))|(https?://[^\s<>()]+)|(@memo:[0-9A-HJKMNP-TV-Z]{26})|(\*\*[^*\n]+?\*\*)|(~~[^~\n]+?~~)|(==[^=\n]+?==)|(\*[^*\n]+?\*)|(#[A-Za-z0-9_\-\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF][A-Za-z0-9_\-/\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]*)"""
+    """(`[^`\n]+`)|(\[[^\]\n]+\]\((https?://[^\s)]+)\))|(https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)|(@memo:[0-9A-HJKMNP-TV-Z]{26})|(\*\*[^*\n]+?\*\*)|(~~[^~\n]+?~~)|(==[^=\n]+?==)|(\*[^*\n]+?\*)|(#[A-Za-z0-9_\-\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF][A-Za-z0-9_\-/\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]*)"""
 )
 
 fun normalizeParsedTag(rawHashTag: String): String? {
@@ -238,6 +238,21 @@ private fun isTagStartAllowed(text: String, hashIdx: Int): Boolean {
     return !prev.isLetterOrDigit() && prev != '_' && prev != '/' && prev != '#'
 }
 
+internal fun stripTrailingBareUrlPunctuation(raw: String): Pair<String, String> {
+    var end = raw.length
+    while (end > 0) {
+        val ch = raw[end - 1]
+        val shouldTrim = when (ch) {
+            '.', ',', ';', ':', '!', '?' -> true
+            ')' -> raw.substring(0, end).count { it == '(' } < raw.substring(0, end).count { it == ')' }
+            ']' -> raw.substring(0, end).count { it == '[' } < raw.substring(0, end).count { it == ']' }
+            else -> false
+        }
+        if (shouldTrim) end-- else break
+    }
+    return raw.substring(0, end) to raw.substring(end)
+}
+
 fun buildMemoInlineText(
     text: String,
     references: Map<String, FfiMemoSummary>,
@@ -249,23 +264,19 @@ fun buildMemoInlineText(
     var cursor = 0
     val matches = INLINE_TOKEN_RE.findAll(text)
     val kw = highlightKeyword.trim()
+    val kwRegex = if (kw.isNotEmpty()) Regex(Regex.escape(kw), RegexOption.IGNORE_CASE) else null
 
     fun appendPlainWithHighlight(segment: String) {
         if (segment.isEmpty()) return
-        if (kw.isEmpty()) {
+        if (kwRegex == null) {
             append(segment)
             return
         }
-        val lowerSeg = segment.lowercase()
-        val lowerKw = kw.lowercase()
         var pos = 0
-        while (pos < segment.length) {
-            val found = lowerSeg.indexOf(lowerKw, pos)
-            if (found < 0) {
-                append(segment.substring(pos))
-                break
-            }
-            if (found > pos) append(segment.substring(pos, found))
+        for (hit in kwRegex.findAll(segment)) {
+            val start = hit.range.first
+            val endExclusive = hit.range.last + 1
+            if (start > pos) append(segment.substring(pos, start))
             withStyle(
                 SpanStyle(
                     background = FlomoColors.SearchHitBg,
@@ -273,9 +284,12 @@ fun buildMemoInlineText(
                     fontWeight = FontWeight.Medium,
                 )
             ) {
-                append(segment.substring(found, found + kw.length))
+                append(segment.substring(start, endExclusive))
             }
-            pos = found + kw.length
+            pos = endExclusive
+        }
+        if (pos < segment.length) {
+            append(segment.substring(pos))
         }
     }
 
@@ -327,8 +341,7 @@ fun buildMemoInlineText(
             }
             // Bare URL
             m.groups[4] != null -> {
-                val cleanedUrl = raw.trimEnd('.', ',', ';', ')', ']', '。', '，', '！', '？')
-                val trailing = raw.removePrefix(cleanedUrl)
+                val (cleanedUrl, trailing) = stripTrailingBareUrlPunctuation(raw)
                 pushLink(
                     LinkAnnotation.Clickable(
                         tag = "url",
@@ -456,12 +469,12 @@ fun buildMemoInlineText(
 fun MarkdownMemoContent(
     content: String,
     references: List<FfiMemoSummary>,
-    fontScale: Float = 1.0f,
-    highlightKeyword: String = "",
     onTagClick: (String) -> Unit,
     onMemoRefClick: (String) -> Unit,
     onUrlClick: (String) -> Unit,
     modifier: Modifier = Modifier,
+    fontScale: Float = 1.0f,
+    highlightKeyword: String = "",
 ) {
     val blocks = remember(content) { parseMarkdownBlocks(content) }
     val refMap = remember(references) { references.associateBy { it.id } }
@@ -481,9 +494,11 @@ fun MarkdownMemoContent(
                         3 -> 1.05f
                         else -> 1.0f
                     }
-                    val annotated = buildMemoInlineText(
-                        block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
-                    )
+                    val annotated = remember(block.text, refMap, highlightKeyword) {
+                        buildMemoInlineText(
+                            block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                        )
+                    }
                     Text(
                         text = annotated,
                         style = TextStyle(
@@ -496,9 +511,11 @@ fun MarkdownMemoContent(
                 }
 
                 is MdBlock.Paragraph -> {
-                    val annotated = buildMemoInlineText(
-                        block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
-                    )
+                    val annotated = remember(block.text, refMap, highlightKeyword) {
+                        buildMemoInlineText(
+                            block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                        )
+                    }
                     Text(
                         text = annotated,
                         style = TextStyle(
@@ -528,9 +545,11 @@ fun MarkdownMemoContent(
                                     lineHeight = bodyLineHeight,
                                     modifier = Modifier.padding(end = 8.dp, start = 4.dp),
                                 )
-                                val annotated = buildMemoInlineText(
-                                    item.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
-                                )
+                                val annotated = remember(item.text, refMap, highlightKeyword) {
+                                    buildMemoInlineText(
+                                        item.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                                    )
+                                }
                                 Text(
                                     text = annotated,
                                     style = TextStyle(
@@ -560,9 +579,11 @@ fun MarkdownMemoContent(
                                     lineHeight = bodyLineHeight,
                                     modifier = Modifier.padding(end = 6.dp, start = 2.dp),
                                 )
-                                val annotated = buildMemoInlineText(
-                                    text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
-                                )
+                                val annotated = remember(text, refMap, highlightKeyword) {
+                                    buildMemoInlineText(
+                                        text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                                    )
+                                }
                                 Text(
                                     text = annotated,
                                     style = TextStyle(
@@ -620,9 +641,11 @@ fun MarkdownMemoContent(
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             block.lines.forEach { qLine ->
-                                val annotated = buildMemoInlineText(
-                                    qLine, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
-                                )
+                                val annotated = remember(qLine, refMap, highlightKeyword) {
+                                    buildMemoInlineText(
+                                        qLine, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                                    )
+                                }
                                 Text(
                                     text = annotated,
                                     style = TextStyle(
@@ -660,6 +683,31 @@ fun MarkdownMemoContent(
     }
 }
 
+private fun estimateVisualUnits(text: String): Float {
+    var units = 0f
+    for (ch in text) {
+        units += if (ch.code > 0x2E7F) 1.85f else 1.0f
+    }
+    return units
+}
+
+private fun computeAlignedColumnWidths(
+    headers: List<String>,
+    rows: List<List<String>>,
+    fontScale: Float,
+): List<Dp> {
+    return List(headers.size) { colIdx ->
+        var maxUnits = estimateVisualUnits(headers[colIdx])
+        for (row in rows) {
+            val cell = row.getOrElse(colIdx) { "" }
+            val u = estimateVisualUnits(cell)
+            if (u > maxUnits) maxUnits = u
+        }
+        val estimatedDp = (maxUnits * 7.8f * fontScale + 26f).coerceIn(84f, 200f)
+        estimatedDp.dp
+    }
+}
+
 @Composable
 private fun MarkdownGfmTable(
     headers: List<String>,
@@ -674,6 +722,9 @@ private fun MarkdownGfmTable(
     val borderColor = Color(0xFFE2E6EA)
     val cellSize = (13.5f * fontScale).sp
     val cellLineHeight = (19f * fontScale).sp
+    val colWidths = remember(headers, rows, fontScale) {
+        computeAlignedColumnWidths(headers, rows, fontScale)
+    }
 
     Box(
         modifier = Modifier
@@ -700,15 +751,18 @@ private fun MarkdownGfmTable(
                                 .background(borderColor),
                         )
                     }
+                    val annotated = remember(cell, references, highlightKeyword) {
+                        buildMemoInlineText(
+                            cell, references, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                        )
+                    }
                     Box(
                         modifier = Modifier
-                            .widthIn(min = 84.dp, max = 200.dp)
+                            .width(colWidths[idx])
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                     ) {
                         Text(
-                            text = buildMemoInlineText(
-                                cell, references, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
-                            ),
+                            text = annotated,
                             style = TextStyle(
                                 fontSize = cellSize,
                                 lineHeight = cellLineHeight,
@@ -736,15 +790,18 @@ private fun MarkdownGfmTable(
                                     .background(borderColor),
                             )
                         }
+                        val annotated = remember(cell, references, highlightKeyword) {
+                            buildMemoInlineText(
+                                cell, references, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                            )
+                        }
                         Box(
                             modifier = Modifier
-                                .widthIn(min = 84.dp, max = 200.dp)
+                                .width(colWidths[idx])
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                         ) {
                             Text(
-                                text = buildMemoInlineText(
-                                    cell, references, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
-                                ),
+                                text = annotated,
                                 style = TextStyle(
                                     fontSize = cellSize,
                                     lineHeight = cellLineHeight,

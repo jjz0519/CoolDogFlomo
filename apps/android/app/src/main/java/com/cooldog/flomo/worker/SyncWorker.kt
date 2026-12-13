@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.cooldog.flomo.CoolDogApp
+import com.cooldog.flomo.data.BackgroundSyncOutcome
 
 class SyncWorker(
     appContext: Context,
@@ -16,11 +17,20 @@ class SyncWorker(
         if (!cfg.isReady) {
             return Result.success()
         }
-        val res = app.syncCoordinator.runBackgroundWorkerSync()
-        return if (res.isSuccess) {
-            Result.success()
-        } else {
-            Result.retry()
+        return when (app.syncCoordinator.runBackgroundWorkerSync()) {
+            BackgroundSyncOutcome.SUCCESS -> Result.success()
+            BackgroundSyncOutcome.PERMANENT_FAILURE -> Result.failure()
+            BackgroundSyncOutcome.RETRY -> {
+                if (runAttemptCount >= MAX_RETRY_ATTEMPTS) {
+                    Result.failure()
+                } else {
+                    Result.retry()
+                }
+            }
         }
+    }
+
+    companion object {
+        private const val MAX_RETRY_ATTEMPTS = 5
     }
 }

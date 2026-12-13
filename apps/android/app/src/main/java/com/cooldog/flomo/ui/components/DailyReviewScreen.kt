@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -52,6 +54,7 @@ private fun reviewReasonLabel(reason: String): String = when (reason) {
     else -> "久未回看"
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DailyReviewScreen(
     review: FfiDailyReviewResult?,
@@ -238,11 +241,12 @@ fun DailyReviewScreen(
                         onToast = onToast,
                     )
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         ReviewActionChip(
                             icon = Icons.AutoMirrored.Outlined.Comment,

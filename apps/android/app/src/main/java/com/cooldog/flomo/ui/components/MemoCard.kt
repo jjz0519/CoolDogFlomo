@@ -80,11 +80,6 @@ import uniffi.core_uniffi.FfiMemoSummary
 fun MemoCard(
     memo: FfiMemoDetail,
     repository: CoolDogRepository,
-    fontScale: Float = 1.0f,
-    isTrash: Boolean = false,
-    focused: Boolean = false,
-    collapsible: Boolean = true,
-    highlightKeyword: String = "",
     onTagClick: (String) -> Unit,
     onJumpMemo: (String) -> Unit,
     onUrlClick: (String) -> Unit,
@@ -98,6 +93,11 @@ fun MemoCard(
     onPurge: (String) -> Unit,
     onToast: (String) -> Unit,
     modifier: Modifier = Modifier,
+    fontScale: Float = 1.0f,
+    isTrash: Boolean = false,
+    focused: Boolean = false,
+    collapsible: Boolean = true,
+    highlightKeyword: String = "",
 ) {
     val context = LocalContext.current
     var menuExpanded by remember { mutableStateOf(false) }

@@ -1,10 +1,14 @@
 package com.cooldog.flomo.ui.components
 
 import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -36,14 +40,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.theme.FlomoColors
 import uniffi.core_uniffi.FfiAttachment
+import kotlin.math.abs
 
 @Composable
 fun LightboxDialog(
@@ -58,55 +64,50 @@ fun LightboxDialog(
         pageCount = { attachments.size },
     )
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black),
-        ) {
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier.fillMaxSize(),
-            ) { page ->
-                ZoomableAttachmentPage(
-                    attachment = attachments[page],
-                    repository = repository,
-                    onSingleTap = onDismiss,
-                )
-            }
+    BackHandler(onBack = onDismiss)
 
-            // Top overlay: counter + close
-            Row(
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            ZoomableAttachmentPage(
+                attachment = attachments[page],
+                repository = repository,
+                isCurrentPage = pagerState.currentPage == page,
+                onSingleTap = onDismiss,
+            )
+        }
+
+        // Top overlay: counter + close
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "${pagerState.currentPage + 1} / ${attachments.size}",
+                color = Color.White,
+                fontSize = 14.sp,
+            )
+            IconButton(
+                onClick = onDismiss,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                    .size(38.dp)
+                    .background(Color.White.copy(alpha = 0.16f), CircleShape),
             ) {
-                Text(
-                    text = "${pagerState.currentPage + 1} / ${attachments.size}",
-                    color = Color.White,
-                    fontSize = 14.sp,
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = "关闭",
+                    tint = Color.White,
                 )
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .background(Color.White.copy(alpha = 0.16f), CircleShape),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        contentDescription = "关闭",
-                        tint = Color.White,
-                    )
-                }
             }
         }
     }
@@ -116,6 +117,7 @@ fun LightboxDialog(
 private fun ZoomableAttachmentPage(
     attachment: FfiAttachment,
     repository: CoolDogRepository,
+    isCurrentPage: Boolean,
     onSingleTap: () -> Unit,
 ) {
     var bitmap by remember(attachment.id) {
@@ -127,6 +129,15 @@ private fun ZoomableAttachmentPage(
     var loadingFull by remember(attachment.id) { mutableStateOf(true) }
     var scale by remember(attachment.id) { mutableFloatStateOf(1f) }
     var offset by remember(attachment.id) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // Reset zoom when swiping away to another page
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage && scale != 1f) {
+            scale = 1f
+            offset = Offset.Zero
+        }
+    }
 
     LaunchedEffect(attachment.id) {
         loadingFull = true
@@ -137,9 +148,22 @@ private fun ZoomableAttachmentPage(
         loadingFull = false
     }
 
+    fun clampOffset(raw: Offset, curScale: Float): Offset {
+        if (curScale <= 1.01f || containerSize.width <= 0 || containerSize.height <= 0) {
+            return Offset.Zero
+        }
+        val maxX = containerSize.width * (curScale - 1f) / 2f
+        val maxY = containerSize.height * (curScale - 1f) / 2f
+        return Offset(
+            x = raw.x.coerceIn(-maxX, maxX),
+            y = raw.y.coerceIn(-maxY, maxY),
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onSizeChanged { containerSize = it }
             .pointerInput(attachment.id) {
                 detectTapGestures(
                     onTap = { onSingleTap() },
@@ -149,19 +173,48 @@ private fun ZoomableAttachmentPage(
                             offset = Offset.Zero
                         } else {
                             scale = 2.5f
+                            offset = Offset.Zero
                         }
                     },
                 )
             }
             .pointerInput(attachment.id) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                    scale = nextScale
-                    offset = if (nextScale > 1.01f) {
-                        Offset(offset.x + pan.x, offset.y + pan.y)
-                    } else {
-                        Offset.Zero
-                    }
+                // Only consume drags when pinching (2+ fingers) or zoomed in;
+                // at 1x zoom, single-finger horizontal swipes pass through to HorizontalPager.
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val activePointers = event.changes.count { it.pressed }
+                        val zoomChange = event.calculateZoom()
+                        val panChange = event.calculatePan()
+
+                        val shouldHandleTransform = activePointers >= 2 || scale > 1.01f || abs(zoomChange - 1f) > 0.01f
+                        if (shouldHandleTransform) {
+                            val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+                            val maxX = if (containerSize.width > 0) containerSize.width * (nextScale - 1f) / 2f else 0f
+                            val proposed = if (nextScale > 1.01f) {
+                                Offset(offset.x + panChange.x, offset.y + panChange.y)
+                            } else {
+                                Offset.Zero
+                            }
+                            val atHorizontalEdge = activePointers == 1 &&
+                                nextScale > 1.01f &&
+                                ((offset.x >= maxX - 1f && panChange.x > 0f) ||
+                                    (offset.x <= -maxX + 1f && panChange.x < 0f))
+
+                            scale = nextScale
+                            offset = clampOffset(proposed, nextScale)
+
+                            if (!atHorizontalEdge) {
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) {
+                                        change.consume()
+                                    }
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
                 }
             },
         contentAlignment = Alignment.Center,
