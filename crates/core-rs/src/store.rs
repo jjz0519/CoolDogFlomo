@@ -1334,10 +1334,23 @@ impl CoolDogStore {
 
     /// Return calendar heatmap & stats for ONLY the current calendar month in the bucket timezone.
     pub fn get_current_month_heatmap(&self) -> CoreResult<MonthStats> {
+        let today = today_in_tz(BUCKET_TIMEZONE);
+        self.get_month_heatmap(today.year(), today.month())
+    }
+
+    /// Return calendar heatmap & stats for a specific calendar month `(year, month)` in the bucket timezone.
+    pub fn get_month_heatmap(&self, year: i32, month: u32) -> CoreResult<MonthStats> {
+        if !(1..=12).contains(&month) {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid month: {month} (expected 1..=12)"
+            )));
+        }
+        if !(1970..=9999).contains(&year) {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid year: {year} (expected 1970..=9999)"
+            )));
+        }
         let tz = BUCKET_TIMEZONE;
-        let today = today_in_tz(tz);
-        let year = today.year();
-        let month = today.month();
         let total_days = days_in_month(year, month);
         let first_date = format!("{year:04}-{month:02}-01");
         let last_date = format!("{year:04}-{month:02}-{total_days:02}");

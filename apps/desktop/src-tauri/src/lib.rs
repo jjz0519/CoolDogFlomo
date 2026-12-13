@@ -657,6 +657,24 @@ async fn get_current_month_heatmap(state: State<'_, AppState>) -> Result<MonthSt
 }
 
 #[tauri::command]
+async fn get_month_heatmap(
+    state: State<'_, AppState>,
+    year: i32,
+    month: u32,
+) -> Result<MonthStats, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_month_heatmap(year, month)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
 async fn get_calendar_stats(state: State<'_, AppState>) -> Result<CalendarStatsBundle, String> {
     let store = Arc::clone(&state.store);
     tauri::async_runtime::spawn_blocking(move || {
@@ -1139,6 +1157,7 @@ pub fn run() {
             get_overview_stats,
             get_heatmap,
             get_current_month_heatmap,
+            get_month_heatmap,
             get_calendar_stats,
             get_daily_review,
             random_walk_next,

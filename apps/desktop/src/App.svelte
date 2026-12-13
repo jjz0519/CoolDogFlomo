@@ -153,6 +153,9 @@
     trash_count: 0,
   });
   let monthHeatmap = $state<MonthStats | null>(null);
+  let viewedMonth = $state<{ year: number; month: number } | null>(null);
+  let currentMonthAnchor = $state<{ year: number; month: number } | null>(null);
+  let monthHeatmapSeq = 0;
   let calendarStats = $state<CalendarStatsBundle | null>(null);
   let tagTree = $state<TagTreeNode[]>([]);
   let dailyReview = $state<DailyReviewResult | null>(null);
@@ -324,16 +327,81 @@
       highlightKeyword.length > 0
   );
 
+  let isCurrentMonth = $derived(
+    viewedMonth === null ||
+      (currentMonthAnchor !== null &&
+        viewedMonth.year === currentMonthAnchor.year &&
+        viewedMonth.month === currentMonthAnchor.month)
+  );
+
+  async function loadMonthHeatmap(target: { year: number; month: number } | null) {
+    const reqSeq = ++monthHeatmapSeq;
+    try {
+      const mh = target
+        ? await api.getMonthHeatmap(target.year, target.month)
+        : await api.getCurrentMonthHeatmap();
+      if (reqSeq !== monthHeatmapSeq) return;
+      monthHeatmap = mh;
+      if (!target) {
+        currentMonthAnchor = { year: mh.year, month: mh.month };
+      }
+    } catch (e) {
+      if (reqSeq === monthHeatmapSeq) {
+        showToast(`加载月份日历失败：${String(e)}`);
+      }
+    }
+  }
+
+  function handleStepMonth(delta: number) {
+    const base =
+      viewedMonth ??
+      (monthHeatmap
+        ? { year: monthHeatmap.year, month: monthHeatmap.month }
+        : currentMonthAnchor);
+    if (!base) return;
+    const totalMonths = base.year * 12 + (base.month - 1) + delta;
+    const nextYear = Math.floor(totalMonths / 12);
+    const nextMonth = (((totalMonths % 12) + 12) % 12) + 1;
+    if (nextYear < 1970 || nextYear > 9999) return;
+
+    if (
+      currentMonthAnchor &&
+      nextYear === currentMonthAnchor.year &&
+      nextMonth === currentMonthAnchor.month
+    ) {
+      viewedMonth = null;
+      void loadMonthHeatmap(null);
+    } else {
+      const target = { year: nextYear, month: nextMonth };
+      viewedMonth = target;
+      void loadMonthHeatmap(target);
+    }
+  }
+
+  function handleResetMonth() {
+    viewedMonth = null;
+    void loadMonthHeatmap(null);
+  }
+
   async function refreshSidebarMeta(includeSettings = false) {
+    const monthReqSeq = ++monthHeatmapSeq;
+    const targetMonth = viewedMonth;
     const tasks = [
       api.getOverviewStats(),
-      api.getCurrentMonthHeatmap(),
+      targetMonth
+        ? api.getMonthHeatmap(targetMonth.year, targetMonth.month)
+        : api.getCurrentMonthHeatmap(),
       api.getTagTree(),
       api.getSyncStatus(),
     ] as const;
     const [ov, mh, tree, syncSnap] = await Promise.all(tasks);
     stats = ov;
-    monthHeatmap = mh;
+    if (monthReqSeq === monthHeatmapSeq) {
+      monthHeatmap = mh;
+      if (!targetMonth) {
+        currentMonthAnchor = { year: mh.year, month: mh.month };
+      }
+    }
     tagTree = tree;
     syncStatus = syncSnap;
     if (includeSettings) {
@@ -609,8 +677,29 @@
 
   function handleSelectDate(date: string | null) {
     selectedDate = date;
-    if (date && (activeView === "daily_review" || activeView === "random_walk" || activeView === "trash")) {
-      activeView = "all";
+    if (date) {
+      const match = /^(\d{4})-(\d{2})-\d{2}$/.exec(date);
+      if (match) {
+        const y = Number(match[1]);
+        const mo = Number(match[2]);
+        if (!monthHeatmap || monthHeatmap.year !== y || monthHeatmap.month !== mo) {
+          if (
+            currentMonthAnchor &&
+            currentMonthAnchor.year === y &&
+            currentMonthAnchor.month === mo
+          ) {
+            viewedMonth = null;
+            void loadMonthHeatmap(null);
+          } else {
+            const target = { year: y, month: mo };
+            viewedMonth = target;
+            void loadMonthHeatmap(target);
+          }
+        }
+      }
+      if (activeView === "daily_review" || activeView === "random_walk" || activeView === "trash") {
+        activeView = "all";
+      }
     }
     void loadCurrentViewData();
   }
@@ -773,12 +862,15 @@
     {activeView}
     {stats}
     {monthHeatmap}
+    {isCurrentMonth}
     {tagTree}
     {selectedTags}
     {selectedDate}
     {syncStatus}
     onSelectView={handleSelectView}
     onSelectDate={handleSelectDate}
+    onStepMonth={handleStepMonth}
+    onResetMonth={handleResetMonth}
     onSelectTag={handleSelectTag}
     onToggleTagPin={handleToggleTagPin}
     onRenameTag={openRenameModal}

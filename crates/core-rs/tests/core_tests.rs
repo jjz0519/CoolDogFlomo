@@ -680,4 +680,59 @@ fn audit_regressions_created_at_rename_tag_review_and_bounds() {
     assert!(store.mark_reviewed(&doomed.memo.id).is_err());
 }
 
+#[test]
+fn month_heatmap_queries_arbitrary_months_and_validates_bounds() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+
+    store
+        .create_memo(CreateMemoInput {
+            content: "二月记录".into(),
+            created_at: Some("2024-02-29T00:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .create_memo(CreateMemoInput {
+            content: "十一月记录一".into(),
+            created_at: Some("2026-11-10T01:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .create_memo(CreateMemoInput {
+            content: "十一月记录二".into(),
+            created_at: Some("2026-11-10T02:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Leap-year February should have 29 days and include the 2024-02-29 memo
+    let feb_2024 = store.get_month_heatmap(2024, 2).unwrap();
+    assert_eq!(feb_2024.year, 2024);
+    assert_eq!(feb_2024.month, 2);
+    assert_eq!(feb_2024.days.len(), 29);
+    assert_eq!(feb_2024.memo_count, 1);
+    assert_eq!(feb_2024.active_days, 1);
+
+    // November 2026 should count both memos on the same active day
+    let nov_2026 = store.get_month_heatmap(2026, 11).unwrap();
+    assert_eq!(nov_2026.year, 2026);
+    assert_eq!(nov_2026.month, 11);
+    assert_eq!(nov_2026.days.len(), 30);
+    assert_eq!(nov_2026.memo_count, 2);
+    assert_eq!(nov_2026.active_days, 1);
+
+    // Empty month returns zero counts with full calendar days
+    let oct_2026 = store.get_month_heatmap(2026, 10).unwrap();
+    assert_eq!(oct_2026.days.len(), 31);
+    assert_eq!(oct_2026.memo_count, 0);
+    assert_eq!(oct_2026.active_days, 0);
+
+    // Out-of-range month/year rejected cleanly
+    assert!(store.get_month_heatmap(2026, 0).is_err());
+    assert!(store.get_month_heatmap(2026, 13).is_err());
+    assert!(store.get_month_heatmap(1969, 12).is_err());
+}
+
 

@@ -29,12 +29,15 @@
     activeView: NavView;
     stats: OverviewStats;
     monthHeatmap: MonthStats | null;
+    isCurrentMonth?: boolean;
     tagTree: TagTreeNode[];
     selectedTags: string[];
     selectedDate: string | null;
     syncStatus: SyncStatusSnapshot;
     onSelectView: (view: NavView) => void;
     onSelectDate: (date: string | null) => void;
+    onStepMonth: (delta: number) => void;
+    onResetMonth: () => void;
     onSelectTag: (path: string, multi: boolean) => void;
     onToggleTagPin: (path: string) => void;
     onRenameTag: (path: string) => void;
@@ -49,12 +52,15 @@
     activeView,
     stats,
     monthHeatmap,
+    isCurrentMonth = true,
     tagTree,
     selectedTags,
     selectedDate,
     syncStatus,
     onSelectView,
     onSelectDate,
+    onStepMonth,
+    onResetMonth,
     onSelectTag,
     onToggleTagPin,
     onRenameTag,
@@ -151,12 +157,15 @@
     </button>
   </div>
 
-  <!-- Current-Month Calendar Heatmap -->
+  <!-- Monthly Calendar Heatmap -->
   <div class="heatmap-box">
     <Heatmap
       monthStats={monthHeatmap}
       {selectedDate}
+      {isCurrentMonth}
       {onSelectDate}
+      {onStepMonth}
+      onResetToCurrentMonth={onResetMonth}
       onOpenAllStats={onOpenStatsModal}
     />
   </div>

@@ -283,6 +283,8 @@ export const api = {
   getOverviewStats: () => invoke<OverviewStats>("get_overview_stats"),
   getHeatmap: (days = 91) => invoke<HeatmapDay[]>("get_heatmap", { days }),
   getCurrentMonthHeatmap: () => invoke<MonthStats>("get_current_month_heatmap"),
+  getMonthHeatmap: (year: number, month: number) =>
+    invoke<MonthStats>("get_month_heatmap", { year, month }),
   getCalendarStats: () => invoke<CalendarStatsBundle>("get_calendar_stats"),
 
   getDailyReview: () => invoke<DailyReviewResult>("get_daily_review"),
