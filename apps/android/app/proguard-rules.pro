@@ -11,6 +11,12 @@
 # Keep WorkManager worker constructor
 -keep class com.cooldog.flomo.worker.SyncWorker { *; }
 
+# Keep RoomDatabase subclass no-arg constructors (Room 2.6.x bundled consumer rules
+# omit <init>() under AGP 9 / R8 full mode, causing WorkDatabase_Impl NoSuchMethodException)
+-keep class * extends androidx.room.RoomDatabase {
+    <init>();
+}
+
 -dontwarn java.awt.**
 -dontwarn javax.swing.**
 -dontwarn com.sun.jna.**
