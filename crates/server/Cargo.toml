@@ -48,5 +48,6 @@ ulid.workspace = true
 
 [dev-dependencies]
 core-rs = { path = "../core-rs", features = ["sync-http"] }
+core-uniffi = { path = "../core-uniffi" }
 image.workspace = true
 tempfile = "3.14"

@@ -40,6 +40,8 @@ apps/android/local.properties
 secrets.json
 *.pem
 *.key
+*.keystore
+*.jks
 
 # OS / Editor
 .DS_Store

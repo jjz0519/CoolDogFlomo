@@ -1,0 +1,78 @@
+package com.cooldog.flomo.data
+
+import android.content.Context
+import android.os.Build
+
+data class SyncSettingsConfig(
+    val enabled: Boolean,
+    val serverUrl: String,
+    val deviceName: String,
+    val hasToken: Boolean,
+) {
+    val isConfigured: Boolean get() = serverUrl.isNotBlank() && hasToken
+    val isReady: Boolean get() = enabled && isConfigured
+}
+
+class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    var syncEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SYNC_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_SYNC_ENABLED, value).apply()
+
+    var serverUrl: String
+        get() = prefs.getString(KEY_SERVER_URL, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_SERVER_URL, value.trim().trimEnd('/')).apply()
+
+    var deviceName: String
+        get() {
+            val saved = prefs.getString(KEY_DEVICE_NAME, null)
+            if (!saved.isNullOrBlank()) return saved
+            return defaultDeviceName()
+        }
+        set(value) = prefs.edit().putString(KEY_DEVICE_NAME, value.trim()).apply()
+
+    var launchToCapture: Boolean
+        get() = prefs.getBoolean(KEY_LAUNCH_TO_CAPTURE, false)
+        set(value) = prefs.edit().putBoolean(KEY_LAUNCH_TO_CAPTURE, value).apply()
+
+    /** Font size multiplier for memo card body: 0.9f, 1.0f, 1.1f, 1.2f */
+    var memoFontScale: Float
+        get() = prefs.getFloat(KEY_MEMO_FONT_SCALE, 1.0f).coerceIn(0.85f, 1.35f)
+        set(value) = prefs.edit().putFloat(KEY_MEMO_FONT_SCALE, value.coerceIn(0.85f, 1.35f)).apply()
+
+    var lastSyncAt: String?
+        get() = prefs.getString(KEY_LAST_SYNC_AT, null)
+        set(value) = prefs.edit().putString(KEY_LAST_SYNC_AT, value).apply()
+
+    fun getSyncConfig(): SyncSettingsConfig = SyncSettingsConfig(
+        enabled = syncEnabled,
+        serverUrl = serverUrl,
+        deviceName = deviceName,
+        hasToken = tokenStore.hasToken(),
+    )
+
+    fun loadMasterToken(): String? = tokenStore.loadToken()
+
+    fun saveMasterToken(token: String) = tokenStore.saveToken(token)
+
+    fun clearMasterToken() {
+        tokenStore.clearToken()
+        syncEnabled = false
+    }
+
+    companion object {
+        private const val PREFS_NAME = "cooldog_flomo_prefs"
+        private const val KEY_SYNC_ENABLED = "sync_enabled"
+        private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_LAUNCH_TO_CAPTURE = "launch_to_capture"
+        private const val KEY_MEMO_FONT_SCALE = "memo_font_scale"
+        private const val KEY_LAST_SYNC_AT = "last_sync_at"
+
+        fun defaultDeviceName(): String {
+            val model = Build.MODEL?.trim().orEmpty()
+            return if (model.isNotEmpty()) "Android ($model)" else "Android"
+        }
+    }
+}

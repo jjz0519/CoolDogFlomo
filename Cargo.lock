@@ -432,6 +432,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "core-rs",
+ "core-uniffi",
  "flate2",
  "hex",
  "image",
@@ -479,8 +480,10 @@ name = "core-uniffi"
 version = "0.1.0"
 dependencies = [
  "core-rs",
+ "image",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "uniffi",
 ]
 

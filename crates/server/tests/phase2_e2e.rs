@@ -728,3 +728,112 @@ async fn upload_for_purged_memo_is_recorded_deleted_and_retries_reuse_drive_file
     assert_eq!(server_att.remote.drive_file_id.as_deref(), Some(orphan_id.as_str()));
     assert_eq!(srv.drive.all_files().await.len(), 2, "original reused, only the thumb is new");
 }
+
+#[tokio::test]
+async fn android_uniffi_client_bidirectional_sync_with_desktop() {
+    let srv = spawn_test_server(true).await;
+
+    let desktop_dir = TempDir::new().unwrap();
+    let android_dir = TempDir::new().unwrap();
+    let desktop_store = Arc::new(Mutex::new(CoolDogStore::open(desktop_dir.path()).unwrap()));
+    let desktop_client = make_client(&srv.base_url, "Windows-Desktop");
+
+    // 1. Desktop creates a memo with an image attachment and syncs to server.
+    let desk_att = desktop_store
+        .lock()
+        .unwrap()
+        .stage_attachment(&sample_png_bytes(48, 207, 121))
+        .unwrap();
+    let desk_memo = desktop_store
+        .lock()
+        .unwrap()
+        .create_memo(CreateMemoInput {
+            content: "来自 Windows 桌面端的卡片 #工作/桌面".into(),
+            attachment_ids: vec![desk_att.id.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    let rep_desk = desktop_client.sync_once(&desktop_store).await.unwrap();
+    assert_eq!(rep_desk.pushed_mutations, 1);
+    assert_eq!(rep_desk.uploaded_attachments, 1);
+
+    // 2. Android UniFFI CoolDogClient tests connection, pulls desktop memo, downloads image on demand,
+    //    creates a mobile memo with a photo, and pushes back to server.
+    let base_url = srv.base_url.clone();
+    let android_path = android_dir.path().to_string_lossy().to_string();
+    let desk_memo_id = desk_memo.memo.id.clone();
+    let desk_att_id = desk_att.id.clone();
+    let mobile_img = sample_png_bytes(30, 120, 240);
+
+    let mobile_memo_id = tokio::task::spawn_blocking(move || {
+        core_uniffi::test_sync_connection(
+            base_url.clone(),
+            TEST_MASTER_TOKEN.into(),
+            "Android-Pixel".into(),
+        )
+        .unwrap();
+
+        let android = core_uniffi::CoolDogClient::open(android_path).unwrap();
+        let pull_rep = android
+            .sync_once(
+                base_url.clone(),
+                TEST_MASTER_TOKEN.into(),
+                "Android-Pixel".into(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(pull_rep.pulled_memos, 1);
+        assert_eq!(pull_rep.pulled_attachments, 1);
+
+        let pulled = android.get_memo(desk_memo_id).unwrap();
+        assert!(pulled.content.contains("来自 Windows 桌面端"));
+        assert_eq!(pulled.attachments.len(), 1);
+
+        // On-demand Drive proxy thumbnail & full image fetch via UniFFI
+        let thumb_data = android
+            .ensure_attachment_bytes(
+                Some(base_url.clone()),
+                Some(TEST_MASTER_TOKEN.into()),
+                Some("Android-Pixel".into()),
+                desk_att_id.clone(),
+                true,
+            )
+            .unwrap();
+        assert!(!thumb_data.bytes.is_empty());
+        assert!(!thumb_data.is_fallback);
+
+        // Android stages a photo & creates a new memo offline, then syncs back
+        let staged = android.stage_attachment(mobile_img).unwrap();
+        let created = android
+            .create_memo(
+                "手机端离线速记 #移动/随想".into(),
+                None,
+                vec![staged.id],
+            )
+            .unwrap();
+        assert!(android.count_pending_sync().unwrap() >= 2);
+
+        let push_rep = android
+            .sync_once(
+                base_url,
+                TEST_MASTER_TOKEN.into(),
+                "Android-Pixel".into(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(push_rep.pushed_mutations, 1);
+        assert_eq!(push_rep.uploaded_attachments, 1);
+        assert_eq!(android.count_pending_sync().unwrap(), 0);
+        created.id
+    })
+    .await
+    .unwrap();
+
+    // 3. Desktop pulls Android's memo & attachment metadata cleanly (5s cursor rewind may idempotently replay desktop's own recent memo).
+    let rep_desk_pull = desktop_client.sync_once(&desktop_store).await.unwrap();
+    assert!(rep_desk_pull.pulled_memos >= 1);
+    assert!(rep_desk_pull.pulled_attachments >= 1);
+    let on_desk = desktop_store.lock().unwrap().get_memo(&mobile_memo_id).unwrap();
+    assert!(on_desk.memo.content.contains("手机端离线速记"));
+    assert_eq!(on_desk.attachments.len(), 1);
+}

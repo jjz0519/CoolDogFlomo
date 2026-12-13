@@ -16,7 +16,7 @@ CoolDogFlomo/
 │   └── server/                 # GCP Cloud Run server (Sync API, Webhook, Drive mirror/attachments/backups, /internal/flush)
 ├── apps/
 │   ├── desktop/                # Windows desktop app (Tauri v2 + Svelte 5 + Tiptap + Credential Manager sync)
-│   └── android/bindings-smoke/ # UniFFI Kotlin CRUD smoke test harness
+│   └── android/                # Android app (Kotlin + Jetpack Compose + UniFFI + Keystore + WorkManager)
 ├── infra/
 │   └── cloudrun/               # Dockerfile, Firestore composite indexes, deploy scripts & operations guide
 └── scripts/
@@ -60,13 +60,17 @@ pnpm --dir apps/desktop build
 pnpm --dir apps/desktop tauri dev
 ```
 
-### Android Cross-Compilation & UniFFI Kotlin Bindings
+### Android Cross-Compilation, UniFFI Bindings & APK Build
 ```powershell
-# Cross-compile libcore_uniffi.so for aarch64-linux-android
-pwsh -File scripts/build-android-uniffi.ps1
+# 1. Cross-compile libcore_uniffi.so for aarch64-linux-android, copy into app jniLibs, and regenerate Kotlin bindings
+pwsh -File scripts/build-android-uniffi.ps1 -InstallAppLibs
 
-# Generate Kotlin bindings
-cargo run -p core-uniffi --features bindgen-cli --bin uniffi-bindgen -- `
-  generate --library target/debug/core_uniffi.dll --language kotlin `
-  --out-dir apps/android/bindings-smoke/generated
+# 2. Run Android JVM unit tests & build directly installable Debug + Release APKs
+Push-Location apps/android
+.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease
+Pop-Location
 ```
+
+Output APKs:
+- `apps/android/app/build/outputs/apk/release/app-release.apk`
+- `apps/android/app/build/outputs/apk/debug/app-debug.apk`

@@ -18,9 +18,11 @@ default = []
 bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
-core-rs = { path = "../core-rs" }
+core-rs = { path = "../core-rs", features = ["sync-http"] }
 thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 uniffi.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 tempfile = "3.14"
