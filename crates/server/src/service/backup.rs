@@ -1,7 +1,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 
-use core_rs::time::{now_utc_iso, BUCKET_TIMEZONE_NAME};
-use core_rs::{BackupLine, SyncCursor};
+use chrono::Duration;
+use core_rs::time::{now_utc_iso, parse_utc_iso, BUCKET_TIMEZONE_NAME};
+use core_rs::{BackupLine, RemoteAttachment, RemoteMemo, RemoteSetting, RemoteTag, SyncCursor};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -10,6 +11,21 @@ use crate::error::{ServerError, ServerResult};
 use crate::repository::CloudRepository;
 
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
+const RESTORE_BATCH_SIZE: usize = 300;
+
+/// Check whether a weekly backup is due (>= 7 days since `last_backup_at`).
+pub fn is_backup_due(last_backup_at: Option<&str>, now_iso: &str) -> bool {
+    let Some(last) = last_backup_at else {
+        return true;
+    };
+    let Ok(last_dt) = parse_utc_iso(last) else {
+        return true;
+    };
+    let Ok(now_dt) = parse_utc_iso(now_iso) else {
+        return true;
+    };
+    now_dt - last_dt >= Duration::days(7)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RestoreStats {
@@ -94,7 +110,8 @@ pub async fn export_backup_jsonl_gz(repo: &dyn CloudRepository) -> ServerResult<
         .map_err(|e| ServerError::Internal(format!("failed to finalize gzip backup: {e}")))
 }
 
-/// Restore a `.jsonl.gz` backup stream into `repo`:
+/// Restore a `.jsonl.gz` backup stream into `repo` in chunks (up to 300 docs per batch commit):
+/// - Validates `Meta.version == BACKUP_FORMAT_VERSION`
 /// - Restores settings, tags, attachments, and memos (marking active non-empty memos `embedding_pending = true`)
 /// - Marks all historical months `dirty = true` so `/internal/flush` can regenerate Drive mirrors.
 pub async fn restore_backup_jsonl_gz<R: Read>(
@@ -104,6 +121,11 @@ pub async fn restore_backup_jsonl_gz<R: Read>(
     let decoder = GzDecoder::new(reader);
     let buf = BufReader::new(decoder);
     let mut stats = RestoreStats::default();
+
+    let mut memos: Vec<RemoteMemo> = Vec::new();
+    let mut attachments: Vec<RemoteAttachment> = Vec::new();
+    let mut tags: Vec<RemoteTag> = Vec::new();
+    let mut settings: Vec<RemoteSetting> = Vec::new();
 
     for (line_no, line_res) in buf.lines().enumerate() {
         let line = line_res.map_err(|e| {
@@ -118,24 +140,46 @@ pub async fn restore_backup_jsonl_gz<R: Read>(
         })?;
 
         match record {
-            BackupLine::Meta { .. } => {}
+            BackupLine::Meta { version, .. } => {
+                if version != BACKUP_FORMAT_VERSION {
+                    return Err(ServerError::BadRequest(format!(
+                        "unsupported backup format version {version} (expected {BACKUP_FORMAT_VERSION})"
+                    )));
+                }
+            }
             BackupLine::Setting(s) => {
-                repo.restore_setting(s).await?;
+                settings.push(s);
                 stats.settings_restored += 1;
             }
             BackupLine::Tag(t) => {
-                repo.restore_tag(t).await?;
+                tags.push(t);
                 stats.tags_restored += 1;
             }
             BackupLine::Attachment(a) => {
-                repo.restore_attachment(a).await?;
+                attachments.push(a);
                 stats.attachments_restored += 1;
             }
             BackupLine::Memo(m) => {
-                repo.restore_memo(m).await?;
+                memos.push(m);
                 stats.memos_restored += 1;
             }
         }
+
+        let pending = memos.len() + attachments.len() + tags.len() + settings.len();
+        if pending >= RESTORE_BATCH_SIZE {
+            repo.restore_batch(
+                std::mem::take(&mut memos),
+                std::mem::take(&mut attachments),
+                std::mem::take(&mut tags),
+                std::mem::take(&mut settings),
+            )
+            .await?;
+        }
+    }
+
+    if !memos.is_empty() || !attachments.is_empty() || !tags.is_empty() || !settings.is_empty() {
+        repo.restore_batch(memos, attachments, tags, settings)
+            .await?;
     }
 
     stats.dirty_months_marked = repo.mark_all_months_dirty(&now_utc_iso()).await?;

@@ -12,6 +12,10 @@ pub mod sync_store;
 pub mod time;
 
 pub use error::{CoreError, CoreResult};
+pub use media::{
+    extension_for_mime, is_allowed_image_mime, process_and_save_image, sanitize_image_mime,
+    ProcessedImage, MAX_INPUT_IMAGE_BYTES,
+};
 pub use mirror::render_monthly_markdown;
 pub use models::*;
 pub use parser::{
@@ -21,8 +25,9 @@ pub use parser::{
 pub use store::CoolDogStore;
 pub use sync::*;
 #[cfg(feature = "sync-http")]
-pub use sync_client::{SyncClient, SyncClientConfig};
+pub use sync_client::{validate_server_url, SyncClient, SyncClientConfig};
 pub use time::{
-    format_local_datetime, local_month_utc_bounds, utc_to_local_year_month_str, BUCKET_TIMEZONE,
-    BUCKET_TIMEZONE_NAME,
+    compare_utc_iso, format_local_datetime, is_safe_id, is_safe_setting_key, is_valid_ulid,
+    local_month_utc_bounds, normalize_utc_iso, utc_to_local_year_month_str, validate_safe_id,
+    validate_safe_setting_key, BUCKET_TIMEZONE, BUCKET_TIMEZONE_NAME,
 };

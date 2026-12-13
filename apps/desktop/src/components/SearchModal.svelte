@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { Search, X, Star, Image as ImageIcon, Calendar, Tag } from "lucide-svelte";
   import { api, formatMemoTimestamp, type MemoDetail } from "../lib/api";
 
@@ -13,6 +13,7 @@
   let { timezone, availableTags, onClose, onSelectMemo }: Props = $props();
 
   let inputEl = $state<HTMLInputElement | null>(null);
+  let resultsListEl = $state<HTMLDivElement | null>(null);
   let keyword = $state("");
   let filterTag = $state("");
   let filterStarred = $state(false);
@@ -24,21 +25,38 @@
   let activeIdx = $state(0);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
 
   onMount(() => {
     inputEl?.focus();
     void runSearch();
   });
 
+  onDestroy(() => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    searchSeq++;
+  });
+
   function scheduleSearch() {
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => void runSearch(), 100);
+    timer = setTimeout(() => {
+      timer = null;
+      void runSearch();
+    }, 100);
   }
 
   async function runSearch() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const reqSeq = ++searchSeq;
     loading = true;
     try {
-      results = await api.listMemos({
+      const list = await api.listMemos({
         view: "all",
         search: keyword.trim() ? keyword.trim() : null,
         tags: filterTag ? [filterTag] : [],
@@ -48,23 +66,48 @@
         date_to: dateTo || null,
         limit: 40,
       });
+      if (reqSeq !== searchSeq) return;
+      results = list;
       activeIdx = 0;
+    } catch {
+      if (reqSeq !== searchSeq) return;
+      results = [];
     } finally {
-      loading = false;
+      if (reqSeq === searchSeq) {
+        loading = false;
+      }
     }
   }
 
+  function scrollActiveIntoView() {
+    void tick().then(() => {
+      const activeEl = resultsListEl?.querySelector<HTMLElement>(".result-row.active");
+      activeEl?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
   function handleKeydown(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       onClose();
-    } else if (e.key === "ArrowDown" && results.length > 0) {
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    const isFilterControl =
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLInputElement && target.type === "date");
+
+    if (e.key === "ArrowDown" && !isFilterControl && results.length > 0) {
       e.preventDefault();
       activeIdx = (activeIdx + 1) % results.length;
-    } else if (e.key === "ArrowUp" && results.length > 0) {
+      scrollActiveIntoView();
+    } else if (e.key === "ArrowUp" && !isFilterControl && results.length > 0) {
       e.preventDefault();
       activeIdx = (activeIdx - 1 + results.length) % results.length;
-    } else if (e.key === "Enter" && results[activeIdx]) {
+      scrollActiveIntoView();
+    } else if (e.key === "Enter" && !isFilterControl && results[activeIdx]) {
       e.preventDefault();
       onSelectMemo(results[activeIdx], keyword.trim());
     }
@@ -75,13 +118,15 @@
   }
 </script>
 
+<svelte:window onkeydown={handleKeydown} />
+
+<!-- svelte-ignore a11y_click_events_have_key_events -->
 <div
   class="modal-backdrop"
   role="dialog"
   aria-modal="true"
   tabindex="-1"
   onclick={onClose}
-  onkeydown={handleKeydown}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -96,7 +141,7 @@
         oninput={scheduleSearch}
       />
       <span class="mode-pill">本地 FTS5</span>
-      <button type="button" class="close-btn" onclick={onClose}><X size={16} /></button>
+      <button type="button" class="close-btn" aria-label="关闭搜索" onclick={onClose}><X size={16} /></button>
     </div>
 
     <div class="filter-bar">
@@ -142,7 +187,7 @@
       </div>
     </div>
 
-    <div class="results-list">
+    <div class="results-list" bind:this={resultsListEl}>
       {#if loading}
         <div class="empty-state">检索中...</div>
       {:else if results.length === 0}

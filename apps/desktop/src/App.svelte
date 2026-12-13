@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
+  import { confirm } from "@tauri-apps/plugin-dialog";
   import {
     Search,
     SlidersHorizontal,
@@ -75,7 +76,10 @@
     return "created_desc";
   }
 
+  const PAGE_SIZE = 50;
+
   let activeView = $state<NavView>("all");
+  let loadedView = $state<NavView>("all");
   let selectedTags = $state<string[]>([]);
   let selectedDate = $state<string | null>(null);
   let filterStarred = $state(false);
@@ -89,6 +93,12 @@
   let focusedMemoId = $state<string | null>(null);
 
   let memos = $state<MemoDetail[]>([]);
+  let hasMore = $state(false);
+  let loadingMore = $state(false);
+  let pinnedJumpId = $state<string | null>(null);
+  let viewRequestSeq = 0;
+  let focusTimer: ReturnType<typeof setTimeout> | null = null;
+  let renameInputEl = $state<HTMLInputElement | null>(null);
   let stats = $state<OverviewStats>({
     total_memos: 0,
     total_tags: 0,
@@ -141,6 +151,11 @@
     }, 2400);
   }
 
+  onDestroy(() => {
+    if (toastTimer) clearTimeout(toastTimer);
+    if (focusTimer) clearTimeout(focusTimer);
+  });
+
   let flatTags = $derived.by(() => {
     const out: string[] = [];
     const walk = (nodes: TagTreeNode[]) => {
@@ -189,23 +204,32 @@
       highlightKeyword.length > 0
   );
 
-  async function loadAll() {
-    const [sBundle, ov, mh, tree, syncSnap] = await Promise.all([
-      api.getSettingsBundle(),
+  async function refreshSidebarMeta(includeSettings = false) {
+    const tasks = [
       api.getOverviewStats(),
       api.getCurrentMonthHeatmap(),
       api.getTagTree(),
       api.getSyncStatus(),
-    ]);
-    settings = sBundle;
+    ] as const;
+    const [ov, mh, tree, syncSnap] = await Promise.all(tasks);
     stats = ov;
     monthHeatmap = mh;
     tagTree = tree;
     syncStatus = syncSnap;
+    if (includeSettings) {
+      settings = await api.getSettingsBundle();
+    }
     if (statsModalOpen) {
       calendarStats = await api.getCalendarStats();
     }
-    await loadCurrentViewData();
+  }
+
+  async function loadAll(includeSettings = true) {
+    try {
+      await Promise.all([refreshSidebarMeta(includeSettings), loadCurrentViewData()]);
+    } catch (e) {
+      showToast(`数据加载失败：${String(e)}`);
+    }
   }
 
   async function handleTriggerSync() {
@@ -217,6 +241,8 @@
         );
       } else if (report.conflict_copies_created > 0) {
         showToast(`同步完成：检测到冲突并生成 ${report.conflict_copies_created} 条冲突副本`);
+      } else if (report.incomplete) {
+        showToast("已同步本批次变更，云端仍有更多数据，点击可继续拉取");
       } else if (
         report.pushed_mutations > 0 ||
         report.pulled_memos > 0 ||
@@ -228,7 +254,7 @@
       } else {
         showToast("已是最新状态");
       }
-      await loadAll();
+      await loadAll(false);
     } catch (e) {
       showToast(`同步失败：${String(e)}`);
     }
@@ -236,7 +262,11 @@
 
   async function openStatsModal() {
     statsModalOpen = true;
-    calendarStats = await api.getCalendarStats();
+    try {
+      calendarStats = await api.getCalendarStats();
+    } catch (e) {
+      showToast(`统计数据加载失败：${String(e)}`);
+    }
   }
 
   async function openSettings() {
@@ -248,23 +278,8 @@
     }
   }
 
-  async function loadCurrentViewData() {
-    if (activeView === "daily_review") {
-      dailyReview = await api.getDailyReview();
-      return;
-    }
-    if (activeView === "random_walk") {
-      return;
-    }
-
-    const viewParam =
-      activeView === "trash"
-        ? "trash"
-        : activeView === "pinned_starred"
-          ? "pinned_starred"
-          : "all";
-
-    memos = await api.listMemos({
+  function buildListQuery(viewParam: "all" | "pinned_starred" | "trash", offset: number) {
+    return {
       view: viewParam,
       tags: selectedTags,
       date: selectedDate,
@@ -273,8 +288,100 @@
       source: filterSource,
       sort: sortOrder,
       search: highlightKeyword || null,
-      limit: 200,
-    });
+      limit: PAGE_SIZE + 1,
+      offset,
+    };
+  }
+
+  async function loadCurrentViewData() {
+    const reqSeq = ++viewRequestSeq;
+    const targetView = activeView;
+    pinnedJumpId = null;
+
+    if (targetView === "daily_review") {
+      try {
+        const res = await api.getDailyReview();
+        if (reqSeq !== viewRequestSeq) return;
+        dailyReview = res;
+        loadedView = targetView;
+      } catch (e) {
+        if (reqSeq === viewRequestSeq) showToast(`加载每日回顾失败：${String(e)}`);
+      }
+      return;
+    }
+    if (targetView === "random_walk") {
+      loadedView = targetView;
+      return;
+    }
+
+    const viewParam =
+      targetView === "trash"
+        ? "trash"
+        : targetView === "pinned_starred"
+          ? "pinned_starred"
+          : "all";
+
+    try {
+      const rows = await api.listMemos(buildListQuery(viewParam, 0));
+      if (reqSeq !== viewRequestSeq) return;
+      hasMore = rows.length > PAGE_SIZE;
+      memos = hasMore ? rows.slice(0, PAGE_SIZE) : rows;
+      loadedView = targetView;
+    } catch (e) {
+      if (reqSeq === viewRequestSeq) showToast(`加载笔记失败：${String(e)}`);
+    }
+  }
+
+  async function loadMoreMemos() {
+    if (loadingMore || !hasMore) return;
+    const reqSeq = viewRequestSeq;
+    const targetView = activeView;
+    if (targetView === "daily_review" || targetView === "random_walk") return;
+
+    const viewParam =
+      targetView === "trash"
+        ? "trash"
+        : targetView === "pinned_starred"
+          ? "pinned_starred"
+          : "all";
+
+    // Offset counts real stream rows (excluding any prepended out-of-page jump target).
+    const offset = Math.max(0, memos.length - (pinnedJumpId ? 1 : 0));
+    loadingMore = true;
+    try {
+      const rows = await api.listMemos(buildListQuery(viewParam, offset));
+      if (reqSeq !== viewRequestSeq) return;
+      const nextHasMore = rows.length > PAGE_SIZE;
+      const page = nextHasMore ? rows.slice(0, PAGE_SIZE) : rows;
+      const existing = new Set(memos.map((m) => m.id));
+      const appended = page.filter((m) => !existing.has(m.id));
+      memos = [...memos, ...appended];
+      hasMore = nextHasMore;
+    } catch (e) {
+      showToast(`加载更多失败：${String(e)}`);
+    } finally {
+      loadingMore = false;
+    }
+  }
+
+  async function handleMemoUpdated(updated: MemoDetail) {
+    // If filters/sort could change inclusion or ordering (e.g., unstar in starred filter or pin toggle),
+    // refresh the current list cleanly; otherwise patch in place for instant zero-flicker updates.
+    const existing = memos.find((m) => m.id === updated.id);
+    const orderingOrFilterChanged =
+      !existing ||
+      existing.is_pinned !== updated.is_pinned ||
+      (filterStarred && !updated.is_starred) ||
+      (activeView === "pinned_starred" && !updated.is_pinned && !updated.is_starred) ||
+      sortOrder === "updated_desc" ||
+      sortOrder === "updated_asc";
+
+    if (orderingOrFilterChanged) {
+      await Promise.all([refreshSidebarMeta(false), loadCurrentViewData()]);
+    } else {
+      memos = memos.map((m) => (m.id === updated.id ? updated : m));
+      await refreshSidebarMeta(false);
+    }
   }
 
   function handleSelectSort(next: MemoSortOrder) {
@@ -302,14 +409,19 @@
   }
 
   onMount(() => {
-    void loadAll();
+    void loadAll(true);
+    let active = true;
     let unlistenState: (() => void) | null = null;
     let unlistenData: (() => void) | null = null;
 
     void listen<SyncStatusSnapshot>("sync-state-changed", (event) => {
       syncStatus = event.payload;
     }).then((fn) => {
-      unlistenState = fn;
+      if (!active) {
+        fn();
+      } else {
+        unlistenState = fn;
+      }
     });
 
     void listen<SyncReport>("sync-data-updated", (event) => {
@@ -317,12 +429,17 @@
       if (report.conflict_copies_created > 0) {
         showToast(`检测到内容冲突，已生成 ${report.conflict_copies_created} 条冲突副本`);
       }
-      void loadAll();
+      void loadAll(!settingsOpen);
     }).then((fn) => {
-      unlistenData = fn;
+      if (!active) {
+        fn();
+      } else {
+        unlistenData = fn;
+      }
     });
 
     return () => {
+      active = false;
       unlistenState?.();
       unlistenData?.();
     };
@@ -330,16 +447,36 @@
 
   function handleGlobalKeydown(e: KeyboardEvent) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (settingsOpen || statsModalOpen || lightboxState || renameState) return;
       e.preventDefault();
       searchOpen = !searchOpen;
     } else if (e.key === "Escape") {
+      if (renameState) {
+        e.preventDefault();
+        renameState = null;
+        return;
+      }
       if (titleMenuOpen) closeTitleMenu();
       if (filterMenuOpen) filterMenuOpen = false;
     }
   }
 
+  function openRenameModal(path: string) {
+    renameState = { oldPath: path, newPath: path };
+    void tick().then(() => {
+      renameInputEl?.focus();
+      renameInputEl?.select();
+    });
+  }
+
   function handleSelectView(view: NavView) {
+    const switchingTrashBoundary =
+      (activeView === "trash") !== (view === "trash");
     activeView = view;
+    if (switchingTrashBoundary) {
+      memos = [];
+      hasMore = false;
+    }
     selectedTags = [];
     selectedDate = null;
     filterStarred = false;
@@ -398,13 +535,17 @@
       attachment_ids: payload.addedAttachmentIds,
     });
     showToast("已记录卡片");
-    await loadAll();
+    await loadAll(false);
   }
 
   async function handleToggleTagPin(path: string) {
-    const pinned = await api.toggleTagPin(path);
-    showToast(pinned ? `已置顶 #${path}` : `已取消置顶 #${path}`);
-    tagTree = await api.getTagTree();
+    try {
+      const pinned = await api.toggleTagPin(path);
+      showToast(pinned ? `已置顶 #${path}` : `已取消置顶 #${path}`);
+      tagTree = await api.getTagTree();
+    } catch (e) {
+      showToast(`标签操作失败：${String(e)}`);
+    }
   }
 
   async function handleConfirmRenameTag() {
@@ -422,47 +563,85 @@
       );
       showToast(`已重命名标签，更新了 ${updated} 张卡片`);
       renameState = null;
-      await loadAll();
+      await loadAll(true);
     } catch (e) {
       showToast(`重命名失败：${String(e)}`);
     }
   }
 
   async function handleCleanEmptyTags() {
-    const removed = await api.cleanEmptyTags();
-    showToast(removed > 0 ? `已清理 ${removed} 个空标签` : "当前没有空标签");
-    tagTree = await api.getTagTree();
+    try {
+      const removed = await api.cleanEmptyTags();
+      showToast(removed > 0 ? `已清理 ${removed} 个空标签` : "当前没有空标签");
+      tagTree = await api.getTagTree();
+    } catch (e) {
+      showToast(`清理失败：${String(e)}`);
+    }
   }
 
   async function handleEmptyTrash() {
-    const count = await api.emptyTrash();
-    showToast(`已彻底清空回收站 (${count} 张卡片)`);
-    await loadAll();
+    const confirmed = await confirm(
+      "确定要彻底清空回收站吗？所有已删除的卡片与图片都将被永久清除且无法恢复。",
+      { title: "清空回收站", kind: "warning" }
+    );
+    if (!confirmed) return;
+    try {
+      const count = await api.emptyTrash();
+      showToast(`已彻底清空回收站 (${count} 张卡片)`);
+      await loadAll(false);
+    } catch (e) {
+      showToast(`清空回收站失败：${String(e)}`);
+    }
   }
 
-  async function handleJumpMemo(id: string) {
+  async function handleJumpMemo(id: string, keyword = "") {
+    if (activeView === "trash") {
+      memos = [];
+    }
     activeView = "all";
     selectedTags = [];
     selectedDate = null;
     filterStarred = false;
     filterHasImages = false;
     filterSource = null;
+    highlightKeyword = keyword;
     await loadCurrentViewData();
 
+    // If the target card is older than the first page, fetch it directly and prepend so jump always lands.
+    if (!memos.some((m) => m.id === id)) {
+      try {
+        const target = await api.getMemo(id);
+        if (target.purged_at) {
+          showToast("目标卡片已彻底删除");
+          return;
+        }
+        if (target.deleted_at) {
+          showToast("目标卡片位于回收站中");
+          return;
+        }
+        memos = [target, ...memos];
+        pinnedJumpId = target.id;
+      } catch {
+        showToast("未找到目标卡片");
+        return;
+      }
+    }
+
     focusedMemoId = id;
+    await tick();
     requestAnimationFrame(() => {
       const el = document.getElementById(`memo-${id}`);
       el?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
-    setTimeout(() => {
+    if (focusTimer) clearTimeout(focusTimer);
+    focusTimer = setTimeout(() => {
       if (focusedMemoId === id) focusedMemoId = null;
     }, 2600);
   }
 
   async function handleSearchSelect(memo: MemoDetail, kw: string) {
     searchOpen = false;
-    highlightKeyword = kw;
-    await handleJumpMemo(memo.id);
+    await handleJumpMemo(memo.id, kw);
   }
 </script>
 
@@ -481,7 +660,7 @@
     onSelectDate={handleSelectDate}
     onSelectTag={handleSelectTag}
     onToggleTagPin={handleToggleTagPin}
-    onRenameTag={(path) => (renameState = { oldPath: path, newPath: path })}
+    onRenameTag={openRenameModal}
     onCleanEmptyTags={handleCleanEmptyTags}
     onOpenSettings={openSettings}
     onOpenStatsModal={openStatsModal}
@@ -608,6 +787,7 @@
                 <Hash size={11} /> {tag}
                 <button
                   type="button"
+                  aria-label={`移除标签筛选 ${tag}`}
                   onclick={() => {
                     selectedTags = selectedTags.filter((t) => t !== tag);
                     void loadCurrentViewData();
@@ -621,7 +801,7 @@
             {#if selectedDate}
               <span class="chip">
                 <Calendar size={11} /> {selectedDate}
-                <button type="button" onclick={() => handleSelectDate(null)}>
+                <button type="button" aria-label="移除日期筛选" onclick={() => handleSelectDate(null)}>
                   <X size={11} />
                 </button>
               </span>
@@ -632,6 +812,7 @@
                 <Star size={11} /> 星标
                 <button
                   type="button"
+                  aria-label="移除星标筛选"
                   onclick={() => {
                     filterStarred = false;
                     void loadCurrentViewData();
@@ -647,6 +828,7 @@
                 <ImageIcon size={11} /> 含图
                 <button
                   type="button"
+                  aria-label="移除含图筛选"
                   onclick={() => {
                     filterHasImages = false;
                     void loadCurrentViewData();
@@ -662,6 +844,7 @@
                 <Filter size={11} /> {currentSourceLabel}
                 <button
                   type="button"
+                  aria-label="移除来源筛选"
                   onclick={() => {
                     filterSource = null;
                     void loadCurrentViewData();
@@ -677,6 +860,7 @@
                 搜索: {highlightKeyword}
                 <button
                   type="button"
+                  aria-label="清除搜索关键词"
                   onclick={() => {
                     highlightKeyword = "";
                     void loadCurrentViewData();
@@ -755,6 +939,19 @@
     <!-- Scrollable Main Content Column -->
     <div class="content-scroll">
       <div class="content-column">
+        <!-- Keep Quick Capture mounted (hidden when in other views) so drafts are never lost -->
+        <section
+          class="capture-section"
+          hidden={activeView !== "all" && activeView !== "pinned_starred"}
+        >
+          <MemoEditor
+            placeholder="现在的想法是..."
+            timezone={displayTimezone}
+            onSubmit={handleCreateMemo}
+            onToast={showToast}
+          />
+        </section>
+
         {#if activeView === "daily_review"}
           <DailyReviewView
             review={dailyReview}
@@ -763,7 +960,7 @@
             onTagClick={(tag) => handleSelectTag(tag, false)}
             onJumpMemo={handleJumpMemo}
             onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
-            onChanged={loadAll}
+            onChanged={() => loadAll(false)}
             onToast={showToast}
           />
         {:else if activeView === "random_walk"}
@@ -772,20 +969,11 @@
             onTagClick={(tag) => handleSelectTag(tag, false)}
             onJumpMemo={handleJumpMemo}
             onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
-            onChanged={loadAll}
+            onChanged={() => loadAll(false)}
             onToast={showToast}
           />
         {:else}
-          <!-- Pinned Quick Capture Card at top of timeline -->
-          {#if activeView !== "trash"}
-            <section class="capture-section">
-              <MemoEditor
-                placeholder="现在的想法是..."
-                timezone={displayTimezone}
-                onSubmit={handleCreateMemo}
-              />
-            </section>
-          {:else}
+          {#if activeView === "trash"}
             <div class="trash-notice">
               回收站中的卡片将保留 30 天，到期自动彻底清空；恢复后标签与反向链接将立即还原。
             </div>
@@ -809,16 +997,30 @@
                 <MemoCard
                   {memo}
                   timezone={displayTimezone}
-                  isTrash={activeView === "trash"}
+                  isTrash={loadedView === "trash"}
                   {highlightKeyword}
                   focused={focusedMemoId === memo.id}
                   onTagClick={(tag) => handleSelectTag(tag, false)}
                   onJumpMemo={handleJumpMemo}
                   onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
-                  onChanged={loadAll}
+                  onChanged={() => loadAll(false)}
+                  onMemoUpdated={handleMemoUpdated}
                   onToast={showToast}
                 />
               {/each}
+
+              {#if hasMore}
+                <div class="load-more-row">
+                  <button
+                    type="button"
+                    class="load-more-btn"
+                    disabled={loadingMore}
+                    onclick={loadMoreMemos}
+                  >
+                    {loadingMore ? "加载中..." : "加载更多卡片"}
+                  </button>
+                </div>
+              {/if}
             {/if}
           </section>
         {/if}
@@ -874,13 +1076,13 @@
 
 <!-- Tag Rename Modal -->
 {#if renameState}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="rename-backdrop"
     role="dialog"
     aria-modal="true"
     tabindex="-1"
     onclick={() => (renameState = null)}
-    onkeydown={(e) => e.key === "Escape" && (renameState = null)}
   >
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -888,10 +1090,14 @@
       <h3>重命名标签</h3>
       <p>将批量更新关联卡片正文中的 <code>#{renameState.oldPath}</code> 及子标签，并同步迁移置顶状态与回顾规则。</p>
       <input
+        bind:this={renameInputEl}
         type="text"
         bind:value={renameState.newPath}
         placeholder="输入新的标签路径"
-        onkeydown={(e) => e.key === "Enter" && void handleConfirmRenameTag()}
+        onkeydown={(e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key === "Enter") void handleConfirmRenameTag();
+        }}
       />
       <div class="rename-actions">
         <button type="button" class="btn-sec" onclick={() => (renameState = null)}>取消</button>
@@ -903,7 +1109,7 @@
 
 <!-- Toast Feedback -->
 {#if toastMsg}
-  <div class="toast">{toastMsg}</div>
+  <div class="toast" role="status" aria-live="polite">{toastMsg}</div>
 {/if}
 
 <style>
@@ -1293,6 +1499,29 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .load-more-row {
+    display: flex;
+    justify-content: center;
+    padding: 8px 0 4px;
+  }
+
+  .load-more-btn {
+    border: 1px solid var(--border-light);
+    background: #fff;
+    border-radius: 8px;
+    padding: 7px 18px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    transition: border-color 0.14s ease, color 0.14s ease;
+  }
+  .load-more-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent-deep);
+  }
+  .load-more-btn:disabled {
+    opacity: 0.6;
   }
 
   .empty-stream {

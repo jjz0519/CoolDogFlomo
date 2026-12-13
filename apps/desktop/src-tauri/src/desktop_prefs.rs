@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -42,20 +43,62 @@ impl DesktopPrefs {
 
     pub fn load(data_dir: &Path) -> Self {
         let path = Self::prefs_path(data_dir);
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                eprintln!("failed to read desktop_prefs.json: {e}");
+                return Self::default();
+            }
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        match serde_json::from_str(&raw) {
+            Ok(prefs) => prefs,
+            Err(e) => {
+                eprintln!("failed to parse desktop_prefs.json (falling back to default): {e}");
+                Self::default()
+            }
+        }
     }
 
+    /// Atomic save: write to a unique sibling temp file, fsync, then replace `desktop_prefs.json`.
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
         fs::create_dir_all(data_dir)
             .map_err(|e| format!("无法创建配置目录: {e}"))?;
         let path = Self::prefs_path(data_dir);
         let content = serde_json::to_string_pretty(self)
             .map_err(|e| format!("序列化桌面配置失败: {e}"))?;
-        fs::write(&path, content)
-            .map_err(|e| format!("写入桌面配置失败: {e}"))
+
+        let tmp_path = data_dir.join(format!(".{PREFS_FILENAME}.{}.tmp", core_rs::time::next_ulid()));
+        {
+            let mut file = File::create(&tmp_path)
+                .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
+            file.write_all(content.as_bytes())
+                .map_err(|e| format!("写入临时配置文件失败: {e}"))?;
+            let _ = file.sync_all();
+        }
+
+        if let Err(rename_err) = fs::rename(&tmp_path, &path) {
+            // On Windows, `fs::rename` fails when destination exists; swap via backup file so a crash
+            // never leaves `desktop_prefs.json` truncated.
+            let bak_path = data_dir.join(format!(".{PREFS_FILENAME}.bak"));
+            let _ = fs::remove_file(&bak_path);
+            let moved_old = fs::rename(&path, &bak_path).is_ok();
+            match fs::rename(&tmp_path, &path) {
+                Ok(()) => {
+                    if moved_old {
+                        let _ = fs::remove_file(&bak_path);
+                    }
+                }
+                Err(_) => {
+                    if moved_old {
+                        let _ = fs::rename(&bak_path, &path);
+                    }
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("原子替换桌面配置失败: {rename_err}"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -66,7 +109,11 @@ pub fn is_launched_from_autostart() -> bool {
 #[cfg(any(target_os = "windows", test))]
 fn format_windows_run_command(exe_path: &Path) -> String {
     let raw = exe_path.to_string_lossy();
-    let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let cleaned = if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc_rest}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    };
     format!("\"{cleaned}\" {AUTOSTART_ARG}")
 }
 
@@ -125,7 +172,7 @@ pub fn set_auto_launch(enabled: bool) -> Result<(), String> {
 
         // Clear any Task Manager disabled override so enabling in-app actually works.
         if let Ok(approved_key) =
-            hkcu.open_subkey_with_flags(STARTUP_APPROVED_SUBKEY, winreg::enums::KEY_ALL_ACCESS)
+            hkcu.open_subkey_with_flags(STARTUP_APPROVED_SUBKEY, winreg::enums::KEY_SET_VALUE)
         {
             let _ = approved_key.delete_value(APP_REG_VALUE_NAME);
         }
@@ -208,6 +255,22 @@ pub fn is_auto_launch_enabled() -> Result<bool, String> {
     Ok(linux_desktop_entry_path()?.exists())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn escape_xdg_exec_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '`' => out.push_str(r"\`"),
+            '$' => out.push_str(r"\$"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "linux")]
 pub fn set_auto_launch(enabled: bool) -> Result<(), String> {
     let entry_path = linux_desktop_entry_path()?;
@@ -218,10 +281,9 @@ pub fn set_auto_launch(enabled: bool) -> Result<(), String> {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("创建 autostart 目录失败: {e}"))?;
         }
+        let escaped = escape_xdg_exec_arg(&exe_path.to_string_lossy());
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=CoolDogFlomo\nExec=\"{}\" {}\nX-GNOME-Autostart-enabled=true\n",
-            exe_path.to_string_lossy(),
-            AUTOSTART_ARG
+            "[Desktop Entry]\nType=Application\nName=CoolDogFlomo\nExec=\"{escaped}\" {AUTOSTART_ARG}\nX-GNOME-Autostart-enabled=true\n"
         );
         fs::write(&entry_path, content).map_err(|e| format!("写入开机启动项失败: {e}"))?;
     } else if entry_path.exists() {
@@ -293,6 +355,12 @@ mod tests {
             format_windows_run_command(p),
             r#""C:\Program Files\CoolDogFlomo\CoolDogFlomo.exe" --autostart"#
         );
+        let unc = Path::new(r"\\?\UNC\fileserver\share\CoolDogFlomo.exe");
+        assert_eq!(
+            format_windows_run_command(unc),
+            r#""\\fileserver\share\CoolDogFlomo.exe" --autostart"#
+        );
+        assert_eq!(escape_xdg_exec_arg(r#"/opt/a"b$c%d"#), r#"/opt/a\"b\$c%%d"#);
     }
 
     #[test]

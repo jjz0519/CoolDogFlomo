@@ -33,6 +33,9 @@ export function normalizeTag(raw: string): string | null {
   if (segments.length === 0) return null;
   const normalized = segments.join("/");
   if (!ALNUM_RE.test(normalized)) return null;
+  for (const ch of normalized) {
+    if (!isTagChar(ch)) return null;
+  }
   return normalized;
 }
 
@@ -217,7 +220,12 @@ function computeExcludedRanges(content: string): Array<[number, number]> {
       let k = i + 2;
       let depth = 1;
       while (k < len && content[k] !== "\n" && content[k] !== "\r") {
-        if (content[k] === "\\" && k + 1 < len) {
+        if (
+          content[k] === "\\" &&
+          k + 1 < len &&
+          content[k + 1] !== "\n" &&
+          content[k + 1] !== "\r"
+        ) {
           k += 2;
           continue;
         }
@@ -343,7 +351,9 @@ export function parseContent(content: string): ParseResult {
           }
         }
       }
-      const nextOk = i + 32 === len || !ASCII_ALNUM_RE.test(content[i + 32]);
+      const nextOk =
+        i + 32 === len ||
+        !(ASCII_ALNUM_RE.test(content[i + 32]) || content[i + 32] === "_");
       const overlapsExcl = exclIdx < excluded.length && excluded[exclIdx][0] < i + 32;
 
       if (prevOk && idOk && nextOk && !overlapsExcl) {

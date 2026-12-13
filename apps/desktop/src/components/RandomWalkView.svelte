@@ -26,6 +26,7 @@
   let exhausted = $state(false);
   let reflection = $state("");
   let loading = $state(false);
+  let saving = $state(false);
 
   let currentMemo = $derived(trail.length > 0 ? trail[trail.length - 1] : null);
 
@@ -38,6 +39,7 @@
   });
 
   async function nextHop() {
+    if (loading) return;
     loading = true;
     try {
       const visitedIds = trail.map((m) => m.id);
@@ -46,16 +48,21 @@
         exhausted = true;
         onToast("已走完所有不重复的卡片");
       } else {
-        trail = [...trail, next];
+        if (!trail.some((m) => m.id === next.id)) {
+          trail = [...trail, next];
+        }
         exhausted = false;
         finished = false;
       }
+    } catch (e) {
+      onToast(`随机漫步加载失败：${String(e)}`);
     } finally {
       loading = false;
     }
   }
 
   function restart() {
+    if (loading) return;
     trail = [];
     finished = false;
     exhausted = false;
@@ -64,21 +71,51 @@
   }
 
   async function saveSummaryMemo() {
-    const refs = trail.map((m) => `- @memo:${m.id}`).join("\n");
-    const body = [
-      reflection.trim() ? reflection.trim() : "本次随机漫步的灵感串联：",
-      "",
-      `漫步轨迹（共 ${trail.length} 张卡片）：`,
-      refs,
-      "#随机漫步",
-    ].join("\n");
+    if (saving || trail.length === 0) return;
+    saving = true;
+    try {
+      const refs = trail.map((m) => `- @memo:${m.id}`).join("\n");
+      const body = [
+        reflection.trim() ? reflection.trim() : "本次随机漫步的灵感串联：",
+        "",
+        `漫步轨迹（共 ${trail.length} 张卡片）：`,
+        refs,
+        "#随机漫步",
+      ].join("\n");
 
-    await api.createMemo({ content: body });
-    onToast("已将漫步感悟保存为新卡片");
+      await api.createMemo({ content: body });
+      onToast("已将漫步感悟保存为新卡片");
+      await onChanged();
+      reflection = "";
+      finished = false;
+      trail = [];
+    } catch (e) {
+      onToast(`保存失败：${String(e)}`);
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function handleCardUpdated(updated: MemoDetail) {
+    trail = trail.map((m) => (m.id === updated.id ? updated : m));
     await onChanged();
-    reflection = "";
-    finished = false;
-    trail = [];
+  }
+
+  async function handleCardChanged() {
+    const cur = currentMemo;
+    if (cur) {
+      try {
+        const fresh = await api.getMemo(cur.id);
+        if (fresh.deleted_at || fresh.purged_at) {
+          trail = trail.filter((m) => m.id !== cur.id);
+        } else {
+          trail = trail.map((m) => (m.id === cur.id ? fresh : m));
+        }
+      } catch {
+        trail = trail.filter((m) => m.id !== cur.id);
+      }
+    }
+    await onChanged();
   }
 </script>
 
@@ -114,7 +151,7 @@
       <Compass size={36} />
       <h3>打破分类盲区，偶遇被遗忘的思考</h3>
       <p>点击右上角「开始漫步」，系统会避开同一天和相同标签，为你挑选下一张历史卡片。</p>
-      <button type="button" class="primary-btn" onclick={nextHop}>
+      <button type="button" class="primary-btn" disabled={loading} onclick={nextHop}>
         <Shuffle size={14} /> 立即出发
       </button>
     </div>
@@ -141,8 +178,8 @@
 
       <div class="postcard-actions">
         <button type="button" class="secondary-btn" onclick={() => (finished = false)}>继续漫步</button>
-        <button type="button" class="primary-btn" onclick={saveSummaryMemo}>
-          <Send size={13} /> 保存感悟为新卡片
+        <button type="button" class="primary-btn" disabled={saving} onclick={saveSummaryMemo}>
+          <Send size={13} /> {saving ? "保存中..." : "保存感悟为新卡片"}
         </button>
       </div>
     </div>
@@ -160,7 +197,8 @@
       {onTagClick}
       {onJumpMemo}
       {onOpenLightbox}
-      {onChanged}
+      onChanged={handleCardChanged}
+      onMemoUpdated={handleCardUpdated}
       {onToast}
     />
 

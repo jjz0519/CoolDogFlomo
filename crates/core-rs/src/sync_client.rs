@@ -1,28 +1,100 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use reqwest::multipart::{Form, Part};
-use reqwest::{Client, StatusCode};
+use reqwest::redirect::Policy;
+use reqwest::{Client, StatusCode, Url};
 
 use crate::error::{CoreError, CoreResult};
+use crate::media::{extension_for_mime, sanitize_image_mime};
 use crate::store::CoolDogStore;
 use crate::sync::{
     AttachmentUploadMetadata, RemoteAttachment, SyncCursor, SyncCursors, SyncPullRequest,
     SyncPullResponse, SyncPushResponse, SyncReport, SYNC_CURSOR_REWIND_SECS, SYNC_PULL_PAGE_LIMIT,
     SYNC_PUSH_BATCH_SIZE,
 };
+use crate::time::validate_safe_id;
 
-/// How many pending uploads to scan per round, so attachments that failed earlier in the cycle
-/// cannot starve the ones queued behind them.
-const PENDING_UPLOAD_SCAN_LIMIT: u32 = 200;
+/// Maximum attachments uploaded per batch page during a sync cycle.
+const PENDING_UPLOAD_PAGE_LIMIT: u32 = 50;
+/// Maximum response body size for downloaded attachments (30 MiB).
+const MAX_DOWNLOAD_BYTES: usize = 30 * 1024 * 1024;
+/// Maximum response body size read for error diagnostics (4 KiB).
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+/// Safety loop cap for push/pull pages per sync cycle.
+const MAX_SYNC_PAGES_PER_CYCLE: usize = 200;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SyncClientConfig {
     pub server_url: String,
     pub master_token: String,
     pub device_name: String,
+}
+
+impl fmt::Debug for SyncClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncClientConfig")
+            .field("server_url", &self.server_url)
+            .field(
+                "master_token",
+                &if self.master_token.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
+/// Validate and normalize a sync server URL.
+/// Requires `https://`, permitting cleartext `http://` ONLY for loopback hosts
+/// (`localhost`, `127.0.0.1`, `::1`). Rejects embedded credentials, query strings, or fragments.
+pub fn validate_server_url(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "server_url cannot be empty".into(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| CoreError::InvalidArgument(format!("无效的服务器地址: {e}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidArgument(
+            "服务器地址不能包含内嵌凭据".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(CoreError::InvalidArgument(
+            "服务器地址不能包含查询参数或锚点".into(),
+        ));
+    }
+
+    let is_loopback = matches!(
+        parsed.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1")
+    );
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        "http" => {
+            return Err(CoreError::InvalidArgument(
+                "非本机服务器必须使用 HTTPS（防止同步密钥明文传输）".into(),
+            ));
+        }
+        other => {
+            return Err(CoreError::InvalidArgument(format!(
+                "不支持的服务器协议: {other}"
+            )));
+        }
+    }
+
+    Ok(trimmed.to_string())
 }
 
 #[derive(Clone)]
@@ -35,12 +107,7 @@ pub struct SyncClient {
 
 impl SyncClient {
     pub fn new(config: SyncClientConfig) -> CoreResult<Self> {
-        let base_url = config.server_url.trim().trim_end_matches('/').to_string();
-        if base_url.is_empty() {
-            return Err(CoreError::InvalidArgument(
-                "server_url cannot be empty".into(),
-            ));
-        }
+        let base_url = validate_server_url(&config.server_url)?;
         if config.master_token.trim().is_empty() {
             return Err(CoreError::InvalidArgument(
                 "master_token cannot be empty".into(),
@@ -48,7 +115,9 @@ impl SyncClient {
         }
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60));
+            .timeout(Duration::from_secs(60))
+            // Never automatically forward Authorization Bearer tokens across redirects.
+            .redirect(Policy::none());
         if base_url.starts_with("http://127.0.0.1")
             || base_url.starts_with("http://localhost")
             || base_url.starts_with("http://[::1]")
@@ -73,7 +142,7 @@ impl SyncClient {
 
     /// Verify server reachability and `MASTER_API_TOKEN` validity.
     pub async fn test_connection(&self) -> CoreResult<()> {
-        let health_url = format!("{}/healthz", self.base_url);
+        let health_url = format!("{}/api/v1/health", self.base_url);
         let health_resp = self
             .http
             .get(&health_url)
@@ -116,7 +185,7 @@ impl SyncClient {
         }
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_bounded_error_body(resp).await;
             return Err(CoreError::Sync(format!("服务器返回错误 HTTP {status}: {text}")));
         }
 
@@ -131,14 +200,17 @@ impl SyncClient {
         let mut report = SyncReport::default();
 
         // 1. Push loop
-        for _ in 0..200 {
+        let mut push_hit_cap = true;
+        for _ in 0..MAX_SYNC_PAGES_PER_CYCLE {
             let next_batch = {
                 let guard = lock_store(store)?;
                 guard.build_push_batch(&self.device_name, Some(SYNC_PUSH_BATCH_SIZE))?
             };
             let Some((push_req, pushed_seq)) = next_batch else {
+                push_hit_cap = false;
                 break;
             };
+            let sent_seqs: HashSet<i64> = push_req.mutations.iter().map(|m| m.local_seq).collect();
             let batch_len = push_req.mutations.len();
             let push_url = format!("{}/api/v1/sync/push", self.base_url);
             let resp = self
@@ -152,7 +224,7 @@ impl SyncClient {
 
             if !resp.status().is_success() {
                 let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_bounded_error_body(resp).await;
                 return Err(CoreError::Sync(format!("推送失败 (HTTP {status}): {body}")));
             }
 
@@ -160,6 +232,14 @@ impl SyncClient {
                 .json()
                 .await
                 .map_err(|e| CoreError::Sync(format!("解析推送响应失败: {e}")))?;
+
+            // Verify every sent mutation was acknowledged before ack_push_response deletes them.
+            let acked_seqs: HashSet<i64> = push_resp.results.iter().map(|r| r.local_seq).collect();
+            if !sent_seqs.iter().all(|s| acked_seqs.contains(s)) {
+                return Err(CoreError::Sync(
+                    "服务器返回的推送确认不完整，已保留本地队列等待重试".into(),
+                ));
+            }
 
             let ack = {
                 let guard = lock_store(store)?;
@@ -169,30 +249,41 @@ impl SyncClient {
             report.conflict_copies_created += ack.conflict_copies;
             report.server_records_applied += ack.server_records_applied;
         }
-
-        // 2. Upload pending attachments (original + thumb). A failed upload is recorded and skipped
-        //    for the rest of this cycle, so it never blocks the pull below (images use their own queue).
-        let mut failed_ids: HashSet<String> = HashSet::new();
-        for _ in 0..50 {
-            let pending: Vec<_> = {
-                let guard = lock_store(store)?;
-                guard.list_pending_attachment_uploads(PENDING_UPLOAD_SCAN_LIMIT)?
+        if push_hit_cap {
+            let still_pending = lock_store(store)?.count_pending_outbox()? > 0;
+            if still_pending {
+                report.incomplete = true;
             }
-            .into_iter()
-            .filter(|a| !failed_ids.contains(&a.id))
-            .take(10)
-            .collect();
+        }
+
+        // 2. Upload pending attachments using keyset pagination (`after_id`) so failed items
+        //    never starve later attachments, and missing local files are surfaced in `report`.
+        let mut after_id: Option<String> = None;
+        for _ in 0..MAX_SYNC_PAGES_PER_CYCLE {
+            let pending = {
+                let guard = lock_store(store)?;
+                guard.list_pending_attachment_uploads_after(
+                    after_id.as_deref(),
+                    PENDING_UPLOAD_PAGE_LIMIT,
+                )?
+            };
             if pending.is_empty() {
                 break;
             }
             for att in pending {
+                after_id = Some(att.id.clone());
                 let Some(local_path) = att.local_path.as_deref() else {
-                    failed_ids.insert(att.id.clone());
+                    report.failed_uploads += 1;
+                    report.upload_error = Some(format!("附件 {} 缺少本地文件路径", att.id));
                     continue;
                 };
-                let Ok(file_bytes) = fs::read(local_path) else {
-                    failed_ids.insert(att.id.clone());
-                    continue;
+                let file_bytes = match fs::read(local_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        report.failed_uploads += 1;
+                        report.upload_error = Some(format!("读取本地附件失败 ({}): {e}", att.id));
+                        continue;
+                    }
                 };
                 let thumb_bytes = att
                     .local_thumb_path
@@ -206,7 +297,7 @@ impl SyncClient {
                     mime_type: att.mime_type.clone(),
                     width: att.width,
                     height: att.height,
-                    size_bytes: att.size_bytes,
+                    size_bytes: file_bytes.len() as u64,
                     sha256: att.sha256.clone(),
                     drive_rel_path: att.drive_rel_path.clone(),
                     updated_at: att.updated_at.clone(),
@@ -217,16 +308,16 @@ impl SyncClient {
                 {
                     Ok(u) => u,
                     Err(e) => {
-                        failed_ids.insert(att.id.clone());
                         report.failed_uploads += 1;
                         report.upload_error = Some(e.to_string());
                         continue;
                     }
                 };
 
-                if let (Some(fid), Some(tid)) =
-                    (uploaded.drive_file_id.as_deref(), uploaded.thumb_drive_file_id.as_deref())
-                {
+                if let (Some(fid), Some(tid)) = (
+                    uploaded.drive_file_id.as_deref(),
+                    uploaded.thumb_drive_file_id.as_deref(),
+                ) {
                     let guard = lock_store(store)?;
                     guard.mark_attachment_uploaded(
                         &uploaded.id,
@@ -235,74 +326,34 @@ impl SyncClient {
                         Some(&uploaded.server_updated_at),
                     )?;
                     report.uploaded_attachments += 1;
-                } else {
-                    // The server refused to store it (e.g. memo purged / image removed meanwhile);
-                    // the pull below brings the deleted attachment record.
-                    failed_ids.insert(att.id.clone());
                 }
             }
         }
 
-        // 3. Pull loop (first page rewinds 5s; subsequent pages use exact next_cursors)
-        let mut cursors = {
-            let guard = lock_store(store)?;
-            guard.get_sync_cursors(SYNC_CURSOR_REWIND_SECS)?
-        };
-
-        for _ in 0..200 {
-            let pull_req = SyncPullRequest {
-                cursors: cursors.clone(),
-                limit: Some(SYNC_PULL_PAGE_LIMIT),
-            };
-            let pull_url = format!("{}/api/v1/sync/pull", self.base_url);
-            let resp = self
-                .http
-                .post(&pull_url)
-                .bearer_auth(&self.master_token)
-                .json(&pull_req)
-                .send()
-                .await
-                .map_err(|e| CoreError::Sync(format!("拉取请求失败: {e}")))?;
-
-            if !resp.status().is_success() {
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(CoreError::Sync(format!("拉取失败 (HTTP {status}): {body}")));
-            }
-
-            let pull_resp: SyncPullResponse = resp
-                .json()
-                .await
-                .map_err(|e| CoreError::Sync(format!("解析拉取响应失败: {e}")))?;
-
-            let stats = {
-                let guard = lock_store(store)?;
-                guard.apply_pull_response(&pull_resp)?
-            };
-
-            report.pulled_memos += stats.memos_applied;
-            report.pulled_attachments += stats.attachments_applied;
-            report.pulled_tags += stats.tags_applied;
-            report.pulled_settings += stats.settings_applied;
-
-            if !pull_resp.has_more {
-                break;
-            }
-            cursors = pull_resp.next_cursors;
-        }
-
+        // 3. Pull loop
+        self.pull_into_report(store, &mut report).await?;
         Ok(report)
     }
 
     /// Pull-only sync (e.g., on window focus when there are no local mutations to push).
     pub async fn pull_only(&self, store: &Mutex<CoolDogStore>) -> CoreResult<SyncReport> {
         let mut report = SyncReport::default();
+        self.pull_into_report(store, &mut report).await?;
+        Ok(report)
+    }
+
+    async fn pull_into_report(
+        &self,
+        store: &Mutex<CoolDogStore>,
+        report: &mut SyncReport,
+    ) -> CoreResult<()> {
         let mut cursors = {
             let guard = lock_store(store)?;
             guard.get_sync_cursors(SYNC_CURSOR_REWIND_SECS)?
         };
 
-        for _ in 0..200 {
+        let mut hit_cap = true;
+        for _ in 0..MAX_SYNC_PAGES_PER_CYCLE {
             let pull_req = SyncPullRequest {
                 cursors: cursors.clone(),
                 limit: Some(SYNC_PULL_PAGE_LIMIT),
@@ -319,7 +370,7 @@ impl SyncClient {
 
             if !resp.status().is_success() {
                 let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_bounded_error_body(resp).await;
                 return Err(CoreError::Sync(format!("拉取失败 (HTTP {status}): {body}")));
             }
 
@@ -339,12 +390,16 @@ impl SyncClient {
             report.pulled_settings += stats.settings_applied;
 
             if !pull_resp.has_more {
+                hit_cap = false;
                 break;
             }
             cursors = pull_resp.next_cursors;
         }
 
-        Ok(report)
+        if hit_cap {
+            report.incomplete = true;
+        }
+        Ok(())
     }
 
     async fn upload_attachment_multipart(
@@ -353,21 +408,24 @@ impl SyncClient {
         file_bytes: Vec<u8>,
         thumb_bytes: Vec<u8>,
     ) -> CoreResult<RemoteAttachment> {
+        validate_safe_id(&meta.id, "attachment.id")?;
+        let ext = extension_for_mime(&meta.mime_type);
+        let safe_mime = sanitize_image_mime(&meta.mime_type);
         let meta_json = serde_json::to_string(meta)?;
         let form = Form::new()
             .text("metadata", meta_json)
             .part(
                 "file",
                 Part::bytes(file_bytes)
-                    .file_name(format!("{}.webp", meta.id))
-                    .mime_str(&meta.mime_type)
+                    .file_name(format!("{}.{ext}", meta.id))
+                    .mime_str(&safe_mime)
                     .map_err(|e| CoreError::Sync(format!("invalid mime type: {e}")))?,
             )
             .part(
                 "thumb",
                 Part::bytes(thumb_bytes)
-                    .file_name(format!("{}_thumb.webp", meta.id))
-                    .mime_str(&meta.mime_type)
+                    .file_name(format!("{}_thumb.{ext}", meta.id))
+                    .mime_str(&safe_mime)
                     .map_err(|e| CoreError::Sync(format!("invalid mime type: {e}")))?,
             );
 
@@ -383,7 +441,7 @@ impl SyncClient {
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_error_body(resp).await;
             return Err(CoreError::Sync(format!(
                 "上传附件失败 (HTTP {status}): {body}"
             )));
@@ -400,6 +458,7 @@ impl SyncClient {
         attachment_id: &str,
         thumb: bool,
     ) -> CoreResult<(String, Vec<u8>)> {
+        validate_safe_id(attachment_id, "attachment_id")?;
         let url = format!(
             "{}/api/v1/sync/attachments/{}?thumb={}",
             self.base_url,
@@ -421,17 +480,19 @@ impl SyncClient {
             )));
         }
 
-        let mime = resp
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_DOWNLOAD_BYTES {
+                return Err(CoreError::Sync("附件体积超过下载上限".into()));
+            }
+        }
+
+        let raw_mime = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("image/webp")
-            .to_string();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CoreError::Sync(format!("读取附件流失败: {e}")))?
-            .to_vec();
+            .unwrap_or("image/webp");
+        let mime = sanitize_image_mime(raw_mime);
+        let bytes = read_bounded_bytes(resp, MAX_DOWNLOAD_BYTES).await?;
         Ok((mime, bytes))
     }
 
@@ -442,20 +503,30 @@ impl SyncClient {
         attachment_id: &str,
         thumb: bool,
     ) -> CoreResult<(String, Vec<u8>)> {
+        validate_safe_id(attachment_id, "attachment_id")?;
         {
             let guard = lock_store(store)?;
-            if let Ok(local) = guard.read_attachment_bytes(attachment_id, thumb) {
-                // Only short-circuit if the requested variant (full vs thumb) is genuinely cached.
-                if let Ok(att) = guard.get_attachment(attachment_id) {
-                    let has_exact = if thumb {
-                        att.local_thumb_path.is_some()
-                    } else {
-                        att.local_path.is_some()
-                    };
-                    if has_exact {
-                        return Ok(local);
-                    }
+            let att = guard.get_attachment(attachment_id)?;
+            let has_exact = if thumb {
+                att.local_thumb_path.is_some()
+            } else {
+                att.local_path.is_some()
+            };
+            if has_exact {
+                if let Ok(local) = guard.read_attachment_bytes(attachment_id, thumb) {
+                    return Ok(local);
                 }
+            }
+            // Only attempt remote fetch if the server has a remote Drive copy recorded.
+            let has_remote = if thumb {
+                att.thumb_drive_file_id.is_some() || att.drive_file_id.is_some()
+            } else {
+                att.drive_file_id.is_some()
+            };
+            if !has_remote {
+                return Err(CoreError::NotFound(format!(
+                    "attachment {attachment_id} has no remote copy"
+                )));
             }
         }
 
@@ -465,6 +536,28 @@ impl SyncClient {
             let _ = guard.cache_downloaded_attachment(attachment_id, thumb, &bytes);
         }
         Ok((mime, bytes))
+    }
+}
+
+async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> CoreResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CoreError::Sync(format!("读取响应流失败: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::Sync("响应体积超过允许上限".into()));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_error_body(resp: reqwest::Response) -> String {
+    match read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES).await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(_) => "<error body truncated>".to_string(),
     }
 }
 

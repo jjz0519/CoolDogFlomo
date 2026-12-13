@@ -15,7 +15,8 @@
   let fallbackUrls = $state<Record<string, string>>({});
 
   $effect(() => {
-    index = initialIndex;
+    const maxIdx = Math.max(0, attachments.length - 1);
+    index = Math.max(0, Math.min(initialIndex, maxIdx));
     scale = 1;
   });
 
@@ -48,11 +49,25 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") onClose();
-    else if (e.key === "ArrowLeft") prev();
-    else if (e.key === "ArrowRight") next();
-    else if (e.key === "+" || e.key === "=") zoomIn();
-    else if (e.key === "-") zoomOut();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      e.stopPropagation();
+      prev();
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      e.stopPropagation();
+      next();
+    } else if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      zoomIn();
+    } else if (e.key === "-") {
+      e.preventDefault();
+      zoomOut();
+    }
   }
 
   async function handleImgError(att: Attachment) {
@@ -69,13 +84,13 @@
 <svelte:window onkeydown={handleKeydown} />
 
 {#if current}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="lightbox-backdrop"
     role="dialog"
     aria-modal="true"
     tabindex="-1"
     onclick={onClose}
-    onkeydown={(e) => e.key === "Escape" && onClose()}
     onwheel={handleWheel}
   >
     <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -85,10 +100,10 @@
         {index + 1} / {attachments.length} · {current.width}×{current.height} · {Math.round(scale * 100)}%
       </span>
       <div class="tools">
-        <button type="button" title="缩小" onclick={zoomOut}><ZoomOut size={16} /></button>
-        <button type="button" title="重置" onclick={() => (scale = 1)}><RotateCcw size={15} /></button>
-        <button type="button" title="放大" onclick={zoomIn}><ZoomIn size={16} /></button>
-        <button type="button" title="关闭 (Esc)" onclick={onClose}><X size={18} /></button>
+        <button type="button" title="缩小" aria-label="缩小" onclick={zoomOut}><ZoomOut size={16} /></button>
+        <button type="button" title="重置" aria-label="重置缩放" onclick={() => (scale = 1)}><RotateCcw size={15} /></button>
+        <button type="button" title="放大" aria-label="放大" onclick={zoomIn}><ZoomIn size={16} /></button>
+        <button type="button" title="关闭 (Esc)" aria-label="关闭预览" onclick={onClose}><X size={18} /></button>
       </div>
     </div>
 

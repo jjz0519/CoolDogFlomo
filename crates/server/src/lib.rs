@@ -32,6 +32,11 @@ pub fn build_app_state(config: ServerConfig) -> ServerResult<AppState> {
                 Arc::new(MemoryDriveStorage::new()),
             ),
             StorageBackend::Firestore => {
+                if config.allow_unauthenticated_flush {
+                    return Err(ServerError::Internal(
+                        "ALLOW_UNAUTHENTICATED_FLUSH=true is forbidden when STORAGE_BACKEND=firestore".into(),
+                    ));
+                }
                 let token_provider = GcpAccessTokenProvider::new();
                 let fs = FirestoreRepository::new(
                     &config.gcp_project_id,

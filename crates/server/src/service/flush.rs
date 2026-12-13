@@ -9,9 +9,12 @@ use core_rs::{render_monthly_markdown, FlushSummary};
 use crate::config::ServerConfig;
 use crate::drive::DriveStorage;
 use crate::error::ServerResult;
-use crate::repository::memory::is_backup_due;
 use crate::repository::CloudRepository;
-use crate::service::backup::export_backup_jsonl_gz;
+use crate::service::backup::{export_backup_jsonl_gz, is_backup_due};
+
+/// Maximum dirty months rendered in a single `/internal/flush` tick so bulk restores
+/// complete smoothly across ticks without hitting Cloud Run's 120s timeout.
+const MAX_DIRTY_MONTHS_PER_FLUSH: usize = 15;
 
 /// Execute all idempotent scheduled background jobs for `/internal/flush` (Section 3.3.1, 3.3.3, 5):
 /// 1. Convert expired trash memos (`deleted_at <= now - 30d`) to permanent tombstones.
@@ -94,7 +97,7 @@ pub async fn run_flush(
     let tz = BUCKET_TIMEZONE;
     match repo.list_dirty_months().await {
         Ok(dirty_months) => {
-            for dm in dirty_months {
+            for dm in dirty_months.into_iter().take(MAX_DIRTY_MONTHS_PER_FLUSH) {
                 match rewrite_monthly_mirror(repo, drive, config, &dm, tz).await {
                     Ok(()) => summary.rendered_months.push(dm.month),
                     Err(e) => summary
@@ -109,15 +112,22 @@ pub async fn run_flush(
     }
 
     // 4. Weekly streaming full backup (excluding `embedding`)
-    let sys_state = repo.get_system_state().await?;
-    if force_backup || is_backup_due(sys_state.last_backup_at.as_deref(), &now_iso) {
-        match run_weekly_backup(repo, drive, config, tz, &now_iso).await {
-            Ok((backup_name, pruned)) => {
-                summary.backup_created = Some(backup_name);
-                summary.pruned_backups = pruned;
+    match repo.get_system_state().await {
+        Ok(sys_state) => {
+            if force_backup || is_backup_due(sys_state.last_backup_at.as_deref(), &now_iso) {
+                match run_weekly_backup(repo, drive, config, tz, &now_iso).await {
+                    Ok((backup_name, pruned, prune_errors)) => {
+                        summary.backup_created = Some(backup_name);
+                        summary.pruned_backups = pruned;
+                        summary.errors.extend(prune_errors);
+                    }
+                    Err(e) => summary.errors.push(format!("weekly_backup failed: {e}")),
+                }
             }
-            Err(e) => summary.errors.push(format!("weekly_backup failed: {e}")),
         }
+        Err(e) => summary
+            .errors
+            .push(format!("get_system_state failed: {e}")),
     }
 
     // 5. Cleanup expired webhook idempotency keys (> 7 days)
@@ -176,11 +186,17 @@ async fn rewrite_monthly_mirror(
         .await?;
 
     let file_name = format!("{}.md", dm.month);
+    // Avoid creating duplicate YYYY-MM.md files if a previous flush uploaded the file but failed
+    // before persisting `drive_file_id` in Firestore.
+    let existing_file_id = match dm.drive_file_id.clone() {
+        Some(id) => Some(id),
+        None => drive.find_file_in_folder(&folder_id, &file_name).await?,
+    };
     let drive_file_id = drive
         .upload_or_update_file(
             &folder_id,
             &file_name,
-            dm.drive_file_id.as_deref(),
+            existing_file_id.as_deref(),
             "text/markdown; charset=utf-8",
             markdown.into_bytes(),
         )
@@ -197,7 +213,7 @@ async fn run_weekly_backup(
     config: &ServerConfig,
     tz: chrono_tz::Tz,
     now_iso: &str,
-) -> ServerResult<(String, u32)> {
+) -> ServerResult<(String, u32, Vec<String>)> {
     let gz_bytes = export_backup_jsonl_gz(repo).await?;
     let folder_id = drive
         .ensure_folder_path(repo, &[&config.drive_root_folder, "Backups"])
@@ -206,18 +222,18 @@ async fn run_weekly_backup(
     let today_str = today_in_tz(tz).format("%Y-%m-%d").to_string();
     let file_name = format!("{today_str}.jsonl.gz");
 
-    // Check if today's backup file already exists so re-running is idempotent
-    let existing_files = drive.list_files_in_folder(&folder_id).await?;
+    // List existing backup files once to find today's file (idempotent update) AND prune old ones.
+    let mut existing_files = drive.list_files_in_folder(&folder_id).await?;
     let existing_today_id = existing_files
         .iter()
         .find(|f| f.name == file_name)
-        .map(|f| f.id.as_str());
+        .map(|f| f.id.clone());
 
-    let _ = drive
+    let uploaded_id = drive
         .upload_or_update_file(
             &folder_id,
             &file_name,
-            existing_today_id,
+            existing_today_id.as_deref(),
             "application/gzip",
             gz_bytes,
         )
@@ -225,21 +241,32 @@ async fn run_weekly_backup(
 
     repo.set_last_backup_at(now_iso).await?;
 
-    // Prune older backups beyond `backup_retention_count`
-    let mut pruned = 0u32;
-    let all_backups: Vec<_> = drive
-        .list_files_in_folder(&folder_id)
-        .await?
+    if existing_today_id.is_none() {
+        existing_files.push(crate::drive::DriveFileMeta {
+            id: uploaded_id,
+            name: file_name.clone(),
+            mime_type: "application/gzip".to_string(),
+            modified_time: Some(now_iso.to_string()),
+        });
+    }
+
+    // Sort backup filenames descending (YYYY-MM-DD.jsonl.gz) and prune beyond retention policy.
+    let mut all_backups: Vec<_> = existing_files
         .into_iter()
         .filter(|f| f.name.ends_with(".jsonl.gz"))
         .collect();
+    all_backups.sort_by(|a, b| b.name.cmp(&a.name));
+
+    let mut pruned = 0u32;
+    let mut prune_errors = Vec::new();
     if all_backups.len() > config.backup_retention_count {
         for old in &all_backups[config.backup_retention_count..] {
-            if drive.delete_file(&old.id).await.is_ok() {
-                pruned += 1;
+            match drive.delete_file(&old.id).await {
+                Ok(()) => pruned += 1,
+                Err(e) => prune_errors.push(format!("prune backup {} failed: {e}", old.name)),
             }
         }
     }
 
-    Ok((file_name, pruned))
+    Ok((file_name, pruned, prune_errors))
 }

@@ -182,6 +182,8 @@ export interface SyncStatusSnapshot {
   pending_count: number;
 }
 
+export const MAX_INPUT_IMAGE_BYTES = 25 * 1024 * 1024;
+
 export interface SyncReport {
   pushed_mutations: number;
   uploaded_attachments: number;
@@ -193,6 +195,7 @@ export interface SyncReport {
   pulled_settings: number;
   conflict_copies_created: number;
   server_records_applied: number;
+  incomplete?: boolean;
 }
 
 export const api = {
@@ -250,14 +253,24 @@ export const api = {
   purgeMemo: (id: string) => invoke<void>("purge_memo", { id }),
   emptyTrash: () => invoke<number>("empty_trash"),
 
-  stageAttachmentBytes: (bytes: number[]) =>
-    invoke<Attachment>("stage_attachment_bytes", { bytes }),
-  stageAttachmentFile: (path: string) =>
-    invoke<Attachment>("stage_attachment_file", { path }),
+  stageAttachmentBytes: (data: ArrayBuffer | Uint8Array) => {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.byteLength === 0) {
+      return Promise.reject(new Error("图片数据为空"));
+    }
+    if (bytes.byteLength > MAX_INPUT_IMAGE_BYTES) {
+      return Promise.reject(new Error("图片体积超过 25 MiB 限制"));
+    }
+    return invoke<Attachment>("stage_attachment_bytes", bytes);
+  },
+  pickAndStageAttachments: () =>
+    invoke<Attachment[]>("pick_and_stage_attachments"),
   cancelStagedAttachment: (id: string) =>
     invoke<void>("cancel_staged_attachment", { id }),
   getAttachmentDataUrl: (id: string, thumb = false) =>
     invoke<string>("get_attachment_data_url", { id, thumb }),
+  openExternalUrl: (url: string) =>
+    invoke<void>("open_external_url", { url }),
 
   getTagTree: () => invoke<TagTreeNode[]>("get_tag_tree"),
   suggestTags: (prefix: string, limit = 15) =>
@@ -316,7 +329,16 @@ export const api = {
 };
 
 export function attachmentMediaUrl(id: string, thumb = false): string {
-  return `http://cooldog-media.localhost/${encodeURIComponent(id)}${thumb ? "?thumb=1" : ""}`;
+  const encodedId = encodeURIComponent(id);
+  const query = thumb ? "?thumb=1" : "";
+  // Tauri v2 maps custom protocols to `http://<scheme>.localhost` on Windows/Android
+  // and `<scheme>://localhost` on macOS/Linux.
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const usesHttpScheme = /Windows|Android/i.test(ua);
+  const base = usesHttpScheme
+    ? "http://cooldog-media.localhost"
+    : "cooldog-media://localhost";
+  return `${base}/${encodedId}${query}`;
 }
 
 export function getLocalDisplayTimezone(): string {
@@ -337,7 +359,7 @@ export function formatMemoTimestamp(isoUtc: string, timezone?: string): string {
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
-      hour12: false,
+      hourCycle: "h23",
     };
     if (timezone) {
       options.timeZone = timezone;

@@ -12,7 +12,13 @@
     Cloud,
     AlertCircle,
   } from "lucide-svelte";
-  import type { MonthStats, OverviewStats, SyncStatusSnapshot, TagTreeNode } from "../lib/api";
+  import {
+    formatMemoTimestamp,
+    type MonthStats,
+    type OverviewStats,
+    type SyncStatusSnapshot,
+    type TagTreeNode,
+  } from "../lib/api";
   import Heatmap from "./Heatmap.svelte";
   import TagTree from "./TagTree.svelte";
 
@@ -70,7 +76,7 @@
       return `同步异常：${syncStatus.last_error ?? "未知错误"}（点击重试）`;
     }
     const last = syncStatus.last_sync_at
-      ? `上次同步：${syncStatus.last_sync_at.slice(11, 19)} UTC`
+      ? `上次同步：${formatMemoTimestamp(syncStatus.last_sync_at)}`
       : "已就绪";
     return syncStatus.pending_count > 0
       ? `${last} · 待推送 ${syncStatus.pending_count} 条（点击立即同步）`
@@ -116,7 +122,7 @@
           <Cloud size={11} /> 已同步{#if syncStatus.pending_count > 0}({syncStatus.pending_count}){/if}
         {/if}
       </button>
-      <button type="button" class="gear-btn" title="设置" onclick={onOpenSettings}>
+      <button type="button" class="gear-btn" title="设置" aria-label="应用设置" onclick={onOpenSettings}>
         <Settings size={15} />
       </button>
     </div>
@@ -241,7 +247,7 @@
 
 <style>
   .sidebar {
-    width: 256px;
+    width: 268px;
     flex-shrink: 0;
     height: 100%;
     background: var(--bg-sidebar);
@@ -256,18 +262,20 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 2px 6px 10px;
+    gap: 8px;
+    padding: 2px 2px 10px;
   }
 
   .brand-left {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
+    min-width: 0;
   }
 
   .brand-icon {
-    width: 22px;
-    height: 22px;
+    width: 20px;
+    height: 20px;
     flex-shrink: 0;
     display: block;
     object-fit: contain;
@@ -275,30 +283,38 @@
   }
 
   .brand-title {
-    font-size: 15px;
+    font-size: 14.5px;
     font-weight: 700;
     letter-spacing: -0.02em;
     color: var(--text-primary);
+    white-space: nowrap;
   }
 
   .brand-right {
     display: flex;
     align-items: center;
     gap: 4px;
+    flex-shrink: 0;
   }
 
   .sync-pill {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 4px;
     border: none;
     font-size: 11px;
+    line-height: 1.2;
+    white-space: nowrap;
+    flex-shrink: 0;
     color: var(--text-muted);
     background: #e9ecef;
-    padding: 2px 7px;
+    padding: 3px 8px;
     border-radius: 99px;
     cursor: pointer;
     transition: background 0.14s ease, color 0.14s ease;
+  }
+  .sync-pill :global(svg) {
+    flex-shrink: 0;
   }
   .sync-pill:hover {
     filter: brightness(0.96);

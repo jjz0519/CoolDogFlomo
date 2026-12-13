@@ -40,21 +40,33 @@
   }
 
   async function markSeen(id: string) {
-    await api.markReviewed(id);
-    onToast("已标记今日已看");
-    await onChanged();
+    try {
+      await api.markReviewed(id);
+      onToast("已标记今日已看");
+      await onChanged();
+    } catch (e) {
+      onToast(`操作失败：${String(e)}`);
+    }
   }
 
   async function excludeMemo(id: string) {
-    await api.setReviewExcluded(id, true);
-    onToast("已移出每日回顾");
-    await onChanged();
+    try {
+      await api.setReviewExcluded(id, true);
+      onToast("已移出每日回顾");
+      await onChanged();
+    } catch (e) {
+      onToast(`操作失败：${String(e)}`);
+    }
   }
 
   async function trashMemo(id: string) {
-    await api.softDeleteMemo(id);
-    onToast("已移入回收站");
-    await onChanged();
+    try {
+      await api.softDeleteMemo(id);
+      onToast("已移入回收站");
+      await onChanged();
+    } catch (e) {
+      onToast(`删除失败：${String(e)}`);
+    }
   }
 
   async function submitAnnotation(
@@ -142,6 +154,7 @@
                 {timezone}
                 onSubmit={(p) => submitAnnotation(item.memo.id, p)}
                 onCancel={() => (annotatingId = null)}
+                {onToast}
               />
             </div>
           {/if}

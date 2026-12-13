@@ -111,19 +111,26 @@ impl ServerConfig {
             }
         }
 
+        // Normalize blank optional secret strings to None so "" never passes is_some() checks.
+        secrets.drive_root_folder = normalize_opt_string(secrets.drive_root_folder);
+        secrets.scheduler_service_account = normalize_opt_string(secrets.scheduler_service_account);
+        secrets.scheduler_audience = normalize_opt_string(secrets.scheduler_audience);
+
         let port = std::env::var("PORT")
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(8080);
 
-        let storage_backend = match std::env::var("STORAGE_BACKEND")
-            .unwrap_or_else(|_| "firestore".to_string())
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+        let raw_backend = std::env::var("STORAGE_BACKEND")
+            .unwrap_or_else(|_| "firestore".to_string());
+        let storage_backend = match raw_backend.trim().to_ascii_lowercase().as_str() {
             "memory" | "mem" => StorageBackend::Memory,
-            _ => StorageBackend::Firestore,
+            "firestore" | "" => StorageBackend::Firestore,
+            other => {
+                return Err(ServerError::Internal(format!(
+                    "unsupported STORAGE_BACKEND '{other}'; expected 'firestore' or 'memory'"
+                )));
+            }
         };
 
         let gcp_project_id = std::env::var("GCP_PROJECT_ID")
@@ -183,6 +190,17 @@ fn overlay_env(target: &mut String, key: &str) {
             *target = v.trim().to_string();
         }
     }
+}
+
+fn normalize_opt_string(v: Option<String>) -> Option<String> {
+    v.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
 }
 
 fn redact(s: &str) -> &'static str {

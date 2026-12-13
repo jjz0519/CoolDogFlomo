@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isSafeUrl,
   markdownToTiptapDoc,
   renderMemoCardHtml,
   tiptapDocToMarkdown,
@@ -132,5 +133,99 @@ describe("bidirectional Markdown <-> Tiptap serializer", () => {
     expect(html).toContain('data-memo-ref="01ARZ3NDEKTSV4RRFFQ69G5FAV"');
     expect(html).toContain("@历史笔记摘要");
     expect(html).toContain("<code>@memo:01ARZ3NDEKTSV4RRFFQ69G5FAV</code>");
+  });
+
+  it("blocks XSS via image alt attribute breakout, HTML entities, highlight in attributes, and placeholder spoofing", () => {
+    // 1. Image alt attribute breakout
+    const imgBreakout = renderMemoCardHtml('![" onerror="alert(1)](https://example.com/a.png)');
+    expect(imgBreakout).toContain('alt="&quot; onerror=&quot;alert(1)"');
+    expect(imgBreakout).not.toContain('" onerror="');
+
+    // 2. HTML entity obfuscated javascript: URL
+    expect(isSafeUrl("&#106;avascript:alert(1)")).toBe(false);
+    expect(isSafeUrl("&#x6a;avascript:alert(1)")).toBe(false);
+    expect(isSafeUrl("java&colon;alert(1)")).toBe(false);
+    expect(isSafeUrl("//evil.example/x")).toBe(false);
+    expect(isSafeUrl("https://example.com")).toBe(true);
+    expect(isSafeUrl("mailto:test@example.com")).toBe(true);
+    const entityHref = renderMemoCardHtml("[click](&#106;avascript:alert(1))");
+    expect(entityHref).not.toContain("javascript:");
+    expect(entityHref).toContain('href="#"');
+
+    // 3. ==highlight== inside link title attribute must NOT inject <mark> inside the tag
+    const hiInAttr = renderMemoCardHtml('[ok](https://example.com "==hi==")');
+    expect(hiInAttr).not.toContain('title="<mark');
+    expect(hiInAttr).toContain('title="==hi=="');
+
+    // 4. Placeholder spoofing with literal @@CDTAG0@@
+    const spoof = renderMemoCardHtml("字面量 @@CDTAG0@@ 与真实 #标签");
+    expect(spoof).toContain("@@CDTAG0@@");
+    expect(spoof).toContain('data-tag="标签"');
+
+    // 5. Search highlighting must never corrupt HTML entities like &amp;
+    const entitySearch = renderMemoCardHtml("A & B amp", [], "amp");
+    expect(entitySearch).toContain("&amp;");
+    expect(entitySearch).not.toContain("&<mark");
+    expect(entitySearch).toContain('<mark class="search-hit">amp</mark>');
+  });
+
+  it("drops unsafe link schemes when parsing Markdown into Tiptap", () => {
+    const doc = markdownToTiptapDoc("[evil](javascript:alert(1)) and [good](https://example.com)");
+    const para = doc.content?.[0]?.content ?? [];
+    const evilLink = para.find((n) => n.marks?.some((m) => m.type === "link" && String(m.attrs?.href).includes("javascript")));
+    expect(evilLink).toBeUndefined();
+    const goodLink = para.find((n) => n.marks?.some((m) => m.type === "link" && m.attrs?.href === "https://example.com"));
+    expect(goodLink).toBeDefined();
+  });
+
+  it("round-trips nested lists, nested marks, paren URLs, and code fences containing triple backticks", () => {
+    const nestedList = [
+      "- 一级 A",
+      "  - 二级 A1",
+      "  - 二级 A2",
+      "- 一级 B",
+      "  1. 有序 B1",
+      "  2. 有序 B2",
+    ].join("\n");
+    expect(tiptapDocToMarkdown(markdownToTiptapDoc(nestedList))).toBe(nestedList);
+
+    // Nested marks
+    const nestedMarksDoc = markdownToTiptapDoc("**加粗 ==高亮==** 与 ***粗斜***");
+    const para = nestedMarksDoc.content?.[0]?.content ?? [];
+    expect(
+      para.some(
+        (n) =>
+          n.text === "高亮" &&
+          n.marks?.some((m) => m.type === "bold") &&
+          n.marks?.some((m) => m.type === "highlight")
+      )
+    ).toBe(true);
+    expect(
+      para.some(
+        (n) =>
+          n.text === "粗斜" &&
+          n.marks?.some((m) => m.type === "bold") &&
+          n.marks?.some((m) => m.type === "italic")
+      )
+    ).toBe(true);
+
+    // Balanced parentheses in URL
+    const wikiUrl = "查看 [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) 文档";
+    expect(tiptapDocToMarkdown(markdownToTiptapDoc(wikiUrl))).toBe(wikiUrl);
+
+    // Code block containing ``` gets a 4-backtick fence
+    const fencedDoc = {
+      type: "doc",
+      content: [
+        {
+          type: "codeBlock",
+          attrs: { language: "md" },
+          content: [{ type: "text", text: "```js\n1+1\n```" }],
+        },
+      ],
+    };
+    const fencedMd = tiptapDocToMarkdown(fencedDoc);
+    expect(fencedMd.startsWith("````md\n")).toBe(true);
+    expect(tiptapDocToMarkdown(markdownToTiptapDoc(fencedMd))).toBe(fencedMd);
   });
 });

@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,7 +6,7 @@ use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{ServerError, ServerResult};
 
@@ -30,8 +29,9 @@ struct CachedToken {
 /// 4. Cloud Run / GCE Metadata Server
 #[derive(Clone)]
 pub struct GcpAccessTokenProvider {
-    http: Client,
+    pub(crate) http: Client,
     cache: Arc<RwLock<Option<CachedToken>>>,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl Default for GcpAccessTokenProvider {
@@ -50,7 +50,13 @@ impl GcpAccessTokenProvider {
         Self {
             http,
             cache: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub async fn invalidate_token(&self) {
+        let mut guard = self.cache.write().await;
+        *guard = None;
     }
 
     pub async fn get_token(&self) -> ServerResult<String> {
@@ -71,6 +77,17 @@ impl GcpAccessTokenProvider {
             }
         }
 
+        // Single-flight refresh prevents thundering herd on cold start / hourly expiry.
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cache.read().await;
+            if let Some(ref tok) = *guard {
+                if Instant::now() + Duration::from_secs(120) < tok.expires_at {
+                    return Ok(tok.access_token.clone());
+                }
+            }
+        }
+
         let fresh = self.fetch_fresh_token().await?;
         let token_str = fresh.access_token.clone();
         {
@@ -82,8 +99,8 @@ impl GcpAccessTokenProvider {
 
     async fn fetch_fresh_token(&self) -> ServerResult<CachedToken> {
         if let Some(cred_path) = resolve_adc_path() {
-            if cred_path.exists() {
-                let raw = fs::read_to_string(&cred_path).map_err(|e| {
+            if tokio::fs::try_exists(&cred_path).await.unwrap_or(false) {
+                let raw = tokio::fs::read_to_string(&cred_path).await.map_err(|e| {
                     ServerError::Upstream(format!("failed to read GCP credentials file: {e}"))
                 })?;
                 return self.token_from_credentials_json(&raw).await;
@@ -123,16 +140,22 @@ impl GcpAccessTokenProvider {
     }
 
     async fn token_from_credentials_json(&self, raw: &str) -> ServerResult<CachedToken> {
-        let val: serde_json::Value = serde_json::from_str(raw)?;
+        let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+            ServerError::Upstream(format!("invalid GCP credentials JSON: {e}"))
+        })?;
         let cred_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         match cred_type {
             "service_account" => {
-                let sa: ServiceAccountFile = serde_json::from_value(val)?;
+                let sa: ServiceAccountFile = serde_json::from_value(val).map_err(|e| {
+                    ServerError::Upstream(format!("invalid service account JSON: {e}"))
+                })?;
                 self.exchange_service_account_jwt(&sa).await
             }
             "authorized_user" => {
-                let au: AuthorizedUserFile = serde_json::from_value(val)?;
+                let au: AuthorizedUserFile = serde_json::from_value(val).map_err(|e| {
+                    ServerError::Upstream(format!("invalid authorized user JSON: {e}"))
+                })?;
                 self.exchange_refresh_token(
                     &au.client_id,
                     &au.client_secret,
@@ -261,7 +284,8 @@ pub async fn fetch_secret_manager_payload(
         "https://secretmanager.googleapis.com/v1/{}:access",
         resource_name.trim_start_matches('/')
     );
-    let resp = Client::new()
+    let resp = token_provider
+        .http
         .get(&url)
         .bearer_auth(&token)
         .send()

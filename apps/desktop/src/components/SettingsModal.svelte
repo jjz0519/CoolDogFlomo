@@ -39,19 +39,27 @@
   let togglingAutoLaunch = $state(false);
   let togglingTray = $state(false);
   let saving = $state(false);
+  let dirty = $state(false);
   let errorMsg = $state("");
 
-  // Sync review & sync form fields only when settings reload,
-  // so toggling desktop switches doesn't wipe unsaved text edits.
+  // Sync review & sync form fields from settings only while the user has no unsaved edits,
+  // so background sync refreshes or manual "Sync Now" never wipe in-progress edits.
   $effect(() => {
-    dailyCount = settings.review_rule.daily_count;
-    range = settings.review_rule.range;
-    whitelistText = settings.review_rule.tag_whitelist.join(", ");
-    blacklistText = settings.review_rule.tag_blacklist.join(", ");
-    syncEnabled = settings.sync_enabled;
-    serverUrl = settings.server_url;
-    deviceName = settings.device_name;
-    hasSyncToken = settings.has_sync_token;
+    const nextRule = settings.review_rule;
+    const nextSyncEnabled = settings.sync_enabled;
+    const nextServerUrl = settings.server_url;
+    const nextDeviceName = settings.device_name;
+    const nextHasToken = settings.has_sync_token;
+    if (!dirty) {
+      dailyCount = nextRule.daily_count;
+      range = nextRule.range;
+      whitelistText = nextRule.tag_whitelist.join(", ");
+      blacklistText = nextRule.tag_blacklist.join(", ");
+      syncEnabled = nextSyncEnabled;
+      serverUrl = nextServerUrl;
+      deviceName = nextDeviceName;
+      hasSyncToken = nextHasToken;
+    }
   });
 
   $effect(() => {
@@ -131,7 +139,7 @@
       syncEnabled = false;
       masterTokenInput = "";
       onSyncStatusChanged?.(snap);
-      onToast("已从 Windows 凭据管理器移除密钥");
+      onToast("已从系统凭据管理器移除密钥");
     } catch (e) {
       errorMsg = String(e);
     }
@@ -155,8 +163,10 @@
   }
 
   async function save() {
+    if (saving) return;
     saving = true;
     errorMsg = "";
+    let reviewSaved = false;
     try {
       await api.setReviewRule({
         daily_count: Math.max(1, Math.min(50, Number(dailyCount) || 6)),
@@ -164,6 +174,7 @@
         tag_whitelist: splitTags(whitelistText),
         tag_blacklist: splitTags(blacklistText),
       });
+      reviewSaved = true;
       const snap = await api.saveSyncConfig({
         syncEnabled,
         serverUrl: serverUrl.trim(),
@@ -174,32 +185,48 @@
         hasSyncToken = true;
         masterTokenInput = "";
       }
+      dirty = false;
       onSyncStatusChanged?.(snap);
       onToast("设置已保存");
       await onSaved();
       onClose();
     } catch (e) {
-      errorMsg = String(e);
+      errorMsg = reviewSaved
+        ? `回顾规则已保存，但云同步配置保存失败：${String(e)}`
+        : String(e);
+      if (reviewSaved) {
+        void onSaved();
+      }
     } finally {
       saving = false;
     }
   }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    }
+  }
 </script>
 
+<svelte:window onkeydown={handleWindowKeydown} />
+
+<!-- svelte-ignore a11y_click_events_have_key_events -->
 <div
   class="modal-backdrop"
   role="dialog"
   aria-modal="true"
   tabindex="-1"
   onclick={onClose}
-  onkeydown={(e) => e.key === "Escape" && onClose()}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="settings-modal" onclick={(e) => e.stopPropagation()}>
     <div class="modal-head">
       <h3>应用设置</h3>
-      <button type="button" class="close-btn" onclick={onClose}><X size={16} /></button>
+      <button type="button" class="close-btn" aria-label="关闭设置" onclick={onClose}><X size={16} /></button>
     </div>
 
     <div class="modal-body">
@@ -266,7 +293,10 @@
             role="switch"
             aria-checked={syncEnabled}
             aria-label="启用后台增量同步"
-            onclick={() => (syncEnabled = !syncEnabled)}
+            onclick={() => {
+              syncEnabled = !syncEnabled;
+              dirty = true;
+            }}
           >
             <span class="switch-thumb"></span>
           </button>
@@ -278,13 +308,14 @@
             id="sync-url"
             type="url"
             bind:value={serverUrl}
+            oninput={() => (dirty = true)}
             placeholder="https://cooldog-server-xxxx.run.app"
           />
         </div>
 
         <div class="field">
           <label for="sync-token">
-            MASTER_API_TOKEN（存入 Windows 凭据管理器）
+            MASTER_API_TOKEN（存入系统凭据管理器）
             {#if hasSyncToken}
               <span class="token-badge"><KeyRound size={11} /> 已保存</span>
             {/if}
@@ -294,6 +325,7 @@
               id="sync-token"
               type="password"
               bind:value={masterTokenInput}
+              oninput={() => (dirty = true)}
               placeholder={hasSyncToken ? "留空保持已保存密钥，或输入新密钥覆盖" : "粘贴 256-bit MASTER_API_TOKEN"}
             />
             {#if hasSyncToken}
@@ -306,7 +338,13 @@
 
         <div class="field">
           <label for="sync-device">当前设备名称（用于冲突副本来源标记）</label>
-          <input id="sync-device" type="text" bind:value={deviceName} placeholder="Windows Desktop" />
+          <input
+            id="sync-device"
+            type="text"
+            bind:value={deviceName}
+            oninput={() => (dirty = true)}
+            placeholder="Windows Desktop"
+          />
         </div>
 
         <div class="sync-actions-row">
@@ -341,11 +379,18 @@
       <div class="field-row">
         <div class="field">
           <label for="review-count">每日回顾条数</label>
-          <input id="review-count" type="number" min="1" max="50" bind:value={dailyCount} />
+          <input
+            id="review-count"
+            type="number"
+            min="1"
+            max="50"
+            bind:value={dailyCount}
+            oninput={() => (dirty = true)}
+          />
         </div>
         <div class="field">
           <label for="review-range">回顾时间范围</label>
-          <select id="review-range" bind:value={range}>
+          <select id="review-range" bind:value={range} onchange={() => (dirty = true)}>
             <option value="all">全部历史</option>
             <option value="1y">近 1 年</option>
             <option value="6m">近半年</option>
@@ -357,12 +402,24 @@
 
       <div class="field">
         <label for="wl">回顾标签白名单（留空表示不限，逗号分隔）</label>
-        <input id="wl" type="text" bind:value={whitelistText} placeholder="例如：思考, 读书/笔记" />
+        <input
+          id="wl"
+          type="text"
+          bind:value={whitelistText}
+          oninput={() => (dirty = true)}
+          placeholder="例如：思考, 读书/笔记"
+        />
       </div>
 
       <div class="field">
         <label for="bl">回顾标签黑名单（排除这些标签，逗号分隔）</label>
-        <input id="bl" type="text" bind:value={blacklistText} placeholder="例如：订阅, 临时" />
+        <input
+          id="bl"
+          type="text"
+          bind:value={blacklistText}
+          oninput={() => (dirty = true)}
+          placeholder="例如：订阅, 临时"
+        />
       </div>
 
       {#if errorMsg}

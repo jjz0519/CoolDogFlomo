@@ -39,7 +39,7 @@ pub struct ParseResult {
 /// Normalize a raw tag body (without leading `#`).
 /// - Preserves case (`AI`, `iOS`)
 /// - Splits on `/`, drops empty segments (removing trailing `/` and collapsing `//`)
-/// - Returns `None` if empty or contains no alphanumeric character.
+/// - Returns `None` if empty, contains invalid characters outside `is_tag_char`, or has no alphanumeric character.
 pub fn normalize_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches('#');
     let segments: Vec<&str> = trimmed
@@ -50,6 +50,9 @@ pub fn normalize_tag(raw: &str) -> Option<String> {
         return None;
     }
     let normalized = segments.join("/");
+    if !normalized.chars().all(is_tag_char) {
+        return None;
+    }
     if !normalized.chars().any(|c| c.is_alphanumeric()) {
         return None;
     }
@@ -232,7 +235,7 @@ fn compute_excluded_ranges(content: &str) -> Vec<(usize, usize)> {
             let mut depth = 1usize;
             while k < len && bytes[k] != b'\n' && bytes[k] != b'\r' {
                 match bytes[k] {
-                    b'\\' if k + 1 < len => {
+                    b'\\' if k + 1 < len && bytes[k + 1] != b'\n' && bytes[k + 1] != b'\r' => {
                         k += 2;
                         continue;
                     }
@@ -280,9 +283,10 @@ fn match_bare_url(content: &str, start: usize) -> Option<usize> {
     let rest_bytes = &content.as_bytes()[start..];
     let prefix_len = if rest_bytes.len() >= 8 && rest_bytes[..8].eq_ignore_ascii_case(b"https://") {
         8
-    } else if rest_bytes.len() >= 7 && rest_bytes[..7].eq_ignore_ascii_case(b"http://") {
-        7
-    } else if rest_bytes.len() >= 7 && rest_bytes[..7].eq_ignore_ascii_case(b"mailto:") {
+    } else if rest_bytes.len() >= 7
+        && (rest_bytes[..7].eq_ignore_ascii_case(b"http://")
+            || rest_bytes[..7].eq_ignore_ascii_case(b"mailto:"))
+    {
         7
     } else if rest_bytes.len() >= 6 && rest_bytes[..6].eq_ignore_ascii_case(b"ftp://") {
         6
@@ -411,7 +415,8 @@ pub fn parse_content(content: &str) -> ParseResult {
             let next_ok = if i + 32 == len {
                 true
             } else {
-                !bytes[i + 32].is_ascii_alphanumeric()
+                let next = bytes[i + 32];
+                !(next.is_ascii_alphanumeric() || next == b'_')
             };
             // Ensure reference does not overlap an excluded range
             let overlaps_excl = excl_idx < excluded.len() && excluded[excl_idx].0 < i + 32;

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,7 +7,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
-use crate::media::process_and_save_image;
+use crate::media::{process_and_save_image, ProcessedImage};
 use crate::models::{
     content_hash, make_preview, Attachment, CalendarStatsBundle, CreateMemoInput, DailyReviewItem,
     DailyReviewResult, FlagUpdatedAt, HeatmapDay, ListMemosQuery, Memo, MemoDetail, MemoSortOrder,
@@ -17,8 +17,9 @@ use crate::models::{
 use crate::parser::{normalize_tag, parse_content, rewrite_tag_in_content};
 use crate::schema::init_schema;
 use crate::time::{
-    days_in_month, format_utc_iso, local_day_utc_bounds, next_ulid, now_utc_iso, parse_utc_iso,
-    today_in_tz, today_start_utc, utc_to_local_date, BUCKET_TIMEZONE,
+    days_in_month, format_utc_iso, local_day_utc_bounds, next_ulid, normalize_utc_iso,
+    now_utc_iso, today_in_tz, today_start_utc, utc_to_local_date, validate_safe_id,
+    validate_safe_setting_key, BUCKET_TIMEZONE,
 };
 
 pub struct CoolDogStore {
@@ -78,20 +79,11 @@ impl CoolDogStore {
     }
 
     pub fn set_setting(&self, key: &str, value: &Value) -> CoreResult<()> {
+        validate_safe_setting_key(key)?;
         let now = now_utc_iso();
-        let serialized = serde_json::to_string(value)?;
-        self.conn.execute(
-            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![key, serialized, now],
-        )?;
-        self.enqueue_outbox(
-            "settings",
-            key,
-            "upsert",
-            &json!({ "key": key, "value": value, "updated_at": now }),
-            None,
-        )?;
+        let tx = self.conn.unchecked_transaction()?;
+        set_setting_tx(&tx, key, value, &now)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -122,10 +114,13 @@ impl CoolDogStore {
 
     pub fn set_review_rule(&self, rule: &ReviewRule) -> CoreResult<()> {
         let count = rule.daily_count.clamp(1, 50);
-        self.set_setting("review.daily_count", &json!(count))?;
-        self.set_setting("review.range", &json!(rule.range))?;
-        self.set_setting("review.tag_whitelist", &json!(rule.tag_whitelist))?;
-        self.set_setting("review.tag_blacklist", &json!(rule.tag_blacklist))?;
+        let now = now_utc_iso();
+        let tx = self.conn.unchecked_transaction()?;
+        set_setting_tx(&tx, "review.daily_count", &json!(count), &now)?;
+        set_setting_tx(&tx, "review.range", &json!(rule.range), &now)?;
+        set_setting_tx(&tx, "review.tag_whitelist", &json!(rule.tag_whitelist), &now)?;
+        set_setting_tx(&tx, "review.tag_blacklist", &json!(rule.tag_blacklist), &now)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -134,7 +129,19 @@ impl CoolDogStore {
     // -------------------------------------------------------------------------
 
     pub fn create_memo(&self, input: CreateMemoInput) -> CoreResult<MemoDetail> {
-        if input.content.trim().is_empty() && input.attachment_ids.is_empty() {
+        let mut dedup_attachments = Vec::with_capacity(input.attachment_ids.len());
+        let mut seen_att = HashSet::new();
+        for att_id in input.attachment_ids {
+            validate_safe_id(&att_id, "attachment_id")?;
+            if seen_att.insert(att_id.clone()) {
+                dedup_attachments.push(att_id);
+            }
+        }
+        if let Some(ref parent_id) = input.annotation_of {
+            validate_safe_id(parent_id, "annotation_of")?;
+        }
+
+        if input.content.trim().is_empty() && dedup_attachments.is_empty() {
             return Err(CoreError::InvalidArgument(
                 "memo content and attachments cannot both be empty".into(),
             ));
@@ -143,10 +150,7 @@ impl CoolDogStore {
         let id = next_ulid();
         let now = now_utc_iso();
         let created_at = match input.created_at {
-            Some(ts) => {
-                parse_utc_iso(&ts)?;
-                ts
-            }
+            Some(ts) => normalize_utc_iso(&ts)?,
             None => now.clone(),
         };
         let updated_at = created_at.clone();
@@ -163,6 +167,35 @@ impl CoolDogStore {
         let flags_json = serde_json::to_string(&flags)?;
 
         let tx = self.conn.unchecked_transaction()?;
+
+        // Validate every attachment exists, is not deleted, and is not owned by another memo.
+        for att_id in &dedup_attachments {
+            let owner: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT memo_id, deleted_at FROM attachments WHERE id = ?1",
+                    [att_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match owner {
+                Some((memo_id, None)) if memo_id.is_empty() => {}
+                Some((memo_id, Some(_))) if memo_id.is_empty() => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "attachment {att_id} is deleted"
+                    )));
+                }
+                Some(_) => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "attachment {att_id} already belongs to another memo"
+                    )));
+                }
+                None => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "attachment {att_id} does not exist"
+                    )));
+                }
+            }
+        }
 
         tx.execute(
             "INSERT INTO memos (
@@ -187,13 +220,13 @@ impl CoolDogStore {
         sync_memo_tags_tx(&tx, &id, &parsed.tags)?;
         sync_memo_refs_tx(&tx, &id, &parsed.referenced_ids)?;
 
-        for (idx, att_id) in input.attachment_ids.iter().enumerate() {
+        for (idx, att_id) in dedup_attachments.iter().enumerate() {
             tx.execute(
                 "INSERT OR IGNORE INTO memo_attachments (memo_id, attachment_id, sort_order) VALUES (?1, ?2, ?3)",
                 params![id, att_id, idx as i64],
             )?;
             tx.execute(
-                "UPDATE attachments SET memo_id = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE attachments SET memo_id = ?1, updated_at = ?2 WHERE id = ?3 AND memo_id = ''",
                 params![id, now, att_id],
             )?;
         }
@@ -211,7 +244,7 @@ impl CoolDogStore {
                 "tags": parsed.tags,
                 "referenced_ids": parsed.referenced_ids,
                 "annotation_of": input.annotation_of,
-                "add_attachment_ids": input.attachment_ids,
+                "add_attachment_ids": dedup_attachments,
                 "is_pinned": input.is_pinned,
                 "is_starred": input.is_starred,
                 "flag_updated_at": flags,
@@ -235,11 +268,58 @@ impl CoolDogStore {
             ));
         }
 
+        let mut add_ids = Vec::with_capacity(input.add_attachment_ids.len());
+        let mut add_set = HashSet::new();
+        for att_id in input.add_attachment_ids {
+            validate_safe_id(&att_id, "attachment_id")?;
+            if add_set.insert(att_id.clone()) {
+                add_ids.push(att_id);
+            }
+        }
+        let mut remove_ids = Vec::with_capacity(input.remove_attachment_ids.len());
+        let mut remove_set = HashSet::new();
+        for att_id in input.remove_attachment_ids {
+            validate_safe_id(&att_id, "attachment_id")?;
+            if !add_set.contains(&att_id) && remove_set.insert(att_id.clone()) {
+                remove_ids.push(att_id);
+            }
+        }
+
         let now = now_utc_iso();
         let tx = self.conn.unchecked_transaction()?;
 
+        // Validate every attachment being added exists and is either staged or already owned by this memo.
+        for att_id in &add_ids {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT memo_id FROM attachments WHERE id = ?1",
+                    [att_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match owner {
+                Some(memo_id) if memo_id.is_empty() || memo_id == id => {}
+                Some(_) => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "attachment {att_id} belongs to another memo"
+                    )));
+                }
+                None => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "attachment {att_id} does not exist"
+                    )));
+                }
+            }
+        }
+
         let mut payload = serde_json::Map::new();
         let mut base_hash: Option<String> = None;
+        let mut removed_local_files: Vec<String> = Vec::new();
+
+        let final_content_trimmed_empty = match input.content.as_deref() {
+            Some(c) => c.trim().is_empty(),
+            None => existing.content.trim().is_empty(),
+        };
 
         if let Some(new_content) = input.content {
             let new_hash = content_hash(&new_content);
@@ -263,40 +343,72 @@ impl CoolDogStore {
             payload.insert("referenced_ids".into(), json!(parsed.referenced_ids));
         }
 
-        if !input.remove_attachment_ids.is_empty() {
-            for att_id in &input.remove_attachment_ids {
-                tx.execute(
+        if !remove_ids.is_empty() {
+            let mut actually_removed = Vec::new();
+            for att_id in &remove_ids {
+                let paths: Option<(Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT local_path, local_thumb_path FROM attachments WHERE id = ?1 AND memo_id = ?2",
+                        params![att_id, id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let unlinked = tx.execute(
                     "DELETE FROM memo_attachments WHERE memo_id = ?1 AND attachment_id = ?2",
                     params![id, att_id],
                 )?;
-                tx.execute(
-                    "UPDATE attachments SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND memo_id = ?3",
+                let updated = tx.execute(
+                    "UPDATE attachments SET deleted_at = ?1, updated_at = ?1, local_path = NULL, local_thumb_path = NULL WHERE id = ?2 AND memo_id = ?3",
                     params![now, att_id, id],
                 )?;
+                if unlinked > 0 || updated > 0 {
+                    actually_removed.push(att_id.clone());
+                    if let Some((p1, p2)) = paths {
+                        if let Some(p) = p1 {
+                            removed_local_files.push(p);
+                        }
+                        if let Some(p) = p2 {
+                            removed_local_files.push(p);
+                        }
+                    }
+                }
             }
-            payload.insert(
-                "remove_attachment_ids".into(),
-                json!(input.remove_attachment_ids),
-            );
+            if !actually_removed.is_empty() {
+                payload.insert("remove_attachment_ids".into(), json!(actually_removed));
+            }
         }
 
-        if !input.add_attachment_ids.is_empty() {
+        if !add_ids.is_empty() {
             let max_order: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(sort_order), -1) FROM memo_attachments WHERE memo_id = ?1",
                 [id],
                 |r| r.get(0),
             )?;
-            for (offset, att_id) in input.add_attachment_ids.iter().enumerate() {
+            for (offset, att_id) in add_ids.iter().enumerate() {
                 tx.execute(
                     "INSERT OR IGNORE INTO memo_attachments (memo_id, attachment_id, sort_order) VALUES (?1, ?2, ?3)",
                     params![id, att_id, max_order + 1 + offset as i64],
                 )?;
                 tx.execute(
-                    "UPDATE attachments SET memo_id = ?1, updated_at = ?2, deleted_at = NULL WHERE id = ?3",
+                    "UPDATE attachments SET memo_id = ?1, updated_at = ?2, deleted_at = NULL WHERE id = ?3 AND (memo_id = '' OR memo_id = ?1)",
                     params![id, now, att_id],
                 )?;
             }
-            payload.insert("add_attachment_ids".into(), json!(input.add_attachment_ids));
+            payload.insert("add_attachment_ids".into(), json!(add_ids));
+        }
+
+        // Enforce the same non-empty invariant as create_memo.
+        let remaining_attachments: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM memo_attachments ma
+             JOIN attachments a ON a.id = ma.attachment_id
+             WHERE ma.memo_id = ?1 AND a.deleted_at IS NULL",
+            [id],
+            |r| r.get(0),
+        )?;
+        if final_content_trimmed_empty && remaining_attachments == 0 {
+            return Err(CoreError::InvalidArgument(
+                "memo content and attachments cannot both be empty".into(),
+            ));
         }
 
         if !payload.is_empty() {
@@ -317,11 +429,19 @@ impl CoolDogStore {
         }
 
         tx.commit()?;
+        for path in removed_local_files {
+            let _ = fs::remove_file(path);
+        }
         self.get_memo(id)
     }
 
     pub fn toggle_pin(&self, id: &str) -> CoreResult<MemoDetail> {
         let existing = self.get_memo_raw(id)?;
+        if existing.purged_at.is_some() {
+            return Err(CoreError::InvalidArgument(
+                "cannot modify a purged memo".into(),
+            ));
+        }
         let next = !existing.is_pinned;
         let now = now_utc_iso();
         let mut flags = existing.flag_updated_at.clone();
@@ -348,6 +468,11 @@ impl CoolDogStore {
 
     pub fn toggle_star(&self, id: &str) -> CoreResult<MemoDetail> {
         let existing = self.get_memo_raw(id)?;
+        if existing.purged_at.is_some() {
+            return Err(CoreError::InvalidArgument(
+                "cannot modify a purged memo".into(),
+            ));
+        }
         let next = !existing.is_starred;
         let now = now_utc_iso();
         let mut flags = existing.flag_updated_at.clone();
@@ -374,6 +499,11 @@ impl CoolDogStore {
 
     pub fn set_review_excluded(&self, id: &str, excluded: bool) -> CoreResult<MemoDetail> {
         let existing = self.get_memo_raw(id)?;
+        if existing.purged_at.is_some() {
+            return Err(CoreError::InvalidArgument(
+                "cannot modify a purged memo".into(),
+            ));
+        }
         let now = now_utc_iso();
         let mut flags = existing.flag_updated_at.clone();
         flags.review_excluded = Some(now.clone());
@@ -398,7 +528,12 @@ impl CoolDogStore {
     }
 
     pub fn mark_reviewed(&self, id: &str) -> CoreResult<MemoDetail> {
-        let _ = self.get_memo_raw(id)?;
+        let existing = self.get_memo_raw(id)?;
+        if existing.purged_at.is_some() {
+            return Err(CoreError::InvalidArgument(
+                "cannot modify a purged memo".into(),
+            ));
+        }
         let now = now_utc_iso();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -481,44 +616,13 @@ impl CoolDogStore {
     /// Permanently purge a memo: clear content, tags, references, attachment links, remove local files,
     /// and leave a tombstone (`purged_at != NULL`) for sync propagation.
     pub fn purge_memo(&self, id: &str) -> CoreResult<()> {
-        let _ = self.get_memo_raw(id)?;
+        let existing = self.get_memo_raw(id)?;
+        if existing.purged_at.is_some() {
+            return Ok(());
+        }
         let now = now_utc_iso();
-
-        // Collect attachment local paths to clean up after commit
-        let local_files = self.get_memo_attachment_paths(id)?;
-
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "UPDATE memos
-             SET content = '',
-                 content_hash = '',
-                 annotation_of = NULL,
-                 is_pinned = 0,
-                 is_starred = 0,
-                 review_excluded = 0,
-                 deleted_at = COALESCE(deleted_at, ?1),
-                 purged_at = ?1,
-                 updated_at = ?1
-             WHERE id = ?2",
-            params![now, id],
-        )?;
-        tx.execute("DELETE FROM memo_tags WHERE memo_id = ?1", [id])?;
-        tx.execute("DELETE FROM memo_references WHERE memo_id = ?1", [id])?;
-        tx.execute("DELETE FROM memo_attachments WHERE memo_id = ?1", [id])?;
-        tx.execute(
-            "UPDATE attachments SET deleted_at = COALESCE(deleted_at, ?1), updated_at = ?1 WHERE memo_id = ?2",
-            params![now, id],
-        )?;
-        delete_fts_tx(&tx, id)?;
-        enqueue_outbox_tx(
-            &tx,
-            "memos",
-            id,
-            "purge",
-            &json!({ "purged_at": now }),
-            None,
-            &now,
-        )?;
+        let local_files = purge_memo_tx(&tx, id, &now)?;
         tx.commit()?;
 
         for path in local_files {
@@ -535,11 +639,7 @@ impl CoolDogStore {
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let count = ids.len() as u32;
-        for id in ids {
-            self.purge_memo(&id)?;
-        }
-        Ok(count)
+        self.purge_memo_batch(&ids)
     }
 
     pub fn purge_expired_trash(&self, retention_days: i64) -> CoreResult<u32> {
@@ -551,11 +651,24 @@ impl CoolDogStore {
             let rows = stmt.query_map([cutoff], |r| r.get(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let count = ids.len() as u32;
-        for id in ids {
-            self.purge_memo(&id)?;
+        self.purge_memo_batch(&ids)
+    }
+
+    fn purge_memo_batch(&self, ids: &[String]) -> CoreResult<u32> {
+        if ids.is_empty() {
+            return Ok(0);
         }
-        Ok(count)
+        let now = now_utc_iso();
+        let tx = self.conn.unchecked_transaction()?;
+        let mut all_files = Vec::new();
+        for id in ids {
+            all_files.extend(purge_memo_tx(&tx, id, &now)?);
+        }
+        tx.commit()?;
+        for path in all_files {
+            let _ = fs::remove_file(path);
+        }
+        Ok(ids.len() as u32)
     }
 
     pub fn get_memo(&self, id: &str) -> CoreResult<MemoDetail> {
@@ -564,6 +677,13 @@ impl CoolDogStore {
     }
 
     pub fn list_memos(&self, query: &ListMemosQuery) -> CoreResult<Vec<MemoDetail>> {
+        let memos = self.list_memos_light(query)?;
+        self.hydrate_memo_details(memos)
+    }
+
+    /// Lightweight list query returning `Memo` with tags/refs/attachment IDs populated in bulk,
+    /// without hydrating attachments/annotations/references/backlinks (ideal for FFI list views).
+    pub fn list_memos_light(&self, query: &ListMemosQuery) -> CoreResult<Vec<Memo>> {
         let tz = BUCKET_TIMEZONE;
         let mut where_clauses: Vec<String> = Vec::new();
         let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
@@ -582,14 +702,15 @@ impl CoolDogStore {
             }
         }
 
-        // Multi-tag AND filter
+        // Multi-tag AND filter (an invalid tag matches zero memos rather than returning everything)
         for tag in &query.tags {
-            if let Some(norm) = normalize_tag(tag) {
-                where_clauses.push(
-                    "EXISTS (SELECT 1 FROM memo_tags mt WHERE mt.memo_id = m.id AND mt.tag = ?)".into(),
-                );
-                sql_params.push(rusqlite::types::Value::Text(norm));
-            }
+            let Some(norm) = normalize_tag(tag) else {
+                return Ok(Vec::new());
+            };
+            where_clauses.push(
+                "EXISTS (SELECT 1 FROM memo_tags mt WHERE mt.memo_id = m.id AND mt.tag = ?)".into(),
+            );
+            sql_params.push(rusqlite::types::Value::Text(norm));
         }
 
         // Date filter in the bucket timezone (Pacific/Auckland)
@@ -638,22 +759,23 @@ impl CoolDogStore {
             sql_params.push(rusqlite::types::Value::Text(source.as_str().to_string()));
         }
 
-        // Hybrid local search: per whitespace-separated term,
-        // >= 3 chars -> FTS5 trigram MATCH, < 3 chars -> LIKE with escaped % and _
+        // Hybrid local search: combine >= 3-char terms into one FTS5 MATCH, < 3-char terms use LIKE.
         if let Some(ref raw_search) = query.search {
-            let terms: Vec<&str> = raw_search.split_whitespace().collect();
-            for term in terms {
+            let mut fts_phrases = Vec::new();
+            for term in raw_search.split_whitespace() {
                 if term.chars().count() >= 3 && !matches!(query.view, MemoViewFilter::Trash) {
-                    let fts_query = escape_fts5_phrase(term);
-                    where_clauses.push(
-                        "m.id IN (SELECT memo_id FROM memos_fts WHERE memos_fts MATCH ?)".into(),
-                    );
-                    sql_params.push(rusqlite::types::Value::Text(fts_query));
+                    fts_phrases.push(escape_fts5_phrase(term));
                 } else {
                     let escaped = escape_like(term);
                     where_clauses.push("LOWER(m.content) LIKE LOWER(?) ESCAPE '\\'".into());
                     sql_params.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
                 }
+            }
+            if !fts_phrases.is_empty() {
+                where_clauses.push(
+                    "m.rowid IN (SELECT rowid FROM memos_fts WHERE memos_fts MATCH ?)".into(),
+                );
+                sql_params.push(rusqlite::types::Value::Text(fts_phrases.join(" ")));
             }
         }
 
@@ -667,7 +789,7 @@ impl CoolDogStore {
             },
         };
 
-        let limit = query.limit.unwrap_or(200) as i64;
+        let limit = query.limit.unwrap_or(200).min(1000) as i64;
         let offset = query.offset.unwrap_or(0) as i64;
 
         let sql = format!(
@@ -686,34 +808,40 @@ impl CoolDogStore {
         sql_params.push(rusqlite::types::Value::Integer(limit));
         sql_params.push(rusqlite::types::Value::Integer(offset));
 
-        let memos: Vec<Memo> = {
+        let mut memos: Vec<Memo> = {
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(sql_params.iter()), row_to_memo_base)?;
-            let mut list = Vec::new();
-            for r in rows {
-                let mut m = r?;
-                self.populate_memo_relations(&mut m)?;
-                list.push(m);
-            }
-            list
+            rows.collect::<Result<Vec<_>, _>>()?
         };
 
-        let mut details = Vec::with_capacity(memos.len());
-        for m in memos {
-            details.push(self.hydrate_memo_detail(m)?);
+        if !memos.is_empty() {
+            let ids: Vec<String> = memos.iter().map(|m| m.id.clone()).collect();
+            let mut relations = load_memo_relations_for_ids(&self.conn, &ids)?;
+            for m in &mut memos {
+                if let Some(rel) = relations.remove(&m.id) {
+                    m.tags = rel.tags;
+                    m.referenced_ids = rel.referenced_ids;
+                    m.attachment_ids = rel.attachment_ids;
+                }
+            }
         }
-        Ok(details)
+
+        Ok(memos)
     }
 
     // -------------------------------------------------------------------------
     // Attachments
     // -------------------------------------------------------------------------
 
-    /// Process image bytes (resize <= 2048px, generate 300px thumb, save WebP) and insert as a staged attachment.
+    /// Process image bytes (resize <= 2048px, generate 300px thumb) and insert as a staged attachment.
     pub fn stage_attachment(&self, bytes: &[u8]) -> CoreResult<Attachment> {
-        let tz = BUCKET_TIMEZONE;
-        let processed = process_and_save_image(&self.attachments_dir, bytes, tz)?;
+        let processed = process_and_save_image(&self.attachments_dir, bytes, BUCKET_TIMEZONE)?;
+        self.record_staged_attachment(processed)
+    }
 
+    /// Insert an already-processed image into SQLite as a staged attachment.
+    /// Allows callers (like Tauri commands) to decode/resize outside the DB mutex.
+    pub fn record_staged_attachment(&self, processed: ProcessedImage) -> CoreResult<Attachment> {
         let local_path_str = processed.local_path.to_string_lossy().to_string();
         let local_thumb_str = processed.local_thumb_path.to_string_lossy().to_string();
 
@@ -740,16 +868,19 @@ impl CoolDogStore {
     }
 
     pub fn cancel_staged_attachment(&self, id: &str) -> CoreResult<()> {
-        if let Ok(att) = self.get_attachment(id) {
-            if att.memo_id.is_empty() {
-                self.conn
-                    .execute("DELETE FROM attachments WHERE id = ?1", [id])?;
-                if let Some(p) = att.local_path {
-                    let _ = fs::remove_file(p);
-                }
-                if let Some(p) = att.local_thumb_path {
-                    let _ = fs::remove_file(p);
-                }
+        let att = match self.get_attachment(id) {
+            Ok(a) => a,
+            Err(CoreError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if att.memo_id.is_empty() {
+            self.conn
+                .execute("DELETE FROM attachments WHERE id = ?1", [id])?;
+            if let Some(p) = att.local_path {
+                let _ = fs::remove_file(p);
+            }
+            if let Some(p) = att.local_thumb_path {
+                let _ = fs::remove_file(p);
             }
         }
         Ok(())
@@ -826,6 +957,9 @@ impl CoolDogStore {
     }
 
     pub fn suggest_tags(&self, prefix: &str, limit: usize) -> CoreResult<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let cleaned = prefix.trim().trim_start_matches('#');
         let mut stmt = self.conn.prepare(
             "SELECT mt.tag, COUNT(DISTINCT mt.memo_id) AS cnt
@@ -854,8 +988,8 @@ impl CoolDogStore {
         let norm = normalize_tag(path)
             .ok_or_else(|| CoreError::InvalidArgument(format!("invalid tag '{path}'")))?;
         let now = now_utc_iso();
-        let current: Option<i32> = self
-            .conn
+        let tx = self.conn.unchecked_transaction()?;
+        let current: Option<i32> = tx
             .query_row(
                 "SELECT is_pinned FROM tags WHERE path = ?1 AND deleted_at IS NULL",
                 [&norm],
@@ -864,19 +998,22 @@ impl CoolDogStore {
             .optional()?;
         let next = current.unwrap_or(0) == 0;
 
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO tags (path, is_pinned, updated_at, deleted_at)
              VALUES (?1, ?2, ?3, NULL)
              ON CONFLICT(path) DO UPDATE SET is_pinned = excluded.is_pinned, updated_at = excluded.updated_at, deleted_at = NULL",
             params![norm, bool_to_i32(next), now],
         )?;
-        self.enqueue_outbox(
+        enqueue_outbox_tx(
+            &tx,
             "tags",
             &norm,
             "upsert",
             &json!({ "path": norm, "is_pinned": next, "updated_at": now, "deleted_at": Value::Null }),
             None,
+            &now,
         )?;
+        tx.commit()?;
         Ok(next)
     }
 
@@ -946,11 +1083,13 @@ impl CoolDogStore {
             updated_count += 1;
         }
 
-        // Migrate `tags` table pin attributes for old_norm and its descendants
+        // Migrate `tags` table pin attributes for old_norm and its descendants (case-sensitive,
+        // supporting `_` in tag names, safe when renaming into a descendant like `a` -> `a/b`,
+        // and preserving merged `is_pinned` identically in SQLite and sync_outbox).
         let old_prefix = format!("{old_norm}/");
         let tag_rows: Vec<(String, i32)> = {
             let mut stmt = tx.prepare(
-                "SELECT path, is_pinned FROM tags WHERE deleted_at IS NULL AND (path = ?1 OR path LIKE ?2)",
+                "SELECT path, is_pinned FROM tags WHERE deleted_at IS NULL AND (path = ?1 OR path LIKE ?2 ESCAPE '\\')",
             )?;
             let like_pat = format!("{}%", escape_like(&old_prefix));
             let rows = stmt.query_map(params![old_norm, like_pat], |r| {
@@ -959,7 +1098,10 @@ impl CoolDogStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
+        let mut source_paths: Vec<String> = Vec::new();
+        let mut target_pins: BTreeMap<String, bool> = BTreeMap::new();
         for (tag_path, is_pinned) in tag_rows {
+            // Exact case-sensitive match (SQLite LIKE is ASCII case-insensitive).
             let mapped_path = if tag_path == old_norm {
                 new_norm.clone()
             } else if let Some(rest) = tag_path.strip_prefix(&old_prefix) {
@@ -967,7 +1109,30 @@ impl CoolDogStore {
             } else {
                 continue;
             };
-            // Soft-delete old tag record
+            source_paths.push(tag_path);
+            let entry = target_pins.entry(mapped_path).or_insert(false);
+            *entry = *entry || (is_pinned != 0);
+        }
+
+        // Merge with any already-existing active pin state at each destination path.
+        for (mapped_path, pinned) in target_pins.iter_mut() {
+            let existing_pin: Option<i32> = tx
+                .query_row(
+                    "SELECT is_pinned FROM tags WHERE path = ?1 AND deleted_at IS NULL",
+                    [mapped_path.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_pin.unwrap_or(0) != 0 {
+                *pinned = true;
+            }
+        }
+
+        // Only soft-delete source paths that are NOT also destination paths (fixes `a` -> `a/b`).
+        for tag_path in source_paths {
+            if target_pins.contains_key(&tag_path) {
+                continue;
+            }
             tx.execute(
                 "UPDATE tags SET deleted_at = ?1, updated_at = ?1 WHERE path = ?2",
                 params![now, tag_path],
@@ -981,30 +1146,37 @@ impl CoolDogStore {
                 None,
                 &now,
             )?;
-            // Upsert migrated tag record
+        }
+
+        for (mapped_path, pinned) in target_pins {
             tx.execute(
                 "INSERT INTO tags (path, is_pinned, updated_at, deleted_at)
                  VALUES (?1, ?2, ?3, NULL)
-                 ON CONFLICT(path) DO UPDATE SET is_pinned = MAX(is_pinned, excluded.is_pinned), updated_at = excluded.updated_at, deleted_at = NULL",
-                params![mapped_path, is_pinned, now],
+                 ON CONFLICT(path) DO UPDATE SET is_pinned = excluded.is_pinned, updated_at = excluded.updated_at, deleted_at = NULL",
+                params![mapped_path, bool_to_i32(pinned), now],
             )?;
             enqueue_outbox_tx(
                 &tx,
                 "tags",
                 &mapped_path,
                 "upsert",
-                &json!({ "path": mapped_path, "is_pinned": is_pinned != 0, "updated_at": now, "deleted_at": Value::Null }),
+                &json!({ "path": mapped_path, "is_pinned": pinned, "updated_at": now, "deleted_at": Value::Null }),
                 None,
                 &now,
             )?;
         }
 
-        tx.commit()?;
-
-        // Migrate review whitelist & blacklist settings
+        // Migrate review whitelist & blacklist settings atomically within the same transaction.
         for setting_key in ["review.tag_whitelist", "review.tag_blacklist"] {
-            if let Some(val) = self.get_setting(setting_key)? {
-                if let Ok(mut list) = serde_json::from_value::<Vec<String>>(val) {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    [setting_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw_str) = raw {
+                if let Ok(mut list) = serde_json::from_str::<Vec<String>>(&raw_str) {
                     let mut changed = false;
                     for item in &mut list {
                         if *item == old_norm {
@@ -1016,15 +1188,15 @@ impl CoolDogStore {
                         }
                     }
                     if changed {
-                        // Deduplicate preserving order
                         let mut seen = HashSet::new();
                         list.retain(|x| seen.insert(x.clone()));
-                        self.set_setting(setting_key, &json!(list))?;
+                        set_setting_tx(&tx, setting_key, &json!(list), &now)?;
                     }
                 }
             }
         }
 
+        tx.commit()?;
         Ok(updated_count)
     }
 
@@ -1226,7 +1398,8 @@ impl CoolDogStore {
 
         // Map: (year, month, day) -> (memo_count, char_count)
         let mut daily: HashMap<(i32, u32, u32), (u32, u64)> = HashMap::new();
-        let mut min_year = current_year;
+        let mut years_set: BTreeSet<i32> = BTreeSet::new();
+        years_set.insert(current_year);
 
         {
             let mut stmt = self.conn.prepare(
@@ -1240,9 +1413,7 @@ impl CoolDogStore {
                 let (ts, content) = row?;
                 if let Ok(d) = utc_to_local_date(&ts, tz) {
                     let y = d.year();
-                    if y < min_year {
-                        min_year = y;
-                    }
+                    years_set.insert(y);
                     let entry = daily.entry((y, d.month(), d.day())).or_insert((0, 0));
                     entry.0 += 1;
                     entry.1 += count_non_ws_chars(&content);
@@ -1250,10 +1421,7 @@ impl CoolDogStore {
             }
         }
 
-        let mut available_years: Vec<i32> = (min_year..=current_year).rev().collect();
-        if available_years.is_empty() {
-            available_years.push(current_year);
-        }
+        let available_years: Vec<i32> = years_set.into_iter().rev().collect();
 
         let mut years = Vec::with_capacity(available_years.len());
         for &year in &available_years {
@@ -1338,7 +1506,19 @@ impl CoolDogStore {
             _ => None,
         };
 
+        let whitelist: Vec<String> = rule
+            .tag_whitelist
+            .iter()
+            .filter_map(|t| normalize_tag(t))
+            .collect();
+        let blacklist: Vec<String> = rule
+            .tag_blacklist
+            .iter()
+            .filter_map(|t| normalize_tag(t))
+            .collect();
+
         let all_candidates = self.load_active_review_candidates()?;
+        let mut eligible_by_id: HashMap<String, Memo> = HashMap::new();
         let mut on_this_day: Vec<Memo> = Vec::new();
         let mut spaced: Vec<Memo> = Vec::new();
         let mut dormant: Vec<Memo> = Vec::new();
@@ -1360,17 +1540,15 @@ impl CoolDogStore {
                     continue;
                 }
             }
-            // Tag whitelist / blacklist
-            if !rule.tag_whitelist.is_empty()
-                && !memo.tags.iter().any(|t| rule.tag_whitelist.contains(t))
-            {
+            // Normalized tag whitelist / blacklist
+            if !whitelist.is_empty() && !memo.tags.iter().any(|t| whitelist.contains(t)) {
                 continue;
             }
-            if !rule.tag_blacklist.is_empty()
-                && memo.tags.iter().any(|t| rule.tag_blacklist.contains(t))
-            {
+            if !blacklist.is_empty() && memo.tags.iter().any(|t| blacklist.contains(t)) {
                 continue;
             }
+
+            eligible_by_id.insert(memo.id.clone(), memo.clone());
 
             let age_days = (today - local_date).num_days();
             if local_date.month() == today.month()
@@ -1385,70 +1563,127 @@ impl CoolDogStore {
             }
         }
 
-        // Deterministic PRNG seeded by today's date in the bucket timezone
-        let mut rng = DeterministicRng::from_seed_str(&format!("cooldog-review-{today_str}"));
-        rng.shuffle(&mut on_this_day);
-        rng.shuffle(&mut spaced);
-
-        // Same-day stability constraint: only consider last_reviewed_at strictly earlier than today 00:00
-        dormant.sort_by(|a, b| {
-            let eff_a = effective_review_ts(a.last_reviewed_at.as_deref(), &today_start);
-            let eff_b = effective_review_ts(b.last_reviewed_at.as_deref(), &today_start);
-            eff_a.cmp(eff_b).then_with(|| a.id.cmp(&b.id))
-        });
-        // Shuffle within top dormant window for variety while staying deterministic for the day
-        let top_window = dormant.len().min((rule.daily_count as usize) * 4);
-        rng.shuffle(&mut dormant[..top_window]);
-
         let target = rule.daily_count as usize;
-        let mut chosen: Vec<(Memo, &'static str)> = Vec::with_capacity(target);
+        let rule_hash = content_hash(&serde_json::to_string(&json!({
+            "daily_count": rule.daily_count,
+            "range": rule.range,
+            "whitelist": whitelist,
+            "blacklist": blacklist,
+        }))?);
 
-        let otd_take = (target / 3).max(1).min(on_this_day.len());
-        for m in on_this_day.drain(..otd_take) {
-            if chosen.len() < target {
-                chosen.push((m, "on_this_day"));
+        // Reuse persisted same-day pool if the rule hasn't changed so marking previously-reviewed
+        // dormant cards as reviewed today can never reshuffle today's list.
+        let cached_pairs: Option<Vec<(String, String)>> = self
+            .conn
+            .query_row(
+                "SELECT items_json FROM daily_review_cache WHERE date = ?1 AND rule_hash = ?2",
+                params![today_str, rule_hash],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| serde_json::from_str::<Vec<(String, String)>>(&s).ok());
+
+        let mut chosen: Vec<(Memo, String)> = Vec::with_capacity(target);
+        let mut chosen_ids: HashSet<String> = HashSet::new();
+
+        if let Some(cached) = cached_pairs {
+            for (memo_id, reason) in cached {
+                if chosen.len() >= target {
+                    break;
+                }
+                if let Some(memo) = eligible_by_id.get(&memo_id) {
+                    if chosen_ids.insert(memo_id) {
+                        chosen.push((memo.clone(), reason));
+                    }
+                }
             }
-        }
-        let spaced_take = (target / 3).max(1).min(spaced.len());
-        for m in spaced.drain(..spaced_take) {
-            if chosen.len() < target {
-                chosen.push((m, "spaced_interval"));
-            }
-        }
-        for m in dormant.into_iter() {
-            if chosen.len() >= target {
-                break;
-            }
-            chosen.push((m, "long_unreviewed"));
-        }
-        // Top up from remaining pools if still under target
-        for m in on_this_day.into_iter() {
-            if chosen.len() >= target {
-                break;
-            }
-            chosen.push((m, "on_this_day"));
-        }
-        for m in spaced.into_iter() {
-            if chosen.len() >= target {
-                break;
-            }
-            chosen.push((m, "spaced_interval"));
         }
 
-        let mut items = Vec::with_capacity(chosen.len());
-        for (memo, reason) in chosen {
-            let reviewed_today = memo
-                .last_reviewed_at
-                .as_deref()
-                .map(|ts| ts >= today_start.as_str())
-                .unwrap_or(false);
-            let detail = self.hydrate_memo_detail(memo)?;
-            items.push(DailyReviewItem {
-                memo: detail,
-                reason: reason.to_string(),
-                reviewed_today,
+        // Compute deterministic selection for any remaining slots (first call today, or if a cached card was deleted/excluded).
+        if chosen.len() < target {
+            let mut rng = DeterministicRng::from_seed_str(&format!("cooldog-review-{today_str}"));
+            rng.shuffle(&mut on_this_day);
+            rng.shuffle(&mut spaced);
+
+            dormant.sort_by(|a, b| {
+                let eff_a = effective_review_ts(a.last_reviewed_at.as_deref(), &today_start);
+                let eff_b = effective_review_ts(b.last_reviewed_at.as_deref(), &today_start);
+                eff_a.cmp(eff_b).then_with(|| a.id.cmp(&b.id))
             });
+            let top_window = dormant.len().min((rule.daily_count as usize) * 4);
+            rng.shuffle(&mut dormant[..top_window]);
+
+            let otd_take = (target / 3).max(1).min(on_this_day.len());
+            for m in on_this_day.drain(..otd_take) {
+                if chosen.len() < target && chosen_ids.insert(m.id.clone()) {
+                    chosen.push((m, "on_this_day".to_string()));
+                }
+            }
+            let spaced_take = (target / 3).max(1).min(spaced.len());
+            for m in spaced.drain(..spaced_take) {
+                if chosen.len() < target && chosen_ids.insert(m.id.clone()) {
+                    chosen.push((m, "spaced_interval".to_string()));
+                }
+            }
+            for m in dormant.into_iter() {
+                if chosen.len() >= target {
+                    break;
+                }
+                if chosen_ids.insert(m.id.clone()) {
+                    chosen.push((m, "long_unreviewed".to_string()));
+                }
+            }
+            for m in on_this_day.into_iter() {
+                if chosen.len() >= target {
+                    break;
+                }
+                if chosen_ids.insert(m.id.clone()) {
+                    chosen.push((m, "on_this_day".to_string()));
+                }
+            }
+            for m in spaced.into_iter() {
+                if chosen.len() >= target {
+                    break;
+                }
+                if chosen_ids.insert(m.id.clone()) {
+                    chosen.push((m, "spaced_interval".to_string()));
+                }
+            }
+
+            // Persist today's stable selection locally (not synced).
+            let cache_entries: Vec<(String, String)> = chosen
+                .iter()
+                .map(|(m, r)| (m.id.clone(), r.clone()))
+                .collect();
+            let cache_json = serde_json::to_string(&cache_entries)?;
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM daily_review_cache WHERE date != ?1", [&today_str])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO daily_review_cache (date, rule_hash, items_json) VALUES (?1, ?2, ?3)",
+                params![today_str, rule_hash, cache_json],
+            )?;
+            tx.commit()?;
         }
+
+        let (chosen_memos, reasons): (Vec<Memo>, Vec<String>) = chosen.into_iter().unzip();
+        let details = self.hydrate_memo_details(chosen_memos)?;
+        let items: Vec<DailyReviewItem> = details
+            .into_iter()
+            .zip(reasons)
+            .map(|(detail, reason)| {
+                let reviewed_today = detail
+                    .memo
+                    .last_reviewed_at
+                    .as_deref()
+                    .map(|ts| ts >= today_start.as_str())
+                    .unwrap_or(false);
+                DailyReviewItem {
+                    memo: detail,
+                    reason,
+                    reviewed_today,
+                }
+            })
+            .collect();
 
         Ok(DailyReviewResult {
             date: today_str,
@@ -1548,30 +1783,6 @@ impl CoolDogStore {
     // Internal Helpers
     // -------------------------------------------------------------------------
 
-    fn enqueue_outbox(
-        &self,
-        entity_type: &str,
-        entity_id: &str,
-        op_type: &str,
-        payload: &Value,
-        base_content_hash: Option<&str>,
-    ) -> CoreResult<()> {
-        let now = now_utc_iso();
-        self.conn.execute(
-            "INSERT INTO sync_outbox (entity_type, entity_id, op_type, payload_json, base_content_hash, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                entity_type,
-                entity_id,
-                op_type,
-                serde_json::to_string(payload)?,
-                base_content_hash,
-                now
-            ],
-        )?;
-        Ok(())
-    }
-
     fn get_memo_raw(&self, id: &str) -> CoreResult<Memo> {
         let mut memo = self
             .conn
@@ -1616,115 +1827,196 @@ impl CoolDogStore {
     }
 
     fn hydrate_memo_detail(&self, memo: Memo) -> CoreResult<MemoDetail> {
-        let attachments = self.get_memo_attachments(&memo.id)?;
+        let mut list = self.hydrate_memo_details(vec![memo])?;
+        Ok(list.remove(0))
+    }
 
-        let annotation_parent = match &memo.annotation_of {
-            Some(parent_id) => Some(self.get_memo_summary_or_placeholder(parent_id)?),
-            None => None,
-        };
-
-        // Active annotations pointing to this memo
-        let annotations = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, content, created_at, deleted_at, purged_at
-                 FROM memos
-                 WHERE annotation_of = ?1 AND deleted_at IS NULL AND purged_at IS NULL
-                 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map([&memo.id], row_to_memo_summary)?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        // Forward references (show deleted placeholder if target is trashed/purged/missing)
-        let mut references = Vec::with_capacity(memo.referenced_ids.len());
-        for target_id in &memo.referenced_ids {
-            references.push(self.get_memo_summary_or_placeholder(target_id)?);
+    /// Batch-hydrate `MemoDetail` for a slice of memos using a fixed number of chunked SQL queries
+    /// instead of N+1 per-memo queries.
+    fn hydrate_memo_details(&self, memos: Vec<Memo>) -> CoreResult<Vec<MemoDetail>> {
+        if memos.is_empty() {
+            return Ok(Vec::new());
         }
 
-        // Active backlinks (excluding trashed/purged memos!)
-        let backlinks = {
-            let mut stmt = self.conn.prepare(
-                "SELECT m.id, m.content, m.created_at, m.deleted_at, m.purged_at
+        let memo_ids: Vec<String> = memos.iter().map(|m| m.id.clone()).collect();
+
+        // 1. Batch-load attachments for all memos
+        let mut att_map: HashMap<String, Vec<Attachment>> = HashMap::new();
+        for chunk in memo_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT ma.memo_id,
+                        a.id, a.memo_id, a.mime_type, a.width, a.height, a.size_bytes, a.sha256,
+                        a.drive_file_id, a.thumb_drive_file_id, a.drive_rel_path,
+                        a.local_path, a.local_thumb_path, a.updated_at, a.server_updated_at, a.deleted_at
+                 FROM memo_attachments ma
+                 JOIN attachments a ON a.id = ma.attachment_id
+                 WHERE ma.memo_id IN ({placeholders}) AND a.deleted_at IS NULL
+                 ORDER BY ma.memo_id, ma.sort_order ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                let owner_id: String = r.get(0)?;
+                let att = Attachment {
+                    id: r.get(1)?,
+                    memo_id: r.get(2)?,
+                    mime_type: r.get(3)?,
+                    width: r.get::<_, u32>(4)?,
+                    height: r.get::<_, u32>(5)?,
+                    size_bytes: r.get::<_, i64>(6)? as u64,
+                    sha256: r.get(7)?,
+                    drive_file_id: r.get(8)?,
+                    thumb_drive_file_id: r.get(9)?,
+                    drive_rel_path: r.get(10)?,
+                    local_path: r.get(11)?,
+                    local_thumb_path: r.get(12)?,
+                    updated_at: r.get(13)?,
+                    server_updated_at: r.get(14)?,
+                    deleted_at: r.get(15)?,
+                };
+                Ok((owner_id, att))
+            })?;
+            for row in rows {
+                let (owner_id, att) = row?;
+                att_map.entry(owner_id).or_default().push(att);
+            }
+        }
+
+        // 2. Batch-load active annotations pointing to any of these memos
+        let mut annotations_map: HashMap<String, Vec<MemoSummary>> = HashMap::new();
+        for chunk in memo_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT annotation_of, id, content, created_at, deleted_at, purged_at
+                 FROM memos
+                 WHERE annotation_of IN ({placeholders}) AND deleted_at IS NULL AND purged_at IS NULL
+                 ORDER BY created_at ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                let parent_id: String = r.get(0)?;
+                let content: String = r.get(2)?;
+                let deleted_at: Option<String> = r.get(4)?;
+                let purged_at: Option<String> = r.get(5)?;
+                Ok((
+                    parent_id,
+                    MemoSummary {
+                        id: r.get(1)?,
+                        content_preview: make_preview(&content, 80),
+                        created_at: r.get(3)?,
+                        is_deleted: deleted_at.is_some(),
+                        is_purged: purged_at.is_some(),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (parent_id, summary) = row?;
+                annotations_map.entry(parent_id).or_default().push(summary);
+            }
+        }
+
+        // 3. Batch-load active backlinks pointing to any of these memos
+        let mut backlinks_map: HashMap<String, Vec<MemoSummary>> = HashMap::new();
+        for chunk in memo_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT mr.target_id, m.id, m.content, m.created_at, m.deleted_at, m.purged_at
                  FROM memo_references mr
                  JOIN memos m ON m.id = mr.memo_id
-                 WHERE mr.target_id = ?1 AND m.deleted_at IS NULL AND m.purged_at IS NULL
-                 ORDER BY m.created_at DESC",
-            )?;
-            let rows = stmt.query_map([&memo.id], row_to_memo_summary)?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        Ok(MemoDetail {
-            memo,
-            attachments,
-            annotation_parent,
-            annotations,
-            references,
-            backlinks,
-        })
-    }
-
-    fn get_memo_summary_or_placeholder(&self, id: &str) -> CoreResult<MemoSummary> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT id, content, created_at, deleted_at, purged_at FROM memos WHERE id = ?1",
-                [id],
-                row_to_memo_summary,
-            )
-            .optional()?;
-
-        Ok(match row {
-            Some(summary) if !summary.is_deleted && !summary.is_purged => summary,
-            Some(summary) => MemoSummary {
-                id: summary.id,
-                content_preview: "原卡片已删除".to_string(),
-                created_at: summary.created_at,
-                is_deleted: true,
-                is_purged: summary.is_purged,
-            },
-            None => MemoSummary {
-                id: id.to_string(),
-                content_preview: "原卡片已删除".to_string(),
-                created_at: String::new(),
-                is_deleted: true,
-                is_purged: true,
-            },
-        })
-    }
-
-    fn get_memo_attachments(&self, memo_id: &str) -> CoreResult<Vec<Attachment>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT a.id, a.memo_id, a.mime_type, a.width, a.height, a.size_bytes, a.sha256,
-                    a.drive_file_id, a.thumb_drive_file_id, a.drive_rel_path,
-                    a.local_path, a.local_thumb_path, a.updated_at, a.server_updated_at, a.deleted_at
-             FROM memo_attachments ma
-             JOIN attachments a ON a.id = ma.attachment_id
-             WHERE ma.memo_id = ?1 AND a.deleted_at IS NULL
-             ORDER BY ma.sort_order ASC",
-        )?;
-        let rows = stmt.query_map([memo_id], row_to_attachment)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    pub(crate) fn get_memo_attachment_paths(&self, memo_id: &str) -> CoreResult<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT local_path, local_thumb_path FROM attachments WHERE memo_id = ?1",
-        )?;
-        let rows = stmt.query_map([memo_id], |r| {
-            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
-        })?;
-        let mut paths = Vec::new();
-        for row in rows {
-            let (p1, p2) = row?;
-            if let Some(p) = p1 {
-                paths.push(p);
-            }
-            if let Some(p) = p2 {
-                paths.push(p);
+                 WHERE mr.target_id IN ({placeholders}) AND m.deleted_at IS NULL AND m.purged_at IS NULL
+                 ORDER BY m.created_at DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                let target_id: String = r.get(0)?;
+                let content: String = r.get(2)?;
+                let deleted_at: Option<String> = r.get(4)?;
+                let purged_at: Option<String> = r.get(5)?;
+                Ok((
+                    target_id,
+                    MemoSummary {
+                        id: r.get(1)?,
+                        content_preview: make_preview(&content, 80),
+                        created_at: r.get(3)?,
+                        is_deleted: deleted_at.is_some(),
+                        is_purged: purged_at.is_some(),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (target_id, summary) = row?;
+                backlinks_map.entry(target_id).or_default().push(summary);
             }
         }
-        Ok(paths)
+
+        // 4. Batch-load all unique target summaries (annotation_of + referenced_ids)
+        let mut summary_ids_set: HashSet<String> = HashSet::new();
+        for m in &memos {
+            if let Some(ref pid) = m.annotation_of {
+                summary_ids_set.insert(pid.clone());
+            }
+            for rid in &m.referenced_ids {
+                summary_ids_set.insert(rid.clone());
+            }
+        }
+        let summary_ids: Vec<String> = summary_ids_set.into_iter().collect();
+        let mut summary_map: HashMap<String, MemoSummary> = HashMap::new();
+        for chunk in summary_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT id, content, created_at, deleted_at, purged_at
+                 FROM memos WHERE id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), row_to_memo_summary)?;
+            for row in rows {
+                let s = row?;
+                summary_map.insert(s.id.clone(), s);
+            }
+        }
+
+        let resolve_summary = |id: &str| -> MemoSummary {
+            match summary_map.get(id) {
+                Some(summary) if !summary.is_deleted && !summary.is_purged => summary.clone(),
+                Some(summary) => MemoSummary {
+                    id: summary.id.clone(),
+                    content_preview: "原卡片已删除".to_string(),
+                    created_at: summary.created_at.clone(),
+                    is_deleted: true,
+                    is_purged: summary.is_purged,
+                },
+                None => MemoSummary {
+                    id: id.to_string(),
+                    content_preview: "原卡片已删除".to_string(),
+                    created_at: String::new(),
+                    is_deleted: true,
+                    is_purged: true,
+                },
+            }
+        };
+
+        let mut details = Vec::with_capacity(memos.len());
+        for memo in memos {
+            let id = memo.id.clone();
+            let attachments = att_map.remove(&id).unwrap_or_default();
+            let annotation_parent = memo.annotation_of.as_deref().map(resolve_summary);
+            let annotations = annotations_map.remove(&id).unwrap_or_default();
+            let references = memo
+                .referenced_ids
+                .iter()
+                .map(|rid| resolve_summary(rid))
+                .collect();
+            let backlinks = backlinks_map.remove(&id).unwrap_or_default();
+            details.push(MemoDetail {
+                memo,
+                attachments,
+                annotation_parent,
+                annotations,
+                references,
+                backlinks,
+            });
+        }
+        Ok(details)
     }
 
     /// Load every active memo with its relations using a fixed number of queries
@@ -1761,6 +2053,133 @@ pub(crate) struct MemoRelations {
     pub tags: Vec<String>,
     pub referenced_ids: Vec<String>,
     pub attachment_ids: Vec<String>,
+}
+
+/// Bulk-load tags, references and ordered attachment IDs for a specific set of memo IDs.
+fn load_memo_relations_for_ids(
+    conn: &Connection,
+    ids: &[String],
+) -> CoreResult<HashMap<String, MemoRelations>> {
+    let mut out: HashMap<String, MemoRelations> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = sql_placeholders(chunk.len());
+        let queries = [
+            format!("SELECT memo_id, tag FROM memo_tags WHERE memo_id IN ({placeholders}) ORDER BY memo_id, tag"),
+            format!("SELECT memo_id, target_id FROM memo_references WHERE memo_id IN ({placeholders}) ORDER BY memo_id, rowid"),
+            format!("SELECT memo_id, attachment_id FROM memo_attachments WHERE memo_id IN ({placeholders}) ORDER BY memo_id, sort_order"),
+        ];
+        for (kind, sql) in queries.iter().enumerate() {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (memo_id, value) = row?;
+                let rel = out.entry(memo_id).or_default();
+                match kind {
+                    0 => rel.tags.push(value),
+                    1 => rel.referenced_ids.push(value),
+                    _ => rel.attachment_ids.push(value),
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn sql_placeholders(n: usize) -> String {
+    let mut s = String::with_capacity(n * 2);
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+fn set_setting_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    value: &Value,
+    now: &str,
+) -> CoreResult<()> {
+    let serialized = serde_json::to_string(value)?;
+    tx.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, serialized, now],
+    )?;
+    enqueue_outbox_tx(
+        tx,
+        "settings",
+        key,
+        "upsert",
+        &json!({ "key": key, "value": value, "updated_at": now }),
+        None,
+        now,
+    )?;
+    Ok(())
+}
+
+fn purge_memo_tx(tx: &rusqlite::Transaction<'_>, id: &str, now: &str) -> CoreResult<Vec<String>> {
+    let local_files: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT local_path, local_thumb_path FROM attachments WHERE memo_id = ?1",
+        )?;
+        let rows = stmt.query_map([id], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut paths = Vec::new();
+        for row in rows {
+            let (p1, p2) = row?;
+            if let Some(p) = p1 {
+                paths.push(p);
+            }
+            if let Some(p) = p2 {
+                paths.push(p);
+            }
+        }
+        paths
+    };
+
+    tx.execute(
+        "UPDATE memos
+         SET content = '',
+             content_hash = '',
+             annotation_of = NULL,
+             is_pinned = 0,
+             is_starred = 0,
+             review_excluded = 0,
+             deleted_at = COALESCE(deleted_at, ?1),
+             purged_at = ?1,
+             updated_at = ?1
+         WHERE id = ?2",
+        params![now, id],
+    )?;
+    tx.execute("DELETE FROM memo_tags WHERE memo_id = ?1", [id])?;
+    tx.execute("DELETE FROM memo_references WHERE memo_id = ?1", [id])?;
+    tx.execute("DELETE FROM memo_attachments WHERE memo_id = ?1", [id])?;
+    tx.execute(
+        "UPDATE attachments
+         SET deleted_at = COALESCE(deleted_at, ?1),
+             local_path = NULL,
+             local_thumb_path = NULL,
+             updated_at = ?1
+         WHERE memo_id = ?2",
+        params![now, id],
+    )?;
+    delete_fts_tx(tx, id)?;
+    enqueue_outbox_tx(
+        tx,
+        "memos",
+        id,
+        "purge",
+        &json!({ "purged_at": now }),
+        None,
+        now,
+    )?;
+    Ok(local_files)
 }
 
 /// Bulk-load tags, references and ordered attachment IDs keyed by memo ID
@@ -1903,16 +2322,20 @@ pub(crate) fn sync_memo_refs_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, r
 }
 
 pub(crate) fn upsert_fts_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str, content: &str) -> CoreResult<()> {
-    tx.execute("DELETE FROM memos_fts WHERE memo_id = ?1", [memo_id])?;
+    delete_fts_tx(tx, memo_id)?;
     tx.execute(
-        "INSERT INTO memos_fts (memo_id, content) VALUES (?1, ?2)",
+        "INSERT INTO memos_fts (rowid, memo_id, content)
+         SELECT rowid, id, ?2 FROM memos WHERE id = ?1",
         params![memo_id, content],
     )?;
     Ok(())
 }
 
 pub(crate) fn delete_fts_tx(tx: &rusqlite::Transaction<'_>, memo_id: &str) -> CoreResult<()> {
-    tx.execute("DELETE FROM memos_fts WHERE memo_id = ?1", [memo_id])?;
+    tx.execute(
+        "DELETE FROM memos_fts WHERE rowid = (SELECT rowid FROM memos WHERE id = ?1)",
+        [memo_id],
+    )?;
     Ok(())
 }
 

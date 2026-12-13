@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use core_rs::time::{now_utc_iso, BUCKET_TIMEZONE};
+use core_rs::time::{
+    normalize_utc_iso, now_utc_iso, validate_safe_id, validate_safe_setting_key, BUCKET_TIMEZONE,
+};
 use core_rs::{
     tag_doc_id, PushItemResult, PushItemStatus, PushMutation, RemoteAttachment, RemoteMemo,
     RemoteSetting, RemoteTag, SyncCursor, WebhookMemoRequest, WebhookMemoResponse,
@@ -17,9 +19,9 @@ use crate::repository::firestore_value::{
     object_to_fs_fields,
 };
 use crate::repository::{
-    build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, BackupSnapshot,
-    CloudAttachment, CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome,
-    MemoPushOutcome, PullPage, SystemState,
+    build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, CloudAttachment,
+    CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome, MemoPushOutcome, PullPage,
+    SystemState,
 };
 
 const FIRESTORE_API_BASE: &str = "https://firestore.googleapis.com/v1";
@@ -60,6 +62,30 @@ const MEMO_PULL_FIELDS: &[&str] = &[
     "deleted_at",
     "purged_at",
     "source",
+];
+
+/// Field mask for reading a full `CloudMemo` document without transferring `embedding`.
+const MEMO_DOC_READ_FIELDS: &[&str] = &[
+    "id",
+    "content",
+    "content_hash",
+    "tags",
+    "referenced_ids",
+    "annotation_of",
+    "attachment_ids",
+    "is_pinned",
+    "is_starred",
+    "review_excluded",
+    "flag_updated_at",
+    "last_reviewed_at",
+    "created_at",
+    "updated_at",
+    "server_updated_at",
+    "deleted_at",
+    "purged_at",
+    "source",
+    "is_active",
+    "embedding_pending",
 ];
 
 const MEMO_WRITE_MASK_FIELDS: &[&str] = &[
@@ -124,17 +150,67 @@ impl FirestoreRepository {
         format!("{}/documents/{}/{}", self.db_path, collection, doc_id)
     }
 
+    fn doc_url(&self, collection: &str, doc_id: &str) -> String {
+        format!(
+            "{}/{}/documents/{}/{}",
+            FIRESTORE_API_BASE,
+            self.db_path,
+            collection,
+            url_encode_component(doc_id)
+        )
+    }
+
+    async fn send_firestore_request<F>(&self, build: F, op_name: &str) -> ServerResult<reqwest::Response>
+    where
+        F: Fn(&Client, &str) -> reqwest::RequestBuilder,
+    {
+        let mut refreshed_on_401 = false;
+        for attempt in 0..3u32 {
+            let token = self.token_provider.get_token().await?;
+            let resp = match build(&self.http, &token).send().await {
+                Ok(r) => r,
+                Err(_e) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(80 * (attempt + 1) as u64)).await;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(ServerError::Upstream(format!(
+                        "Firestore {op_name} failed: {e}"
+                    )));
+                }
+            };
+            if resp.status() == StatusCode::UNAUTHORIZED && !refreshed_on_401 {
+                refreshed_on_401 = true;
+                self.token_provider.invalidate_token().await;
+                continue;
+            }
+            if matches!(
+                resp.status(),
+                StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::GATEWAY_TIMEOUT
+            ) && attempt < 2
+            {
+                tokio::time::sleep(Duration::from_millis(100 * (attempt + 1) as u64)).await;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(ServerError::Upstream(format!(
+            "Firestore {op_name} exhausted retries"
+        )))
+    }
+
     async fn begin_transaction(&self) -> ServerResult<String> {
-        let token = self.token_provider.get_token().await?;
         let url = format!("{}/{}/documents:beginTransaction", FIRESTORE_API_BASE, self.db_path);
+        let body = json!({ "options": { "readWrite": {} } });
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&json!({ "options": { "readWrite": {} } }))
-            .send()
-            .await
-            .map_err(|e| ServerError::Upstream(format!("Firestore beginTransaction failed: {e}")))?;
+            .send_firestore_request(
+                |http, token| http.post(&url).bearer_auth(token).json(&body),
+                "beginTransaction",
+            )
+            .await?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -171,20 +247,39 @@ impl FirestoreRepository {
         doc_id: &str,
         tx: Option<&str>,
     ) -> ServerResult<Option<(String, Map<String, Value>)>> {
-        let token = self.token_provider.get_token().await?;
-        let mut url = format!("{}/{}", FIRESTORE_API_BASE, self.doc_name(collection, doc_id));
+        self.get_document_masked(collection, doc_id, tx, None).await
+    }
+
+    async fn get_document_masked(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        tx: Option<&str>,
+        mask_fields: Option<&[&str]>,
+    ) -> ServerResult<Option<(String, Map<String, Value>)>> {
+        let mut url = self.doc_url(collection, doc_id);
+        let mut sep = '?';
         if let Some(tx_id) = tx {
-            url.push_str("?transaction=");
+            url.push(sep);
+            url.push_str("transaction=");
             url.push_str(&url_encode_component(tx_id));
+            sep = '&';
+        }
+        if let Some(fields) = mask_fields {
+            for f in fields {
+                url.push(sep);
+                url.push_str("mask.fieldPaths=");
+                url.push_str(&url_encode_component(f));
+                sep = '&';
+            }
         }
 
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| ServerError::Upstream(format!("Firestore get_document failed: {e}")))?;
+            .send_firestore_request(
+                |http, token| http.get(&url).bearer_auth(token),
+                "get_document",
+            )
+            .await?;
 
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -204,10 +299,55 @@ impl FirestoreRepository {
         Ok(Some(fs_document_to_json(&doc)?))
     }
 
+    async fn batch_get_documents(
+        &self,
+        collection: &str,
+        ids: &[String],
+        mask_fields: Option<&[&str]>,
+    ) -> ServerResult<Vec<(String, Map<String, Value>)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/{}/documents:batchGet", FIRESTORE_API_BASE, self.db_path);
+        let mut out = Vec::new();
+        for chunk in ids.chunks(100) {
+            let docs: Vec<String> = chunk
+                .iter()
+                .map(|id| self.doc_name(collection, id))
+                .collect();
+            let mut body = json!({ "documents": docs });
+            if let Some(fields) = mask_fields {
+                body["mask"] = json!({ "fieldPaths": fields });
+            }
+            let resp = self
+                .send_firestore_request(
+                    |http, token| http.post(&url).bearer_auth(token).json(&body),
+                    "batchGet",
+                )
+                .await?;
+            if !resp.status().is_success() {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(ServerError::Upstream(format!(
+                    "Firestore batchGet HTTP {status}: {text}"
+                )));
+            }
+            let rows: Vec<Value> = resp
+                .json()
+                .await
+                .map_err(|e| ServerError::Upstream(format!("invalid batchGet response: {e}")))?;
+            for row in rows {
+                if let Some(doc) = row.get("found") {
+                    out.push(fs_document_to_json(doc)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Commit a list of Firestore `Write` objects (optionally inside a read-write transaction)
-    /// and return the normalized Firestore `commitTime`.
+    /// and return the full-precision Firestore `commitTime`.
     async fn commit_writes(&self, writes: Vec<Value>, tx: Option<&str>) -> ServerResult<String> {
-        let token = self.token_provider.get_token().await?;
         let url = format!("{}/{}/documents:commit", FIRESTORE_API_BASE, self.db_path);
         let mut body = json!({ "writes": writes });
         if let Some(tx_id) = tx {
@@ -215,13 +355,11 @@ impl FirestoreRepository {
         }
 
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ServerError::Upstream(format!("Firestore commit failed: {e}")))?;
+            .send_firestore_request(
+                |http, token| http.post(&url).bearer_auth(token).json(&body),
+                "commit",
+            )
+            .await?;
 
         if resp.status() == StatusCode::CONFLICT || resp.status() == StatusCode::PRECONDITION_FAILED
         {
@@ -251,16 +389,14 @@ impl FirestoreRepository {
     }
 
     async fn run_query(&self, structured_query: Value) -> ServerResult<Vec<(String, Map<String, Value>)>> {
-        let token = self.token_provider.get_token().await?;
         let url = format!("{}/{}/documents:runQuery", FIRESTORE_API_BASE, self.db_path);
+        let body = json!({ "structuredQuery": structured_query });
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&json!({ "structuredQuery": structured_query }))
-            .send()
-            .await
-            .map_err(|e| ServerError::Upstream(format!("Firestore runQuery failed: {e}")))?;
+            .send_firestore_request(
+                |http, token| http.post(&url).bearer_auth(token).json(&body),
+                "runQuery",
+            )
+            .await?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -286,7 +422,8 @@ impl FirestoreRepository {
 
     /// Build a Firestore `Write` for a `CloudMemo` with atomic `REQUEST_TIME` on `server_updated_at`.
     pub fn build_memo_write(&self, memo: &CloudMemo, clear_embedding: bool) -> ServerResult<Value> {
-        let mut obj = serde_json::to_value(memo)?
+        let mut obj = serde_json::to_value(memo)
+            .map_err(|e| ServerError::Internal(format!("memo serialization failed: {e}")))?
             .as_object()
             .cloned()
             .ok_or_else(|| ServerError::Internal("memo serialization must be object".into()))?;
@@ -315,20 +452,81 @@ impl FirestoreRepository {
         }))
     }
 
-    fn build_dirty_month_write(&self, month: &str, now_iso: &str) -> Value {
+    /// Mark a month dirty using server-authoritative `REQUEST_TIME` on `dirty_since`
+    /// so clock skew across multiple Cloud Run instances can never lose dirty updates.
+    fn build_dirty_month_write(&self, month: &str) -> Value {
         json!({
             "update": {
                 "name": self.doc_name("drive_months", month),
                 "fields": {
                     "month": { "stringValue": month },
                     "dirty": { "booleanValue": true },
-                    "dirty_since": fs_timestamp(now_iso),
                 }
             },
             "updateMask": {
-                "fieldPaths": ["month", "dirty", "dirty_since"]
-            }
+                "fieldPaths": ["month", "dirty"]
+            },
+            "updateTransforms": [
+                {
+                    "fieldPath": "dirty_since",
+                    "setToServerValue": "REQUEST_TIME"
+                }
+            ]
         })
+    }
+
+    fn build_attachment_write(&self, att: &CloudAttachment) -> ServerResult<Value> {
+        let mut obj = serde_json::to_value(att)
+            .map_err(|e| ServerError::Internal(format!("attachment serialization failed: {e}")))?
+            .as_object()
+            .cloned()
+            .ok_or_else(|| ServerError::Internal("attachment serialization error".into()))?;
+        obj.remove("server_updated_at");
+        let fields = object_to_fs_fields(&obj, ATTACHMENT_TIMESTAMP_FIELDS);
+        Ok(json!({
+            "update": {
+                "name": self.doc_name("attachments", &att.remote.id),
+                "fields": fields,
+            },
+            "updateTransforms": [
+                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
+            ]
+        }))
+    }
+
+    fn build_tag_write(&self, tag: &RemoteTag) -> Value {
+        let doc_id = tag_doc_id(&tag.path);
+        json!({
+            "update": {
+                "name": self.doc_name("tags", &doc_id),
+                "fields": {
+                    "path": { "stringValue": tag.path },
+                    "is_pinned": { "booleanValue": tag.is_pinned },
+                    "updated_at": fs_timestamp(&tag.updated_at),
+                    "deleted_at": fs_opt_timestamp(tag.deleted_at.as_deref()),
+                }
+            },
+            "updateTransforms": [
+                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
+            ]
+        })
+    }
+
+    fn build_setting_write(&self, setting: &RemoteSetting) -> ServerResult<Value> {
+        validate_safe_setting_key(&setting.key)?;
+        Ok(json!({
+            "update": {
+                "name": self.doc_name("settings", &setting.key),
+                "fields": {
+                    "key": { "stringValue": setting.key },
+                    "value": json_to_fs_value(&setting.value),
+                    "updated_at": fs_timestamp(&setting.updated_at),
+                }
+            },
+            "updateTransforms": [
+                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
+            ]
+        }))
     }
 
     fn build_pull_query(
@@ -521,13 +719,26 @@ impl CloudRepository for FirestoreRepository {
         device_name: &str,
         mutation: &PushMutation,
     ) -> ServerResult<MemoPushOutcome> {
+        validate_safe_id(&mutation.entity_id, "memo entity_id")?;
         let tz = BUCKET_TIMEZONE;
 
         // Retry up to 3 times on Firestore transaction contention
         for attempt in 0..3 {
             let tx = self.begin_transaction().await?;
-            let existing = match self.get_document("memos", &mutation.entity_id, Some(&tx)).await {
-                Ok(Some((_id, map))) => Some(map_to_cloud_memo(map)?),
+            let existing = match self
+                .get_document_masked("memos", &mutation.entity_id, Some(&tx), Some(MEMO_DOC_READ_FIELDS))
+                .await
+            {
+                Ok(Some((doc_id, mut map))) => {
+                    map.entry("id".to_string()).or_insert(Value::String(doc_id));
+                    match map_to_cloud_memo(map) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            self.rollback_transaction(&tx).await;
+                            return Err(e);
+                        }
+                    }
+                }
                 Ok(None) => None,
                 Err(e) => {
                     self.rollback_transaction(&tx).await;
@@ -555,7 +766,13 @@ impl CloudRepository for FirestoreRepository {
 
             if let Some(ref updated) = transition.updated_memo {
                 let clear_emb = updated.remote.purged_at.is_some();
-                writes.push(self.build_memo_write(updated, clear_emb)?);
+                match self.build_memo_write(updated, clear_emb) {
+                    Ok(w) => writes.push(w),
+                    Err(e) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(e);
+                    }
+                }
                 if transition.mark_primary_month_dirty {
                     if let Some(ym) = memo_year_month(&updated.remote.created_at, tz) {
                         dirty_months.insert(ym);
@@ -564,32 +781,58 @@ impl CloudRepository for FirestoreRepository {
             }
 
             if let Some(ref copy) = transition.conflict_copy {
-                writes.push(self.build_memo_write(copy, false)?);
+                match self.build_memo_write(copy, false) {
+                    Ok(w) => writes.push(w),
+                    Err(e) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(e);
+                    }
+                }
                 if let Some(ym) = memo_year_month(&copy.remote.created_at, tz) {
                     dirty_months.insert(ym);
                 }
             }
 
-            for att_id in &transition.attachments_to_soft_delete {
-                if let Ok(Some((_id, _))) = self.get_document("attachments", att_id, Some(&tx)).await {
-                    writes.push(json!({
-                        "update": {
-                            "name": self.doc_name("attachments", att_id),
-                            "fields": {
-                                "deleted_at": fs_timestamp(&now_iso),
-                                "updated_at": fs_timestamp(&now_iso),
-                            }
-                        },
-                        "updateMask": { "fieldPaths": ["deleted_at", "updated_at"] },
-                        "updateTransforms": [
-                            { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
-                        ]
-                    }));
+            // Keep transaction writes well under Firestore's 500-write commit limit; overflow
+            // attachment soft-deletes (if any memo ever had >450 attachments) are committed in chunks after.
+            let mut overflow_att_deletes: Vec<String> = Vec::new();
+            for (idx, att_id) in transition.attachments_to_soft_delete.iter().enumerate() {
+                if idx >= 450 {
+                    overflow_att_deletes.push(att_id.clone());
+                    continue;
+                }
+                let att_doc = match self
+                    .get_document_masked("attachments", att_id, Some(&tx), Some(&["memo_id"]))
+                    .await
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(e);
+                    }
+                };
+                if let Some((_id, map)) = att_doc {
+                    let owner = map.get("memo_id").and_then(|v| v.as_str()).unwrap_or("");
+                    if owner == mutation.entity_id {
+                        writes.push(json!({
+                            "update": {
+                                "name": self.doc_name("attachments", att_id),
+                                "fields": {
+                                    "deleted_at": fs_timestamp(&now_iso),
+                                    "updated_at": fs_timestamp(&now_iso),
+                                }
+                            },
+                            "updateMask": { "fieldPaths": ["deleted_at", "updated_at"] },
+                            "updateTransforms": [
+                                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
+                            ]
+                        }));
+                    }
                 }
             }
 
             for ym in dirty_months {
-                writes.push(self.build_dirty_month_write(&ym, &now_iso));
+                writes.push(self.build_dirty_month_write(&ym));
             }
 
             let server_memo = if transition.updated_memo.is_none() {
@@ -616,6 +859,31 @@ impl CloudRepository for FirestoreRepository {
 
             match self.commit_writes(writes, Some(&tx)).await {
                 Ok(commit_time) => {
+                    // Best-effort chunked cleanup for any overflow attachments (>450)
+                    for chunk in overflow_att_deletes.chunks(400) {
+                        let extra: Vec<Value> = chunk
+                            .iter()
+                            .map(|att_id| {
+                                json!({
+                                    "update": {
+                                        "name": self.doc_name("attachments", att_id),
+                                        "fields": {
+                                            "deleted_at": fs_timestamp(&now_iso),
+                                            "updated_at": fs_timestamp(&now_iso),
+                                        }
+                                    },
+                                    "updateMask": { "fieldPaths": ["deleted_at", "updated_at"] },
+                                    "updateTransforms": [
+                                        { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
+                                    ]
+                                })
+                            })
+                            .collect();
+                        if !extra.is_empty() {
+                            let _ = self.commit_writes(extra, None).await;
+                        }
+                    }
+
                     let conflict_copy = transition.conflict_copy.map(|mut c| {
                         c.remote.server_updated_at = commit_time.clone();
                         c.remote
@@ -658,79 +926,101 @@ impl CloudRepository for FirestoreRepository {
             .unwrap_or(&mutation.entity_id)
             .to_string();
         let doc_id = tag_doc_id(&path);
-        let now_iso = now_utc_iso();
-        let incoming_updated = mutation
-            .payload
-            .get("updated_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&now_iso)
-            .to_string();
-
-        let tx = self.begin_transaction().await?;
-        let existing = match self.get_document("tags", &doc_id, Some(&tx)).await {
-            Ok(Some((_id, map))) => Some(map_to_remote_tag(map)?),
-            Ok(None) => None,
-            Err(e) => {
-                self.rollback_transaction(&tx).await;
-                return Err(e);
-            }
+        let incoming_updated = match mutation.payload.get("updated_at").and_then(|v| v.as_str()) {
+            Some(ts) => normalize_utc_iso(ts)?,
+            None => "1970-01-01T00:00:00.000Z".to_string(),
+        };
+        let has_deleted_at_field = mutation.payload.get("deleted_at").is_some();
+        let incoming_deleted_at = match mutation.payload.get("deleted_at").and_then(|v| v.as_str()) {
+            Some(ts) => Some(normalize_utc_iso(ts)?),
+            None => None,
         };
 
-        if let Some(ref ext) = existing {
-            if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
-                self.rollback_transaction(&tx).await;
-                return Ok(EntityPushOutcome {
-                    result: PushItemResult {
-                        local_seq: mutation.local_seq,
-                        entity_type: "tags".into(),
-                        entity_id: path,
-                        status: PushItemStatus::SkippedStale,
-                        server_updated_at: Some(ext.server_updated_at.clone()),
-                        conflict_copy_id: None,
-                    },
-                    server_record: Some(ext.clone()),
-                });
+        for attempt in 0..3 {
+            let tx = self.begin_transaction().await?;
+            let existing = match self.get_document("tags", &doc_id, Some(&tx)).await {
+                Ok(Some((_id, map))) => match map_to_remote_tag(map) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(e);
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(e);
+                }
+            };
+
+            if let Some(ref ext) = existing {
+                if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
+                    self.rollback_transaction(&tx).await;
+                    return Ok(EntityPushOutcome {
+                        result: PushItemResult {
+                            local_seq: mutation.local_seq,
+                            entity_type: "tags".into(),
+                            entity_id: path,
+                            status: PushItemStatus::SkippedStale,
+                            server_updated_at: Some(ext.server_updated_at.clone()),
+                            conflict_copy_id: None,
+                        },
+                        server_record: Some(ext.clone()),
+                    });
+                }
+            }
+
+            let is_pinned = mutation
+                .payload
+                .get("is_pinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| existing.as_ref().map(|t| t.is_pinned).unwrap_or(false));
+            let deleted_at = if has_deleted_at_field {
+                incoming_deleted_at.clone()
+            } else {
+                existing.as_ref().and_then(|t| t.deleted_at.clone())
+            };
+
+            let write = json!({
+                "update": {
+                    "name": self.doc_name("tags", &doc_id),
+                    "fields": {
+                        "path": { "stringValue": path },
+                        "is_pinned": { "booleanValue": is_pinned },
+                        "updated_at": fs_timestamp(&incoming_updated),
+                        "deleted_at": fs_opt_timestamp(deleted_at.as_deref()),
+                    }
+                },
+                "updateTransforms": [
+                    { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
+                ]
+            });
+
+            match self.commit_writes(vec![write], Some(&tx)).await {
+                Ok(commit_time) => {
+                    return Ok(EntityPushOutcome {
+                        result: PushItemResult {
+                            local_seq: mutation.local_seq,
+                            entity_type: "tags".into(),
+                            entity_id: path,
+                            status: PushItemStatus::Applied,
+                            server_updated_at: Some(commit_time),
+                            conflict_copy_id: None,
+                        },
+                        server_record: None,
+                    });
+                }
+                Err(ServerError::Conflict(_)) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
         }
 
-        let is_pinned = mutation
-            .payload
-            .get("is_pinned")
-            .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| existing.as_ref().map(|t| t.is_pinned).unwrap_or(false));
-        let deleted_at = mutation
-            .payload
-            .get("deleted_at")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let write = json!({
-            "update": {
-                "name": self.doc_name("tags", &doc_id),
-                "fields": {
-                    "path": { "stringValue": path },
-                    "is_pinned": { "booleanValue": is_pinned },
-                    "updated_at": fs_timestamp(&incoming_updated),
-                    "deleted_at": fs_opt_timestamp(deleted_at.as_deref()),
-                }
-            },
-            "updateTransforms": [
-                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
-            ]
-        });
-
-        let commit_time = self.commit_writes(vec![write], Some(&tx)).await?;
-        Ok(EntityPushOutcome {
-            result: PushItemResult {
-                local_seq: mutation.local_seq,
-                entity_type: "tags".into(),
-                entity_id: path,
-                status: PushItemStatus::Applied,
-                server_updated_at: Some(commit_time),
-                conflict_copy_id: None,
-            },
-            server_record: None,
-        })
+        Err(ServerError::Conflict(
+            "Firestore tag upsert aborted after retries".into(),
+        ))
     }
 
     async fn upsert_setting(
@@ -743,77 +1033,101 @@ impl CloudRepository for FirestoreRepository {
             .and_then(|v| v.as_str())
             .unwrap_or(&mutation.entity_id)
             .to_string();
+        validate_safe_setting_key(&key)?;
         let value = mutation
             .payload
             .get("value")
             .cloned()
             .unwrap_or(Value::Null);
-        let now_iso = now_utc_iso();
-        let incoming_updated = mutation
-            .payload
-            .get("updated_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&now_iso)
-            .to_string();
-
-        let tx = self.begin_transaction().await?;
-        let existing = match self.get_document("settings", &key, Some(&tx)).await {
-            Ok(Some((_id, map))) => Some(map_to_remote_setting(map)?),
-            Ok(None) => None,
-            Err(e) => {
-                self.rollback_transaction(&tx).await;
-                return Err(e);
-            }
+        let incoming_updated = match mutation.payload.get("updated_at").and_then(|v| v.as_str()) {
+            Some(ts) => normalize_utc_iso(ts)?,
+            None => "1970-01-01T00:00:00.000Z".to_string(),
         };
 
-        if let Some(ref ext) = existing {
-            if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
-                self.rollback_transaction(&tx).await;
-                return Ok(EntityPushOutcome {
-                    result: PushItemResult {
-                        local_seq: mutation.local_seq,
-                        entity_type: "settings".into(),
-                        entity_id: key,
-                        status: PushItemStatus::SkippedStale,
-                        server_updated_at: Some(ext.server_updated_at.clone()),
-                        conflict_copy_id: None,
-                    },
-                    server_record: Some(ext.clone()),
-                });
+        for attempt in 0..3 {
+            let tx = self.begin_transaction().await?;
+            let existing = match self.get_document("settings", &key, Some(&tx)).await {
+                Ok(Some((doc_id, mut map))) => {
+                    map.entry("key".to_string()).or_insert(Value::String(doc_id));
+                    match map_to_remote_setting(map) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            self.rollback_transaction(&tx).await;
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(e);
+                }
+            };
+
+            if let Some(ref ext) = existing {
+                if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
+                    self.rollback_transaction(&tx).await;
+                    return Ok(EntityPushOutcome {
+                        result: PushItemResult {
+                            local_seq: mutation.local_seq,
+                            entity_type: "settings".into(),
+                            entity_id: key,
+                            status: PushItemStatus::SkippedStale,
+                            server_updated_at: Some(ext.server_updated_at.clone()),
+                            conflict_copy_id: None,
+                        },
+                        server_record: Some(ext.clone()),
+                    });
+                }
+            }
+
+            let write = json!({
+                "update": {
+                    "name": self.doc_name("settings", &key),
+                    "fields": {
+                        "key": { "stringValue": key },
+                        "value": json_to_fs_value(&value),
+                        "updated_at": fs_timestamp(&incoming_updated),
+                    }
+                },
+                "updateTransforms": [
+                    { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
+                ]
+            });
+
+            match self.commit_writes(vec![write], Some(&tx)).await {
+                Ok(commit_time) => {
+                    return Ok(EntityPushOutcome {
+                        result: PushItemResult {
+                            local_seq: mutation.local_seq,
+                            entity_type: "settings".into(),
+                            entity_id: key,
+                            status: PushItemStatus::Applied,
+                            server_updated_at: Some(commit_time),
+                            conflict_copy_id: None,
+                        },
+                        server_record: None,
+                    });
+                }
+                Err(ServerError::Conflict(_)) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
         }
 
-        let write = json!({
-            "update": {
-                "name": self.doc_name("settings", &key),
-                "fields": {
-                    "key": { "stringValue": key },
-                    "value": json_to_fs_value(&value),
-                    "updated_at": fs_timestamp(&incoming_updated),
-                }
-            },
-            "updateTransforms": [
-                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
-            ]
-        });
-
-        let commit_time = self.commit_writes(vec![write], Some(&tx)).await?;
-
-        Ok(EntityPushOutcome {
-            result: PushItemResult {
-                local_seq: mutation.local_seq,
-                entity_type: "settings".into(),
-                entity_id: key,
-                status: PushItemStatus::Applied,
-                server_updated_at: Some(commit_time),
-                conflict_copy_id: None,
-            },
-            server_record: None,
-        })
+        Err(ServerError::Conflict(
+            "Firestore setting upsert aborted after retries".into(),
+        ))
     }
 
     async fn get_memo(&self, id: &str) -> ServerResult<Option<CloudMemo>> {
-        match self.get_document("memos", id, None).await? {
+        validate_safe_id(id, "memo id")?;
+        match self
+            .get_document_masked("memos", id, None, Some(MEMO_DOC_READ_FIELDS))
+            .await?
+        {
             Some((doc_id, mut map)) => {
                 map.entry("id".to_string()).or_insert(Value::String(doc_id));
                 Ok(Some(map_to_cloud_memo(map)?))
@@ -940,46 +1254,114 @@ impl CloudRepository for FirestoreRepository {
     }
 
     async fn get_attachment(&self, id: &str) -> ServerResult<Option<CloudAttachment>> {
+        validate_safe_id(id, "attachment id")?;
         match self.get_document("attachments", id, None).await? {
-            Some((_id, map)) => Ok(Some(map_to_cloud_attachment(map)?)),
+            Some((doc_id, mut map)) => {
+                map.entry("id".to_string()).or_insert(Value::String(doc_id));
+                Ok(Some(map_to_cloud_attachment(map)?))
+            }
             None => Ok(None),
         }
     }
 
     async fn save_attachment(
         &self,
-        mut att: CloudAttachment,
+        att: CloudAttachment,
         mark_memo_month_dirty: bool,
     ) -> ServerResult<CloudAttachment> {
-        let mut obj = serde_json::to_value(&att)?
-            .as_object()
-            .cloned()
-            .ok_or_else(|| ServerError::Internal("attachment serialization error".into()))?;
-        obj.remove("server_updated_at");
-        let fields = object_to_fs_fields(&obj, ATTACHMENT_TIMESTAMP_FIELDS);
-        let mut writes = vec![json!({
-            "update": {
-                "name": self.doc_name("attachments", &att.remote.id),
-                "fields": fields,
-            },
-            "updateTransforms": [
-                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
-            ]
-        })];
-
-        if mark_memo_month_dirty && !att.remote.memo_id.is_empty() {
-            if let Some((_id, map)) = self.get_document("memos", &att.remote.memo_id, None).await? {
-                if let Some(created_at) = map.get("created_at").and_then(|v| v.as_str()) {
-                    if let Some(ym) = memo_year_month(created_at, BUCKET_TIMEZONE) {
-                        writes.push(self.build_dirty_month_write(&ym, &now_utc_iso()));
-                    }
-                }
-            }
+        validate_safe_id(&att.remote.id, "attachment id")?;
+        if !att.remote.memo_id.is_empty() {
+            validate_safe_id(&att.remote.memo_id, "attachment memo_id")?;
         }
 
-        let commit_time = self.commit_writes(writes, None).await?;
-        att.remote.server_updated_at = commit_time;
-        Ok(att)
+        // Transactional check when saving a live uploaded attachment: if the parent memo was purged
+        // or removed this attachment while Drive upload was in flight, record it as deleted with
+        // `drive_deleted_at: None` so `/internal/flush` cleans up the newly uploaded Drive files.
+        if mark_memo_month_dirty && att.remote.deleted_at.is_none() && !att.remote.memo_id.is_empty()
+        {
+            for attempt in 0..3 {
+                let mut candidate = att.clone();
+                let tx = self.begin_transaction().await?;
+                let memo_doc = match self
+                    .get_document_masked(
+                        "memos",
+                        &candidate.remote.memo_id,
+                        Some(&tx),
+                        Some(&["created_at", "purged_at", "attachment_ids"]),
+                    )
+                    .await
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(e);
+                    }
+                };
+
+                let mut dirty_month: Option<String> = None;
+                let still_attached = match memo_doc {
+                    Some((_mid, ref map)) => {
+                        let purged = map.get("purged_at").and_then(|v| v.as_str()).is_some();
+                        let listed = map
+                            .get("attachment_ids")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter()
+                                    .any(|v| v.as_str() == Some(candidate.remote.id.as_str()))
+                            });
+                        if !purged && listed {
+                            if let Some(created_at) = map.get("created_at").and_then(|v| v.as_str()) {
+                                dirty_month = memo_year_month(created_at, BUCKET_TIMEZONE);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                };
+
+                if !still_attached {
+                    let now = now_utc_iso();
+                    candidate.remote.deleted_at = Some(now.clone());
+                    candidate.remote.updated_at = now;
+                    candidate.drive_deleted_at = None;
+                }
+
+                let att_write = match self.build_attachment_write(&candidate) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(e);
+                    }
+                };
+                let mut writes = vec![att_write];
+                if let Some(ym) = dirty_month {
+                    writes.push(self.build_dirty_month_write(&ym));
+                }
+
+                match self.commit_writes(writes, Some(&tx)).await {
+                    Ok(commit_time) => {
+                        candidate.remote.server_updated_at = commit_time;
+                        return Ok(candidate);
+                    }
+                    Err(ServerError::Conflict(_)) if attempt < 2 => {
+                        tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(ServerError::Conflict(
+                "Firestore save_attachment aborted after retries".into(),
+            ));
+        }
+
+        let mut candidate = att;
+        let write = self.build_attachment_write(&candidate)?;
+        let commit_time = self.commit_writes(vec![write], None).await?;
+        candidate.remote.server_updated_at = commit_time;
+        Ok(candidate)
     }
 
     async fn create_webhook_memo(
@@ -990,11 +1372,16 @@ impl CloudRepository for FirestoreRepository {
         let tz = BUCKET_TIMEZONE;
 
         if let Some(key) = idempotency_key.filter(|k| !k.trim().is_empty()) {
-            let key_doc_id = core_rs::sha256_hex(key.trim().as_bytes());
+            let key_trimmed = key.trim();
+            let key_doc_id = core_rs::sha256_hex(key_trimmed.as_bytes());
             if let Some((_id, map)) = self.get_document("idempotency_keys", &key_doc_id, None).await?
             {
                 if let Some(memo_id) = map.get("memo_id").and_then(|v| v.as_str()) {
-                    if let Some((_mid, mmap)) = self.get_document("memos", memo_id, None).await? {
+                    if let Some((mid, mut mmap)) = self
+                        .get_document_masked("memos", memo_id, None, Some(MEMO_DOC_READ_FIELDS))
+                        .await?
+                    {
+                        mmap.entry("id".to_string()).or_insert(Value::String(mid));
                         return Ok(WebhookMemoResponse {
                             memo: map_to_remote_memo(mmap)?,
                             idempotent_replay: true,
@@ -1005,53 +1392,101 @@ impl CloudRepository for FirestoreRepository {
 
             let mut memo = build_webhook_memo(req)?;
             let now_iso = now_utc_iso();
-            let tx = self.begin_transaction().await?;
-            // Re-check inside transaction for race-free idempotency
-            if let Some((_id, map)) = self
-                .get_document("idempotency_keys", &key_doc_id, Some(&tx))
-                .await?
-            {
-                self.rollback_transaction(&tx).await;
-                if let Some(memo_id) = map.get("memo_id").and_then(|v| v.as_str()) {
-                    if let Some((_mid, mmap)) = self.get_document("memos", memo_id, None).await? {
-                        return Ok(WebhookMemoResponse {
-                            memo: map_to_remote_memo(mmap)?,
-                            idempotent_replay: true,
-                        });
+            for attempt in 0..3 {
+                let tx = self.begin_transaction().await?;
+                // Re-check inside transaction for race-free idempotency
+                let existing_key = match self
+                    .get_document("idempotency_keys", &key_doc_id, Some(&tx))
+                    .await
+                {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(e);
                     }
-                }
-            }
-
-            let mut writes = vec![
-                self.build_memo_write(&memo, false)?,
-                json!({
-                    "update": {
-                        "name": self.doc_name("idempotency_keys", &key_doc_id),
-                        "fields": {
-                            "key": { "stringValue": key.trim() },
-                            "memo_id": { "stringValue": memo.remote.id },
-                            "created_at": fs_timestamp(&now_iso),
+                };
+                if let Some((_id, map)) = existing_key {
+                    let existing_memo_id = map
+                        .get("memo_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    if let Some(memo_id) = existing_memo_id {
+                        match self
+                            .get_document_masked(
+                                "memos",
+                                &memo_id,
+                                Some(&tx),
+                                Some(MEMO_DOC_READ_FIELDS),
+                            )
+                            .await
+                        {
+                            Ok(Some((mid, mut mmap))) => {
+                                self.rollback_transaction(&tx).await;
+                                mmap.entry("id".to_string()).or_insert(Value::String(mid));
+                                return Ok(WebhookMemoResponse {
+                                    memo: map_to_remote_memo(mmap)?,
+                                    idempotent_replay: true,
+                                });
+                            }
+                            Ok(None) => {
+                                // Referenced memo missing: keep tx open and recreate cleanly below.
+                            }
+                            Err(e) => {
+                                self.rollback_transaction(&tx).await;
+                                return Err(e);
+                            }
                         }
                     }
-                }),
-            ];
-            if let Some(ym) = memo_year_month(&memo.remote.created_at, tz) {
-                writes.push(self.build_dirty_month_write(&ym, &now_iso));
-            }
+                }
 
-            let commit_time = self.commit_writes(writes, Some(&tx)).await?;
-            memo.remote.server_updated_at = commit_time;
-            return Ok(WebhookMemoResponse {
-                memo: memo.remote,
-                idempotent_replay: false,
-            });
+                let memo_write = match self.build_memo_write(&memo, false) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(e);
+                    }
+                };
+                let mut writes = vec![
+                    memo_write,
+                    json!({
+                        "update": {
+                            "name": self.doc_name("idempotency_keys", &key_doc_id),
+                            "fields": {
+                                "key": { "stringValue": key_trimmed },
+                                "memo_id": { "stringValue": memo.remote.id },
+                                "created_at": fs_timestamp(&now_iso),
+                            }
+                        }
+                    }),
+                ];
+                if let Some(ym) = memo_year_month(&memo.remote.created_at, tz) {
+                    writes.push(self.build_dirty_month_write(&ym));
+                }
+
+                match self.commit_writes(writes, Some(&tx)).await {
+                    Ok(commit_time) => {
+                        memo.remote.server_updated_at = commit_time;
+                        return Ok(WebhookMemoResponse {
+                            memo: memo.remote,
+                            idempotent_replay: false,
+                        });
+                    }
+                    Err(ServerError::Conflict(_)) if attempt < 2 => {
+                        tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(ServerError::Conflict(
+                "webhook idempotent creation aborted after retries".into(),
+            ));
         }
 
         let mut memo = build_webhook_memo(req)?;
-        let now_iso = now_utc_iso();
         let mut writes = vec![self.build_memo_write(&memo, false)?];
         if let Some(ym) = memo_year_month(&memo.remote.created_at, tz) {
-            writes.push(self.build_dirty_month_write(&ym, &now_iso));
+            writes.push(self.build_dirty_month_write(&ym));
         }
         let commit_time = self.commit_writes(writes, None).await?;
         memo.remote.server_updated_at = commit_time;
@@ -1102,7 +1537,8 @@ impl CloudRepository for FirestoreRepository {
             .run_query(Self::pending_drive_deletions_query(limit))
             .await?;
         let mut out = Vec::new();
-        for (_doc_id, map) in rows {
+        for (doc_id, mut map) in rows {
+            map.entry("id".to_string()).or_insert(Value::String(doc_id));
             let att = map_to_cloud_attachment(map)?;
             if att.remote.deleted_at.is_some() && att.drive_deleted_at.is_none() {
                 out.push(att);
@@ -1115,6 +1551,7 @@ impl CloudRepository for FirestoreRepository {
     }
 
     async fn mark_attachment_drive_deleted(&self, id: &str, now_iso: &str) -> ServerResult<()> {
+        validate_safe_id(id, "attachment id")?;
         let write = json!({
             "update": {
                 "name": self.doc_name("attachments", id),
@@ -1164,19 +1601,19 @@ impl CloudRepository for FirestoreRepository {
         Ok(out)
     }
 
-    async fn mark_month_dirty(&self, year_month: &str, now_iso: &str) -> ServerResult<()> {
-        let write = self.build_dirty_month_write(year_month, now_iso);
+    async fn mark_month_dirty(&self, year_month: &str, _now_iso: &str) -> ServerResult<()> {
+        let write = self.build_dirty_month_write(year_month);
         self.commit_writes(vec![write], None).await?;
         Ok(())
     }
 
-    async fn mark_all_months_dirty(&self, now_iso: &str) -> ServerResult<usize> {
+    async fn mark_all_months_dirty(&self, _now_iso: &str) -> ServerResult<usize> {
         let months = self.collect_all_memo_months().await?;
         let count = months.len();
         for chunk in months.into_iter().collect::<Vec<_>>().chunks(200) {
             let writes: Vec<Value> = chunk
                 .iter()
-                .map(|m| self.build_dirty_month_write(m, now_iso))
+                .map(|m| self.build_dirty_month_write(m))
                 .collect();
             if !writes.is_empty() {
                 self.commit_writes(writes, None).await?;
@@ -1191,38 +1628,49 @@ impl CloudRepository for FirestoreRepository {
         expected_dirty_since: Option<&str>,
         drive_file_id: &str,
     ) -> ServerResult<()> {
-        let tx = self.begin_transaction().await?;
-        let current = match self.get_document("drive_months", year_month, Some(&tx)).await {
-            Ok(doc) => doc,
-            Err(e) => {
-                self.rollback_transaction(&tx).await;
-                return Err(e);
-            }
-        };
-        let current_dirty_since = current
-            .as_ref()
-            .and_then(|(_, m)| m.get("dirty_since").and_then(|v| v.as_str()));
-
-        // Only clear `dirty` if no newer edit advanced `dirty_since` while we were uploading.
-        let keep_dirty = match (expected_dirty_since, current_dirty_since) {
-            (Some(exp), Some(cur)) => cur > exp,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-
-        let write = json!({
-            "update": {
-                "name": self.doc_name("drive_months", year_month),
-                "fields": {
-                    "month": { "stringValue": year_month },
-                    "drive_file_id": { "stringValue": drive_file_id },
-                    "dirty": { "booleanValue": keep_dirty },
+        for attempt in 0..3 {
+            let tx = self.begin_transaction().await?;
+            let current = match self.get_document("drive_months", year_month, Some(&tx)).await {
+                Ok(doc) => doc,
+                Err(e) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(e);
                 }
-            },
-            "updateMask": { "fieldPaths": ["month", "drive_file_id", "dirty"] }
-        });
-        self.commit_writes(vec![write], Some(&tx)).await?;
-        Ok(())
+            };
+            let current_dirty_since = current
+                .as_ref()
+                .and_then(|(_, m)| m.get("dirty_since").and_then(|v| v.as_str()));
+
+            // Only clear `dirty` if `dirty_since` (server REQUEST_TIME) hasn't changed while uploading.
+            let keep_dirty = match (expected_dirty_since, current_dirty_since) {
+                (Some(exp), Some(cur)) => cur != exp,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+
+            let write = json!({
+                "update": {
+                    "name": self.doc_name("drive_months", year_month),
+                    "fields": {
+                        "month": { "stringValue": year_month },
+                        "drive_file_id": { "stringValue": drive_file_id },
+                        "dirty": { "booleanValue": keep_dirty },
+                    }
+                },
+                "updateMask": { "fieldPaths": ["month", "drive_file_id", "dirty"] }
+            });
+            match self.commit_writes(vec![write], Some(&tx)).await {
+                Ok(_) => return Ok(()),
+                Err(ServerError::Conflict(_)) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ServerError::Conflict(
+            "Firestore clear_month_dirty aborted after retries".into(),
+        ))
     }
 
     async fn list_active_memos_in_range(
@@ -1230,50 +1678,72 @@ impl CloudRepository for FirestoreRepository {
         start_utc: &str,
         end_utc: &str,
     ) -> ServerResult<Vec<RemoteMemo>> {
-        let q = json!({
-            "from": [{ "collectionId": "memos" }],
-            "select": {
-                "fields": MEMO_PULL_FIELDS.iter().map(|f| json!({ "fieldPath": f })).collect::<Vec<_>>()
-            },
-            "where": {
-                "compositeFilter": {
-                    "op": "AND",
-                    "filters": [
-                        {
-                            "fieldFilter": {
-                                "field": { "fieldPath": "is_active" },
-                                "op": "EQUAL",
-                                "value": { "booleanValue": true }
+        let mut out = Vec::new();
+        let mut last_cursor: Option<(String, String)> = None;
+        const PAGE_SIZE: i64 = 500;
+
+        for _ in 0..100 {
+            let mut q = json!({
+                "from": [{ "collectionId": "memos" }],
+                "select": {
+                    "fields": MEMO_PULL_FIELDS.iter().map(|f| json!({ "fieldPath": f })).collect::<Vec<_>>()
+                },
+                "where": {
+                    "compositeFilter": {
+                        "op": "AND",
+                        "filters": [
+                            {
+                                "fieldFilter": {
+                                    "field": { "fieldPath": "is_active" },
+                                    "op": "EQUAL",
+                                    "value": { "booleanValue": true }
+                                }
+                            },
+                            {
+                                "fieldFilter": {
+                                    "field": { "fieldPath": "created_at" },
+                                    "op": "GREATER_THAN_OR_EQUAL",
+                                    "value": fs_timestamp(start_utc)
+                                }
+                            },
+                            {
+                                "fieldFilter": {
+                                    "field": { "fieldPath": "created_at" },
+                                    "op": "LESS_THAN",
+                                    "value": fs_timestamp(end_utc)
+                                }
                             }
-                        },
-                        {
-                            "fieldFilter": {
-                                "field": { "fieldPath": "created_at" },
-                                "op": "GREATER_THAN_OR_EQUAL",
-                                "value": fs_timestamp(start_utc)
-                            }
-                        },
-                        {
-                            "fieldFilter": {
-                                "field": { "fieldPath": "created_at" },
-                                "op": "LESS_THAN",
-                                "value": fs_timestamp(end_utc)
-                            }
-                        }
-                    ]
-                }
-            },
-            "orderBy": [
-                { "field": { "fieldPath": "created_at" }, "direction": "DESCENDING" }
-            ]
-        });
-        let rows = self.run_query(q).await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (doc_id, mut map) in rows {
-            if !map.contains_key("id") {
-                map.insert("id".into(), Value::String(doc_id));
+                        ]
+                    }
+                },
+                "orderBy": [
+                    { "field": { "fieldPath": "created_at" }, "direction": "DESCENDING" },
+                    { "field": { "fieldPath": "__name__" }, "direction": "DESCENDING" }
+                ],
+                "limit": PAGE_SIZE
+            });
+            if let Some((ref last_ts, ref last_id)) = last_cursor {
+                q["startAt"] = json!({
+                    "values": [
+                        fs_timestamp(last_ts),
+                        { "referenceValue": self.doc_name("memos", last_id) }
+                    ],
+                    "before": false
+                });
             }
-            out.push(map_to_remote_memo(map)?);
+            let rows = self.run_query(q).await?;
+            let count = rows.len();
+            for (doc_id, mut map) in rows {
+                if !map.contains_key("id") {
+                    map.insert("id".into(), Value::String(doc_id.clone()));
+                }
+                let memo = map_to_remote_memo(map)?;
+                last_cursor = Some((memo.created_at.clone(), doc_id));
+                out.push(memo);
+            }
+            if (count as i64) < PAGE_SIZE {
+                break;
+            }
         }
         Ok(out)
     }
@@ -1282,11 +1752,18 @@ impl CloudRepository for FirestoreRepository {
         &self,
         ids: &[String],
     ) -> ServerResult<HashMap<String, RemoteAttachment>> {
-        let mut out = HashMap::new();
-        for id in ids {
-            if let Some(att) = self.get_attachment(id).await? {
-                out.insert(id.clone(), att.remote);
-            }
+        let safe_ids: Vec<String> = ids
+            .iter()
+            .filter(|id| core_rs::is_safe_id(id))
+            .cloned()
+            .collect();
+        let docs = self.batch_get_documents("attachments", &safe_ids, None).await?;
+        let mut out = HashMap::with_capacity(docs.len());
+        for (doc_id, mut map) in docs {
+            map.entry("id".to_string())
+                .or_insert_with(|| Value::String(doc_id.clone()));
+            let att = map_to_remote_attachment(map)?;
+            out.insert(doc_id, att);
         }
         Ok(out)
     }
@@ -1295,15 +1772,21 @@ impl CloudRepository for FirestoreRepository {
         &self,
         ids: &[String],
     ) -> ServerResult<HashMap<String, String>> {
-        let mut out = HashMap::new();
-        for id in ids {
-            if let Some((_doc_id, map)) = self.get_document("memos", id, None).await? {
-                let is_deleted = map.get("deleted_at").and_then(|v| v.as_str()).is_some()
-                    || map.get("purged_at").and_then(|v| v.as_str()).is_some();
-                if !is_deleted {
-                    if let Some(content) = map.get("content").and_then(|v| v.as_str()) {
-                        out.insert(id.clone(), content.to_string());
-                    }
+        let safe_ids: Vec<String> = ids
+            .iter()
+            .filter(|id| core_rs::is_safe_id(id))
+            .cloned()
+            .collect();
+        let docs = self
+            .batch_get_documents("memos", &safe_ids, Some(&["content", "deleted_at", "purged_at"]))
+            .await?;
+        let mut out = HashMap::with_capacity(docs.len());
+        for (doc_id, map) in docs {
+            let is_deleted = map.get("deleted_at").and_then(|v| v.as_str()).is_some()
+                || map.get("purged_at").and_then(|v| v.as_str()).is_some();
+            if !is_deleted {
+                if let Some(content) = map.get("content").and_then(|v| v.as_str()) {
+                    out.insert(doc_id, content.to_string());
                 }
             }
         }
@@ -1361,60 +1844,8 @@ impl CloudRepository for FirestoreRepository {
         Ok(())
     }
 
-    async fn export_all_for_backup(&self) -> ServerResult<BackupSnapshot> {
-        let mut memos = Vec::new();
-        let mut cursor = SyncCursor::default();
-        loop {
-            let page = self.pull_memos(&cursor, 500).await?;
-            memos.extend(page.items);
-            if !page.has_more {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-
-        let mut attachments = Vec::new();
-        let mut cursor = SyncCursor::default();
-        loop {
-            let page = self.pull_attachments(&cursor, 500).await?;
-            attachments.extend(page.items);
-            if !page.has_more {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-
-        let mut tags = Vec::new();
-        let mut cursor = SyncCursor::default();
-        loop {
-            let page = self.pull_tags(&cursor, 500).await?;
-            tags.extend(page.items);
-            if !page.has_more {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-
-        let mut settings = Vec::new();
-        let mut cursor = SyncCursor::default();
-        loop {
-            let page = self.pull_settings(&cursor, 500).await?;
-            settings.extend(page.items);
-            if !page.has_more {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-
-        Ok(BackupSnapshot {
-            memos,
-            attachments,
-            tags,
-            settings,
-        })
-    }
-
     async fn restore_memo(&self, memo: RemoteMemo) -> ServerResult<()> {
+        let clear_emb = memo.purged_at.is_some();
         let is_active = memo.deleted_at.is_none() && memo.purged_at.is_none();
         let embedding_pending = is_active && !memo.content.trim().is_empty();
         let cloud = CloudMemo {
@@ -1422,55 +1853,73 @@ impl CloudRepository for FirestoreRepository {
             is_active,
             embedding_pending,
         };
-        let write = self.build_memo_write(&cloud, false)?;
+        let write = self.build_memo_write(&cloud, clear_emb)?;
         self.commit_writes(vec![write], None).await?;
         Ok(())
     }
 
     async fn restore_attachment(&self, att: RemoteAttachment) -> ServerResult<()> {
+        let drive_deleted_at = att.deleted_at.clone();
         let cloud = CloudAttachment {
             remote: att,
-            drive_deleted_at: None,
+            drive_deleted_at,
         };
-        let _ = self.save_attachment(cloud, false).await?;
+        let write = self.build_attachment_write(&cloud)?;
+        self.commit_writes(vec![write], None).await?;
         Ok(())
     }
 
     async fn restore_tag(&self, tag: RemoteTag) -> ServerResult<()> {
-        let doc_id = tag_doc_id(&tag.path);
-        let write = json!({
-            "update": {
-                "name": self.doc_name("tags", &doc_id),
-                "fields": {
-                    "path": { "stringValue": tag.path },
-                    "is_pinned": { "booleanValue": tag.is_pinned },
-                    "updated_at": fs_timestamp(&tag.updated_at),
-                    "deleted_at": fs_opt_timestamp(tag.deleted_at.as_deref()),
-                }
-            },
-            "updateTransforms": [
-                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
-            ]
-        });
+        let write = self.build_tag_write(&tag);
         self.commit_writes(vec![write], None).await?;
         Ok(())
     }
 
     async fn restore_setting(&self, setting: RemoteSetting) -> ServerResult<()> {
-        let write = json!({
-            "update": {
-                "name": self.doc_name("settings", &setting.key),
-                "fields": {
-                    "key": { "stringValue": setting.key },
-                    "value": json_to_fs_value(&setting.value),
-                    "updated_at": fs_timestamp(&setting.updated_at),
-                }
-            },
-            "updateTransforms": [
-                { "fieldPath": "server_updated_at", "setToServerValue": "REQUEST_TIME" }
-            ]
-        });
+        let write = self.build_setting_write(&setting)?;
         self.commit_writes(vec![write], None).await?;
+        Ok(())
+    }
+
+    async fn restore_batch(
+        &self,
+        memos: Vec<RemoteMemo>,
+        attachments: Vec<RemoteAttachment>,
+        tags: Vec<RemoteTag>,
+        settings: Vec<RemoteSetting>,
+    ) -> ServerResult<()> {
+        let mut writes =
+            Vec::with_capacity(memos.len() + attachments.len() + tags.len() + settings.len());
+        for s in settings {
+            writes.push(self.build_setting_write(&s)?);
+        }
+        for t in tags {
+            writes.push(self.build_tag_write(&t));
+        }
+        for a in attachments {
+            let drive_deleted_at = a.deleted_at.clone();
+            let cloud = CloudAttachment {
+                remote: a,
+                drive_deleted_at,
+            };
+            writes.push(self.build_attachment_write(&cloud)?);
+        }
+        for m in memos {
+            let clear_emb = m.purged_at.is_some();
+            let is_active = m.deleted_at.is_none() && m.purged_at.is_none();
+            let embedding_pending = is_active && !m.content.trim().is_empty();
+            let cloud = CloudMemo {
+                remote: m,
+                is_active,
+                embedding_pending,
+            };
+            writes.push(self.build_memo_write(&cloud, clear_emb)?);
+        }
+        for chunk in writes.chunks(400) {
+            if !chunk.is_empty() {
+                self.commit_writes(chunk.to_vec(), None).await?;
+            }
+        }
         Ok(())
     }
 

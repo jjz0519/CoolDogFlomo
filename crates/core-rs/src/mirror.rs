@@ -5,7 +5,7 @@ use chrono_tz::Tz;
 use crate::models::make_preview;
 use crate::parser::parse_content;
 use crate::sync::{RemoteAttachment, RemoteMemo};
-use crate::time::format_local_datetime;
+use crate::time::{compare_utc_iso, format_local_datetime};
 
 /// Render a single monthly read-only Markdown mirror (`CoolDogFlomo/Memos/YYYY/YYYY-MM.md`).
 ///
@@ -28,8 +28,7 @@ pub fn render_monthly_markdown(
         .filter(|m| m.deleted_at.is_none() && m.purged_at.is_none())
         .collect();
     sorted.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
+        compare_utc_iso(&b.created_at, &a.created_at)
             .then_with(|| b.id.cmp(&a.id))
     });
 
@@ -51,17 +50,18 @@ pub fn render_monthly_markdown(
         out.push_str(&format!("## {local_ts} <!-- id:{} -->\n", memo.id));
 
         if let Some(ref parent_id) = memo.annotation_of {
+            let safe_pid = sanitize_html_comment(parent_id);
             if let Some(preview) = ref_previews.get(parent_id) {
-                let clean = sanitize_html_comment(preview);
+                let clean = sanitize_html_comment(&make_preview(preview, 60));
                 out.push_str(&format!(
-                    "<!-- annotation_of:{parent_id} ({clean}) -->\n"
+                    "<!-- annotation_of:{safe_pid} ({clean}) -->\n"
                 ));
             } else {
-                out.push_str(&format!("<!-- annotation_of:{parent_id} -->\n"));
+                out.push_str(&format!("<!-- annotation_of:{safe_pid} -->\n"));
             }
         }
 
-        let trimmed = memo.content.trim_end_matches('\n');
+        let trimmed = memo.content.trim_end_matches(['\r', '\n']);
         if !trimmed.is_empty() {
             out.push_str(trimmed);
             out.push('\n');
@@ -90,8 +90,9 @@ pub fn render_monthly_markdown(
         for att_id in &memo.attachment_ids {
             if let Some(att) = attachments.get(att_id) {
                 if att.deleted_at.is_none() && !att.drive_rel_path.is_empty() {
-                    let rel = att.drive_rel_path.trim_start_matches('/');
-                    att_lines.push(format!("![img](../../{rel})"));
+                    if let Some(safe_rel) = sanitize_drive_rel_path(&att.drive_rel_path) {
+                        att_lines.push(format!("![img](../../{safe_rel})"));
+                    }
                 }
             }
         }
@@ -111,4 +112,23 @@ pub fn render_monthly_markdown(
 
 fn sanitize_html_comment(s: &str) -> String {
     s.replace("--", "—").replace('\n', " ").replace('\r', "")
+}
+
+fn sanitize_drive_rel_path(rel: &str) -> Option<String> {
+    let trimmed = rel.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        let encoded = seg
+            .replace(' ', "%20")
+            .replace('(', "%28")
+            .replace(')', "%29");
+        parts.push(encoded);
+    }
+    Some(parts.join("/"))
 }

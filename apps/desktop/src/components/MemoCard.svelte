@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
+  import { confirm } from "@tauri-apps/plugin-dialog";
   import {
     MoreHorizontal,
     Pin,
@@ -23,7 +25,7 @@
     type Attachment,
     type MemoDetail,
   } from "../lib/api";
-  import { renderMemoCardHtml } from "../lib/markdown";
+  import { isSafeUrl, renderMemoCardHtml } from "../lib/markdown";
   import MemoEditor from "./MemoEditor.svelte";
 
   interface Props {
@@ -36,6 +38,7 @@
     onJumpMemo: (id: string) => void;
     onOpenLightbox: (attachments: Attachment[], index: number) => void;
     onChanged: () => Promise<void> | void;
+    onMemoUpdated?: (updated: MemoDetail) => Promise<void> | void;
     onToast: (msg: string) => void;
   }
 
@@ -49,6 +52,7 @@
     onJumpMemo,
     onOpenLightbox,
     onChanged,
+    onMemoUpdated,
     onToast,
   }: Props = $props();
 
@@ -57,7 +61,12 @@
   let annotating = $state(false);
   let connectionsOpen = $state(false);
   let copied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let thumbFallbacks = $state<Record<string, string>>({});
+
+  onDestroy(() => {
+    if (copiedTimer) clearTimeout(copiedTimer);
+  });
 
   const SOURCE_LABELS: Record<string, string> = {
     ai: "AI",
@@ -98,19 +107,46 @@
     if (refBtn?.dataset.memoRef && !refBtn.classList.contains("deleted")) {
       e.preventDefault();
       onJumpMemo(refBtn.dataset.memoRef);
+      return;
+    }
+    const anchor = target.closest<HTMLAnchorElement>("a[href]");
+    if (anchor) {
+      e.preventDefault();
+      const href = anchor.getAttribute("href") ?? "";
+      if (href && href !== "#" && isSafeUrl(href)) {
+        void api.openExternalUrl(href).catch((err) => {
+          onToast(`无法打开链接：${String(err)}`);
+        });
+      }
+    }
+  }
+
+  async function notifyUpdated(updated: MemoDetail) {
+    if (onMemoUpdated) {
+      await onMemoUpdated(updated);
+    } else {
+      await onChanged();
     }
   }
 
   async function handleTogglePin() {
     menuOpen = false;
-    await api.togglePin(memo.id);
-    await onChanged();
+    try {
+      const updated = await api.togglePin(memo.id);
+      await notifyUpdated(updated);
+    } catch (e) {
+      onToast(`操作失败：${String(e)}`);
+    }
   }
 
   async function handleToggleStar() {
     menuOpen = false;
-    await api.toggleStar(memo.id);
-    await onChanged();
+    try {
+      const updated = await api.toggleStar(memo.id);
+      await notifyUpdated(updated);
+    } catch (e) {
+      onToast(`操作失败：${String(e)}`);
+    }
   }
 
   async function handleCopy() {
@@ -119,7 +155,8 @@
       await navigator.clipboard.writeText(memo.content);
       copied = true;
       onToast("已复制纯文本");
-      setTimeout(() => (copied = false), 1500);
+      if (copiedTimer) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => (copied = false), 1500);
     } catch {
       onToast("复制失败");
     }
@@ -131,29 +168,46 @@
       await navigator.clipboard.writeText(`@memo:${memo.id}`);
       onToast("已复制卡片引用语法");
     } catch {
-      // ignore
+      onToast("复制失败");
     }
   }
 
   async function handleSoftDelete() {
     menuOpen = false;
-    await api.softDeleteMemo(memo.id);
-    onToast("已移入回收站");
-    await onChanged();
+    try {
+      await api.softDeleteMemo(memo.id);
+      onToast("已移入回收站");
+      await onChanged();
+    } catch (e) {
+      onToast(`删除失败：${String(e)}`);
+    }
   }
 
   async function handleRestore() {
     menuOpen = false;
-    await api.restoreMemo(memo.id);
-    onToast("已从回收站恢复");
-    await onChanged();
+    try {
+      await api.restoreMemo(memo.id);
+      onToast("已从回收站恢复");
+      await onChanged();
+    } catch (e) {
+      onToast(`恢复失败：${String(e)}`);
+    }
   }
 
   async function handlePurge() {
     menuOpen = false;
-    await api.purgeMemo(memo.id);
-    onToast("已彻底删除卡片");
-    await onChanged();
+    const confirmed = await confirm("确定要彻底删除这张卡片吗？删除后将无法恢复。", {
+      title: "彻底删除卡片",
+      kind: "warning",
+    });
+    if (!confirmed) return;
+    try {
+      await api.purgeMemo(memo.id);
+      onToast("已彻底删除卡片");
+      await onChanged();
+    } catch (e) {
+      onToast(`彻底删除失败：${String(e)}`);
+    }
   }
 
   async function handleSaveEdit(payload: {
@@ -161,14 +215,14 @@
     addedAttachmentIds: string[];
     removedAttachmentIds: string[];
   }) {
-    await api.updateMemo(memo.id, {
+    const updated = await api.updateMemo(memo.id, {
       content: payload.content,
       add_attachment_ids: payload.addedAttachmentIds,
       remove_attachment_ids: payload.removedAttachmentIds,
     });
     editing = false;
     onToast("已保存修改");
-    await onChanged();
+    await notifyUpdated(updated);
   }
 
   async function handleCreateAnnotation(payload: {
@@ -185,6 +239,13 @@
     connectionsOpen = true;
     onToast("已添加批注");
     await onChanged();
+  }
+
+  function attachmentAspectRatio(att: Attachment): number {
+    if (att.width > 0 && att.height > 0) {
+      return Math.max(0.6, Math.min(1.8, att.width / att.height));
+    }
+    return 1;
   }
 
   async function handleThumbError(att: Attachment) {
@@ -209,6 +270,7 @@
       {timezone}
       onSubmit={handleSaveEdit}
       onCancel={() => (editing = false)}
+      {onToast}
     />
   {:else}
     <!-- Header -->
@@ -235,6 +297,7 @@
             class="icon-btn"
             class:starred={memo.is_starred}
             title={memo.is_starred ? "取消星标" : "星标收藏"}
+            aria-label={memo.is_starred ? "取消星标" : "星标收藏"}
             onclick={handleToggleStar}
           >
             <Star size={14} fill={memo.is_starred ? "currentColor" : "none"} />
@@ -244,6 +307,7 @@
             type="button"
             class="icon-btn"
             title="写批注"
+            aria-label="写批注"
             onclick={() => (annotating = !annotating)}
           >
             <MessageSquarePlus size={14} />
@@ -254,6 +318,7 @@
               type="button"
               class="icon-btn"
               title="更多操作"
+              aria-label="更多操作"
               onclick={() => (menuOpen = !menuOpen)}
             >
               <MoreHorizontal size={15} />
@@ -343,7 +408,7 @@
           <button
             type="button"
             class="card-thumb-btn"
-            style="aspect-ratio: {Math.max(0.6, Math.min(1.8, att.width / Math.max(1, att.height)))}"
+            style="aspect-ratio: {attachmentAspectRatio(att)}"
             onclick={() => onOpenLightbox(memo.attachments, idx)}
           >
             <img
@@ -441,6 +506,7 @@
           {timezone}
           onSubmit={handleCreateAnnotation}
           onCancel={() => (annotating = false)}
+          {onToast}
         />
       </div>
     {/if}

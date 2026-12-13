@@ -2,7 +2,10 @@ mod credentials;
 mod desktop_prefs;
 mod sync_manager;
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -10,9 +13,11 @@ use std::sync::{
 
 use base64::Engine;
 use core_rs::{
-    Attachment, CalendarStatsBundle, CoolDogStore, CreateMemoInput,
-    DailyReviewResult, HeatmapDay, ListMemosQuery, MemoDetail, MonthStats, OverviewStats,
-    ReviewRule, SyncClient, SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput,
+    process_and_save_image, sanitize_image_mime, validate_safe_id, validate_server_url, Attachment,
+    CalendarStatsBundle, CoolDogStore, CreateMemoInput, DailyReviewResult, HeatmapDay,
+    ListMemosQuery, MemoDetail, MonthStats, OverviewStats, ReviewRule, SyncClient,
+    SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput, BUCKET_TIMEZONE,
+    MAX_INPUT_IMAGE_BYTES,
 };
 use desktop_prefs::{
     default_device_name, is_auto_launch_enabled, is_launched_from_autostart, set_auto_launch,
@@ -21,11 +26,13 @@ use desktop_prefs::{
 use serde::Serialize;
 use sync_manager::{SyncManager, SyncRuntimeConfig, SyncStatusSnapshot};
 use tauri::{
-    http::Response,
+    http::{Method, Response},
+    ipc::{InvokeBody, Request as IpcRequest},
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
+    AppHandle, Manager, RunEvent, State, WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
 
 const TRAY_ID: &str = "cooldog-main-tray";
 
@@ -33,8 +40,12 @@ struct AppState {
     store: Arc<Mutex<CoolDogStore>>,
     sync: Arc<SyncManager>,
     data_dir: PathBuf,
+    attachments_dir: PathBuf,
+    prefs_lock: Mutex<()>,
     minimize_to_tray: AtomicBool,
     is_quitting: AtomicBool,
+    /// Keeps an exclusive OS-level instance lock file open for the lifetime of the process.
+    _instance_lock: Option<File>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,7 +95,8 @@ fn sync_tray_icon(app: &AppHandle, enabled: bool) -> Result<(), String> {
             "tray_show" => show_main_window(app),
             "tray_quit" => {
                 if let Some(state) = app.try_state::<AppState>() {
-                    state.is_quitting.store(true, Ordering::SeqCst);
+                    state.is_quitting.store(true, Ordering::Release);
+                    state.sync.shutdown();
                 }
                 app.exit(0);
             }
@@ -130,114 +142,362 @@ fn lock_store<'a>(
         .map_err(|_| "store lock poisoned".to_string())
 }
 
-#[tauri::command(async)]
-fn create_memo(state: State<'_, AppState>, input: CreateMemoInput) -> Result<MemoDetail, String> {
-    let res = lock_store(&state)?.create_memo(input).map_err(map_err)?;
+fn lock_prefs<'a>(
+    state: &'a State<'a, AppState>,
+) -> Result<std::sync::MutexGuard<'a, ()>, String> {
+    state
+        .prefs_lock
+        .lock()
+        .map_err(|_| "prefs lock poisoned".to_string())
+}
+
+/// Acquire an OS-enforced single-instance lock file in `data_dir` on Windows so autostart +
+/// manual relaunch cannot open two processes against the same SQLite database simultaneously.
+fn acquire_instance_lock(data_dir: &Path) -> Result<Option<File>, String> {
+    let _ = std::fs::create_dir_all(data_dir);
+    let lock_path = data_dir.join(".cooldog.lock");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(f) => Ok(Some(f)),
+            Err(e) => Err(format!("CoolDogFlomo 已在运行中（无法获取实例锁: {e}）")),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = lock_path;
+        Ok(None)
+    }
+}
+
+fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取文件信息: {e}"))?;
+    if !meta.is_file() {
+        return Err("仅支持选择普通图片文件".to_string());
+    }
+    if meta.len() as usize > MAX_INPUT_IMAGE_BYTES {
+        return Err(format!(
+            "图片体积超过上限（最大 {} MiB）",
+            MAX_INPUT_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let file = File::open(path).map_err(|e| format!("打开图片失败: {e}"))?;
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_INPUT_IMAGE_BYTES as u64) as usize);
+    file.take((MAX_INPUT_IMAGE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取图片失败: {e}"))?;
+    if buf.len() > MAX_INPUT_IMAGE_BYTES {
+        return Err(format!(
+            "图片体积超过上限（最大 {} MiB）",
+            MAX_INPUT_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
+}
+
+#[tauri::command]
+async fn create_memo(state: State<'_, AppState>, input: CreateMemoInput) -> Result<MemoDetail, String> {
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .create_memo(input)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn update_memo(
+#[tauri::command]
+async fn update_memo(
     state: State<'_, AppState>,
     id: String,
     input: UpdateMemoInput,
 ) -> Result<MemoDetail, String> {
-    let res = lock_store(&state)?.update_memo(&id, input).map_err(map_err)?;
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .update_memo(&id, input)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn get_memo(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    lock_store(&state)?.get_memo(&id).map_err(map_err)
+#[tauri::command]
+async fn get_memo(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_memo(&id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn list_memos(state: State<'_, AppState>, query: ListMemosQuery) -> Result<Vec<MemoDetail>, String> {
-    lock_store(&state)?.list_memos(&query).map_err(map_err)
+#[tauri::command]
+async fn list_memos(state: State<'_, AppState>, query: ListMemosQuery) -> Result<Vec<MemoDetail>, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .list_memos(&query)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn toggle_pin(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    let res = lock_store(&state)?.toggle_pin(&id).map_err(map_err)?;
+#[tauri::command]
+async fn toggle_pin(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .toggle_pin(&id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn toggle_star(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    let res = lock_store(&state)?.toggle_star(&id).map_err(map_err)?;
+#[tauri::command]
+async fn toggle_star(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .toggle_star(&id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn set_review_excluded(
+#[tauri::command]
+async fn set_review_excluded(
     state: State<'_, AppState>,
     id: String,
     excluded: bool,
 ) -> Result<MemoDetail, String> {
-    let res = lock_store(&state)?
-        .set_review_excluded(&id, excluded)
-        .map_err(map_err)?;
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .set_review_excluded(&id, excluded)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn mark_reviewed(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    let res = lock_store(&state)?.mark_reviewed(&id).map_err(map_err)?;
+#[tauri::command]
+async fn mark_reviewed(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .mark_reviewed(&id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn soft_delete_memo(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_store(&state)?.soft_delete_memo(&id).map_err(map_err)?;
+#[tauri::command]
+async fn soft_delete_memo(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .soft_delete_memo(&id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(())
 }
 
-#[tauri::command(async)]
-fn restore_memo(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
-    let res = lock_store(&state)?.restore_memo(&id).map_err(map_err)?;
+#[tauri::command]
+async fn restore_memo(state: State<'_, AppState>, id: String) -> Result<MemoDetail, String> {
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .restore_memo(&id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn purge_memo(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_store(&state)?.purge_memo(&id).map_err(map_err)?;
+#[tauri::command]
+async fn purge_memo(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .purge_memo(&id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(())
 }
 
-#[tauri::command(async)]
-fn empty_trash(state: State<'_, AppState>) -> Result<u32, String> {
-    let count = lock_store(&state)?.empty_trash().map_err(map_err)?;
+#[tauri::command]
+async fn empty_trash(state: State<'_, AppState>) -> Result<u32, String> {
+    let store = Arc::clone(&state.store);
+    let count = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .empty_trash()
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     if count > 0 {
         state.sync.notify_local_write();
     }
     Ok(count)
 }
 
-#[tauri::command(async)]
-fn stage_attachment_bytes(state: State<'_, AppState>, bytes: Vec<u8>) -> Result<Attachment, String> {
-    lock_store(&state)?.stage_attachment(&bytes).map_err(map_err)
+/// Stage an image from raw binary IPC payload (or legacy JSON `{ bytes }`), decoding/resizing
+/// outside the SQLite mutex to keep the DB responsive.
+#[tauri::command]
+async fn stage_attachment_bytes(
+    state: State<'_, AppState>,
+    request: IpcRequest<'_>,
+) -> Result<Attachment, String> {
+    let bytes: Vec<u8> = match request.body() {
+        InvokeBody::Raw(raw) => raw.clone(),
+        InvokeBody::Json(val) => {
+            #[derive(serde::Deserialize)]
+            struct BytesPayload {
+                bytes: Vec<u8>,
+            }
+            let parsed: BytesPayload = serde_json::from_value(val.clone())
+                .map_err(|e| format!("无效的图片字节参数: {e}"))?;
+            parsed.bytes
+        }
+    };
+    if bytes.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if bytes.len() > MAX_INPUT_IMAGE_BYTES {
+        return Err(format!(
+            "图片体积超过上限（最大 {} MiB）",
+            MAX_INPUT_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let attachments_dir = state.attachments_dir.clone();
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        // CPU-heavy decode/resize/encode runs strictly outside the SQLite mutex!
+        let processed =
+            process_and_save_image(&attachments_dir, &bytes, BUCKET_TIMEZONE).map_err(map_err)?;
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .record_staged_attachment(processed)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn stage_attachment_file(state: State<'_, AppState>, path: String) -> Result<Attachment, String> {
-    let bytes = std::fs::read(&path).map_err(map_err)?;
-    lock_store(&state)?.stage_attachment(&bytes).map_err(map_err)
+/// Open the native OS image file picker directly in Rust so the webview never supplies
+/// arbitrary filesystem paths, then decode/resize off the DB lock and stage selected images.
+#[tauri::command]
+async fn pick_and_stage_attachments(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<Attachment>, String> {
+    let attachments_dir = state.attachments_dir.clone();
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("选择图片")
+            .add_filter("图片", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+            .blocking_pick_files()
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut staged = Vec::with_capacity(picked.len());
+        for file_path in picked {
+            let Some(path) = file_path.as_path() else {
+                continue;
+            };
+            let bytes = read_bounded_regular_file(path)?;
+            let processed = process_and_save_image(&attachments_dir, &bytes, BUCKET_TIMEZONE)
+                .map_err(map_err)?;
+            let att = store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?
+                .record_staged_attachment(processed)
+                .map_err(map_err)?;
+            staged.push(att);
+        }
+        Ok(staged)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn cancel_staged_attachment(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_store(&state)?
-        .cancel_staged_attachment(&id)
-        .map_err(map_err)
+#[tauri::command]
+async fn cancel_staged_attachment(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .cancel_staged_attachment(&id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -246,139 +506,283 @@ async fn get_attachment_data_url(
     id: String,
     thumb: bool,
 ) -> Result<String, String> {
-    let sync = Arc::clone(&state.sync);
-    let (mime, bytes) = tauri::async_runtime::spawn_blocking(move || {
-        sync.get_or_fetch_attachment_bytes(&id, thumb)
+    validate_safe_id(&id, "attachment_id").map_err(map_err)?;
+    let (mime, bytes, _is_fallback) = state.sync.get_or_fetch_attachment_bytes(&id, thumb).await?;
+    let safe_mime = sanitize_image_mime(&mime);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{safe_mime};base64,{b64}"))
+}
+
+/// Safely open an external http/https/mailto URL in the user's default browser without shell parsing.
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("无效的外部链接".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:"))
+    {
+        return Err("仅允许打开 http / https / mailto 外部链接".to_string());
+    }
+    let owned = trimmed.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        let status = Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &owned])
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let status = Command::new("open").arg(&owned).spawn();
+        #[cfg(target_os = "linux")]
+        let status = Command::new("xdg-open").arg(&owned).spawn();
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let status: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported platform",
+        ));
+
+        status.map(|_| ()).map_err(|e| format!("无法打开外部链接: {e}"))
     })
     .await
-    .map_err(map_err)??;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(format!("data:{mime};base64,{b64}"))
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn get_tag_tree(state: State<'_, AppState>) -> Result<Vec<TagTreeNode>, String> {
-    lock_store(&state)?.get_tag_tree().map_err(map_err)
+#[tauri::command]
+async fn get_tag_tree(state: State<'_, AppState>) -> Result<Vec<TagTreeNode>, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_tag_tree()
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn suggest_tags(
+#[tauri::command]
+async fn suggest_tags(
     state: State<'_, AppState>,
     prefix: String,
     limit: Option<usize>,
 ) -> Result<Vec<String>, String> {
-    lock_store(&state)?
-        .suggest_tags(&prefix, limit.unwrap_or(15))
-        .map_err(map_err)
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .suggest_tags(&prefix, limit.unwrap_or(15))
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn toggle_tag_pin(state: State<'_, AppState>, path: String) -> Result<bool, String> {
-    let res = lock_store(&state)?.toggle_tag_pin(&path).map_err(map_err)?;
+#[tauri::command]
+async fn toggle_tag_pin(state: State<'_, AppState>, path: String) -> Result<bool, String> {
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .toggle_tag_pin(&path)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn rename_tag(
+#[tauri::command]
+async fn rename_tag(
     state: State<'_, AppState>,
     old_path: String,
     new_path: String,
 ) -> Result<u32, String> {
-    let res = lock_store(&state)?
-        .rename_tag(&old_path, &new_path)
-        .map_err(map_err)?;
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .rename_tag(&old_path, &new_path)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn clean_empty_tags(state: State<'_, AppState>) -> Result<u32, String> {
-    let res = lock_store(&state)?.clean_empty_tags().map_err(map_err)?;
+#[tauri::command]
+async fn clean_empty_tags(state: State<'_, AppState>) -> Result<u32, String> {
+    let store = Arc::clone(&state.store);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .clean_empty_tags()
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     if res > 0 {
         state.sync.notify_local_write();
     }
     Ok(res)
 }
 
-#[tauri::command(async)]
-fn get_overview_stats(state: State<'_, AppState>) -> Result<OverviewStats, String> {
-    lock_store(&state)?.get_overview_stats().map_err(map_err)
+#[tauri::command]
+async fn get_overview_stats(state: State<'_, AppState>) -> Result<OverviewStats, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_overview_stats()
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn get_heatmap(state: State<'_, AppState>, days: Option<u32>) -> Result<Vec<HeatmapDay>, String> {
-    lock_store(&state)?
-        .get_heatmap(days.unwrap_or(91))
-        .map_err(map_err)
+#[tauri::command]
+async fn get_heatmap(state: State<'_, AppState>, days: Option<u32>) -> Result<Vec<HeatmapDay>, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_heatmap(days.unwrap_or(91))
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn get_current_month_heatmap(state: State<'_, AppState>) -> Result<MonthStats, String> {
-    lock_store(&state)?
-        .get_current_month_heatmap()
-        .map_err(map_err)
+#[tauri::command]
+async fn get_current_month_heatmap(state: State<'_, AppState>) -> Result<MonthStats, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_current_month_heatmap()
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn get_calendar_stats(state: State<'_, AppState>) -> Result<CalendarStatsBundle, String> {
-    lock_store(&state)?.get_calendar_stats().map_err(map_err)
+#[tauri::command]
+async fn get_calendar_stats(state: State<'_, AppState>) -> Result<CalendarStatsBundle, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_calendar_stats()
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn get_daily_review(state: State<'_, AppState>) -> Result<DailyReviewResult, String> {
-    lock_store(&state)?.get_daily_review().map_err(map_err)
+#[tauri::command]
+async fn get_daily_review(state: State<'_, AppState>) -> Result<DailyReviewResult, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_daily_review()
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn random_walk_next(
+#[tauri::command]
+async fn random_walk_next(
     state: State<'_, AppState>,
     visited_ids: Vec<String>,
     current_id: Option<String>,
 ) -> Result<Option<MemoDetail>, String> {
-    lock_store(&state)?
-        .random_walk_next(&visited_ids, current_id.as_deref())
-        .map_err(map_err)
-}
-
-#[tauri::command(async)]
-fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, String> {
-    let store = lock_store(&state)?;
-    let review_rule = store.get_review_rule().map_err(map_err)?;
-    let auto_launch = is_auto_launch_enabled().unwrap_or(false);
-    let minimize_to_tray = state.minimize_to_tray.load(Ordering::Relaxed);
-    let prefs = DesktopPrefs::load(&state.data_dir);
-    let has_sync_token = credentials::load_master_token()
-        .ok()
-        .flatten()
-        .is_some();
-    let device_name = if prefs.device_name.trim().is_empty() {
-        default_device_name()
-    } else {
-        prefs.device_name
-    };
-    Ok(SettingsBundle {
-        review_rule,
-        auto_launch,
-        minimize_to_tray,
-        sync_enabled: prefs.sync_enabled,
-        server_url: prefs.server_url,
-        device_name,
-        has_sync_token,
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .random_walk_next(&visited_ids, current_id.as_deref())
+            .map_err(map_err)
     })
+    .await
+    .map_err(map_err)?
 }
 
-#[tauri::command(async)]
-fn set_review_rule(state: State<'_, AppState>, rule: ReviewRule) -> Result<(), String> {
-    lock_store(&state)?.set_review_rule(&rule).map_err(map_err)?;
+#[tauri::command]
+async fn get_settings_bundle(state: State<'_, AppState>) -> Result<SettingsBundle, String> {
+    // Release DB mutex immediately after reading review_rule — never hold it across registry/keyring I/O.
+    let review_rule = lock_store(&state)?.get_review_rule().map_err(map_err)?;
+    let minimize_to_tray = state.minimize_to_tray.load(Ordering::Acquire);
+    let data_dir = state.data_dir.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let auto_launch = is_auto_launch_enabled().unwrap_or(false);
+        let prefs = DesktopPrefs::load(&data_dir);
+        let has_sync_token = match credentials::load_master_token() {
+            Ok(opt) => opt.is_some(),
+            Err(e) => {
+                eprintln!("warning: failed to inspect OS keyring in get_settings_bundle: {e}");
+                false
+            }
+        };
+        let device_name = if prefs.device_name.trim().is_empty() {
+            default_device_name()
+        } else {
+            prefs.device_name
+        };
+        Ok(SettingsBundle {
+            review_rule,
+            auto_launch,
+            minimize_to_tray,
+            sync_enabled: prefs.sync_enabled,
+            server_url: prefs.server_url,
+            device_name,
+            has_sync_token,
+        })
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn set_review_rule(state: State<'_, AppState>, rule: ReviewRule) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .set_review_rule(&rule)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.sync.notify_local_write();
     Ok(())
 }
 
-#[tauri::command(async)]
-fn set_auto_launch_enabled(enabled: bool) -> Result<bool, String> {
-    set_auto_launch(enabled)?;
-    is_auto_launch_enabled()
+#[tauri::command]
+async fn set_auto_launch_enabled(enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        set_auto_launch(enabled)?;
+        is_auto_launch_enabled()
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -387,7 +791,8 @@ fn set_minimize_to_tray(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
-    let previous = state.minimize_to_tray.load(Ordering::Relaxed);
+    let _prefs_guard = lock_prefs(&state)?;
+    let previous = state.minimize_to_tray.load(Ordering::Acquire);
     sync_tray_icon(&app, enabled)?;
     let mut prefs = DesktopPrefs::load(&state.data_dir);
     prefs.minimize_to_tray = enabled;
@@ -395,7 +800,7 @@ fn set_minimize_to_tray(
         let _ = sync_tray_icon(&app, previous);
         return Err(err);
     }
-    state.minimize_to_tray.store(enabled, Ordering::SeqCst);
+    state.minimize_to_tray.store(enabled, Ordering::Release);
     Ok(enabled)
 }
 
@@ -403,55 +808,81 @@ fn set_minimize_to_tray(
 // Phase 2 Cloud Sync Commands
 // -----------------------------------------------------------------------------
 
-#[tauri::command(async)]
-fn get_sync_status(state: State<'_, AppState>) -> SyncStatusSnapshot {
-    state.sync.status_snapshot()
+#[tauri::command]
+async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatusSnapshot, String> {
+    Ok(state.sync.status_snapshot())
 }
 
-#[tauri::command(async)]
-fn save_sync_config(
+#[tauri::command]
+async fn save_sync_config(
     state: State<'_, AppState>,
     sync_enabled: bool,
     server_url: String,
     device_name: String,
     master_token: Option<String>,
 ) -> Result<SyncStatusSnapshot, String> {
-    let clean_url = normalize_server_url(&server_url);
+    let raw_url = normalize_server_url(&server_url);
+    let clean_url = if raw_url.is_empty() {
+        String::new()
+    } else {
+        validate_server_url(&raw_url).map_err(map_err)?
+    };
     let clean_device = if device_name.trim().is_empty() {
         default_device_name()
     } else {
         device_name.trim().to_string()
     };
 
-    let mut prefs = DesktopPrefs::load(&state.data_dir);
-    let url_changed = prefs.server_url != clean_url && !clean_url.is_empty();
-    let new_token = master_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
+    // Serialize with any in-flight sync cycle so prepare_full_resync / config swap can never
+    // interleave with an active push/pull targeting the old server!
+    let _sync_guard = state.sync.lock_sync_cycle().await;
 
-    // Same rule as `test_sync_connection`: the stored token is never reused for a different host,
-    // otherwise saving an attacker-chosen URL would make the next sync send it there.
-    if url_changed && new_token.is_none() {
-        return Err("更换服务器地址时请重新输入 MASTER_API_TOKEN".to_string());
-    }
-    if let Some(tok) = new_token {
-        credentials::save_master_token(tok)?;
-    }
+    let (url_changed, effective_enabled, effective_token) = {
+        let _prefs_guard = lock_prefs(&state)?;
+        let mut prefs = DesktopPrefs::load(&state.data_dir);
+        let url_changed = prefs.server_url != clean_url && !clean_url.is_empty();
+        let new_token = master_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
 
-    prefs.sync_enabled = sync_enabled;
-    prefs.server_url = clean_url.clone();
-    prefs.device_name = clean_device.clone();
-    prefs.save(&state.data_dir)?;
+        // Never reuse a stored token for a different host (prevents token exfiltration).
+        if url_changed && new_token.is_none() {
+            return Err("更换服务器地址时请重新输入 MASTER_API_TOKEN".to_string());
+        }
+
+        // Persist prefs FIRST, then update OS keyring — rolling back prefs if keyring fails so
+        // the keyring token and saved server_url can never desynchronize!
+        let previous_prefs = prefs.clone();
+        let next_enabled = sync_enabled && !clean_url.is_empty();
+        prefs.sync_enabled = next_enabled;
+        prefs.server_url = clean_url.clone();
+        prefs.device_name = clean_device.clone();
+        prefs.save(&state.data_dir)?;
+
+        let cred_res: Result<(), String> = if clean_url.is_empty() && new_token.is_none() {
+            credentials::delete_master_token()
+        } else if let Some(tok) = new_token {
+            credentials::save_master_token(tok)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = cred_res {
+            let _ = previous_prefs.save(&state.data_dir);
+            return Err(err);
+        }
+
+        let effective_token = credentials::load_master_token()?;
+        (url_changed, next_enabled, effective_token)
+    };
 
     if url_changed {
         // A different server knows nothing about this library: push everything again.
         lock_store(&state)?.prepare_full_resync().map_err(map_err)?;
     }
 
-    let effective_token = credentials::load_master_token()?;
     let snap = state.sync.update_config(SyncRuntimeConfig {
-        enabled: sync_enabled,
+        enabled: effective_enabled,
         server_url: clean_url,
         device_name: clean_device,
         master_token: effective_token,
@@ -459,17 +890,22 @@ fn save_sync_config(
     Ok(snap)
 }
 
-#[tauri::command(async)]
-fn clear_sync_token(state: State<'_, AppState>) -> Result<SyncStatusSnapshot, String> {
-    credentials::delete_master_token()?;
-    let mut prefs = DesktopPrefs::load(&state.data_dir);
-    prefs.sync_enabled = false;
-    prefs.save(&state.data_dir)?;
+#[tauri::command]
+async fn clear_sync_token(state: State<'_, AppState>) -> Result<SyncStatusSnapshot, String> {
+    let _sync_guard = state.sync.lock_sync_cycle().await;
+    let (server_url, device_name) = {
+        let _prefs_guard = lock_prefs(&state)?;
+        credentials::delete_master_token()?;
+        let mut prefs = DesktopPrefs::load(&state.data_dir);
+        prefs.sync_enabled = false;
+        prefs.save(&state.data_dir)?;
+        (prefs.server_url, prefs.device_name)
+    };
 
     let snap = state.sync.update_config(SyncRuntimeConfig {
         enabled: false,
-        server_url: prefs.server_url,
-        device_name: prefs.device_name,
+        server_url,
+        device_name,
         master_token: None,
     });
     Ok(snap)
@@ -482,13 +918,17 @@ async fn test_sync_connection(
     master_token: Option<String>,
     device_name: Option<String>,
 ) -> Result<(), String> {
+    let validated_url = validate_server_url(&server_url).map_err(map_err)?;
     let token = match master_token.filter(|s| !s.trim().is_empty()) {
         Some(t) => t,
         None => {
             // The stored token may only ever be sent to the server it was saved for; otherwise any
             // script running in the webview could exfiltrate it to a URL of its choosing.
-            let saved_url = DesktopPrefs::load(&state.data_dir).server_url;
-            if saved_url.is_empty() || normalize_server_url(&server_url) != saved_url {
+            let saved_url = {
+                let _prefs_guard = lock_prefs(&state)?;
+                DesktopPrefs::load(&state.data_dir).server_url
+            };
+            if saved_url.is_empty() || validated_url != saved_url {
                 return Err("测试新的服务器地址时请重新输入 MASTER_API_TOKEN".to_string());
             }
             credentials::load_master_token()?
@@ -496,7 +936,7 @@ async fn test_sync_connection(
         }
     };
     let client = SyncClient::new(SyncClientConfig {
-        server_url,
+        server_url: validated_url,
         master_token: token,
         device_name: device_name.unwrap_or_else(default_device_name),
     })
@@ -514,41 +954,68 @@ fn trigger_focus_sync(state: State<'_, AppState>) {
     state.sync.request_focus_sync();
 }
 
-#[tauri::command(async)]
-fn reset_sync_cursors(state: State<'_, AppState>) -> Result<(), String> {
+#[tauri::command]
+async fn reset_sync_cursors(state: State<'_, AppState>) -> Result<(), String> {
+    let _sync_guard = state.sync.lock_sync_cycle().await;
     lock_store(&state)?.reset_sync_cursors().map_err(map_err)?;
+    drop(_sync_guard);
     state.sync.request_focus_sync();
     Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         // Asynchronous: a cache miss downloads from Cloud Run, which must never block the UI thread.
         .register_asynchronous_uri_scheme_protocol("cooldog-media", |ctx, request, responder| {
-            let not_found = || Response::builder().status(404).body(Vec::new()).unwrap();
+            let build_empty = |status: u16| {
+                Response::builder()
+                    .status(status)
+                    .body(Vec::new())
+                    .unwrap_or_default()
+            };
+            if request.method() != Method::GET && request.method() != Method::HEAD {
+                responder.respond(build_empty(405));
+                return;
+            }
             let Some(state) = ctx.app_handle().try_state::<AppState>() else {
-                responder.respond(not_found());
+                responder.respond(build_empty(404));
                 return;
             };
             let sync = Arc::clone(&state.sync);
             let uri = request.uri();
             let id = uri.path().trim_start_matches('/').to_string();
+            if validate_safe_id(&id, "attachment_id").is_err() {
+                responder.respond(build_empty(400));
+                return;
+            }
             let thumb = uri
                 .query()
-                .map(|q| q.contains("thumb=1") || q.contains("thumb=true"))
+                .map(|q| {
+                    q.split('&')
+                        .any(|pair| pair == "thumb=1" || pair == "thumb=true")
+                })
                 .unwrap_or(false);
 
-            tauri::async_runtime::spawn_blocking(move || {
-                let response = match sync.get_or_fetch_attachment_bytes(&id, thumb) {
-                    Ok((mime, bytes)) => Response::builder()
-                        .status(200)
-                        .header("Content-Type", mime)
-                        .header("Cache-Control", "public, max-age=31536000")
-                        .body(bytes)
-                        .unwrap(),
-                    Err(_) => not_found(),
+            tauri::async_runtime::spawn(async move {
+                let response = match sync.get_or_fetch_attachment_bytes(&id, thumb).await {
+                    Ok((mime, bytes, is_fallback)) => {
+                        let safe_mime = sanitize_image_mime(&mime);
+                        let cache_control = if is_fallback {
+                            "no-store"
+                        } else {
+                            "private, max-age=31536000, immutable"
+                        };
+                        Response::builder()
+                            .status(200)
+                            .header("Content-Type", safe_mime)
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Cache-Control", cache_control)
+                            .body(bytes)
+                            .unwrap_or_else(|_| build_empty(500))
+                    }
+                    Err(_) => build_empty(404),
                 };
                 responder.respond(response);
             });
@@ -558,12 +1025,26 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .expect("failed to resolve app data dir");
+            let instance_lock = match acquire_instance_lock(&data_dir) {
+                Ok(lock) => lock,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    std::process::exit(0);
+                }
+            };
             let store = CoolDogStore::open(&data_dir).expect("failed to open CoolDogStore");
+            let attachments_dir = store.attachments_dir().to_path_buf();
             // Auto-purge trash items older than 30 days on startup
             let _ = store.purge_expired_trash(30);
             let desktop_prefs = DesktopPrefs::load(&data_dir);
             let minimize_to_tray = desktop_prefs.minimize_to_tray;
-            let stored_token = credentials::load_master_token().ok().flatten();
+            let (stored_token, startup_cred_err) = match credentials::load_master_token() {
+                Ok(tok) => (tok, None),
+                Err(e) => {
+                    eprintln!("warning: failed to read OS keyring on startup: {e}");
+                    (None, Some(e))
+                }
+            };
             let device_name = if desktop_prefs.device_name.trim().is_empty() {
                 default_device_name()
             } else {
@@ -580,19 +1061,26 @@ pub fn run() {
                     device_name,
                     master_token: stored_token,
                 },
+                startup_cred_err,
             );
 
             app.manage(AppState {
                 store: store_arc,
                 sync: sync_mgr,
                 data_dir,
+                attachments_dir,
+                prefs_lock: Mutex::new(()),
                 minimize_to_tray: AtomicBool::new(minimize_to_tray),
                 is_quitting: AtomicBool::new(false),
+                _instance_lock: instance_lock,
             });
 
             if minimize_to_tray {
                 if let Err(err) = sync_tray_icon(app.handle(), true) {
                     eprintln!("failed to initialize system tray: {err}");
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.minimize_to_tray.store(false, Ordering::Release);
+                    }
                 } else if is_launched_from_autostart() {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.hide();
@@ -608,9 +1096,10 @@ pub fn run() {
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     if let Some(state) = window.app_handle().try_state::<AppState>() {
-                        let keep_in_tray = state.minimize_to_tray.load(Ordering::Relaxed);
-                        let quitting = state.is_quitting.load(Ordering::Relaxed);
-                        if keep_in_tray && !quitting {
+                        let keep_in_tray = state.minimize_to_tray.load(Ordering::Acquire);
+                        let quitting = state.is_quitting.load(Ordering::Acquire);
+                        let tray_exists = window.app_handle().tray_by_id(TRAY_ID).is_some();
+                        if keep_in_tray && !quitting && tray_exists {
                             api.prevent_close();
                             let _ = window.hide();
                         }
@@ -638,9 +1127,10 @@ pub fn run() {
             purge_memo,
             empty_trash,
             stage_attachment_bytes,
-            stage_attachment_file,
+            pick_and_stage_attachments,
             cancel_staged_attachment,
             get_attachment_data_url,
+            open_external_url,
             get_tag_tree,
             suggest_tags,
             toggle_tag_pin,
@@ -664,6 +1154,25 @@ pub fn run() {
             trigger_focus_sync,
             reset_sync_cursors,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running CoolDogFlomo desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building CoolDogFlomo desktop");
+
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { .. } => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.is_quitting.store(true, Ordering::Release);
+                state.sync.shutdown();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                show_main_window(app_handle);
+            }
+        }
+        _ => {}
+    });
 }

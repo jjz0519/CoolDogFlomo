@@ -291,14 +291,14 @@ async fn attachments_concurrent_merge_drive_upload_download_and_async_cleanup() 
         .ensure_attachment_bytes(&store_b, &att1_id, true)
         .await
         .unwrap();
-    assert_eq!(mime_t, "image/webp");
+    assert_eq!(mime_t, "image/jpeg");
     assert!(!thumb_bytes.is_empty());
 
     let (mime_f, full_bytes) = client_b
         .ensure_attachment_bytes(&store_b, &att1_id, false)
         .await
         .unwrap();
-    assert_eq!(mime_f, "image/webp");
+    assert_eq!(mime_f, "image/jpeg");
     assert!(!full_bytes.is_empty());
 
     // Now BOTH Device A and Device B add another image concurrently to the same memo!
@@ -359,7 +359,9 @@ async fn attachments_concurrent_merge_drive_upload_download_and_async_cleanup() 
 
     // Only monthly mirror + backup should remain in Drive; all 6 attachment files are gone!
     let remaining_files = srv.drive.all_files().await;
-    assert!(!remaining_files.iter().any(|f| f.name.ends_with(".webp")));
+    assert!(!remaining_files
+        .iter()
+        .any(|f| f.name.ends_with(".webp") || f.name.ends_with(".jpg")));
 }
 
 #[tokio::test]
@@ -708,7 +710,7 @@ async fn upload_for_purged_memo_is_recorded_deleted_and_retries_reuse_drive_file
         .unwrap();
     let orphan_id = srv
         .drive
-        .upload_or_update_file(&folder, &format!("{}.webp", att.id), None, "image/webp", vec![1, 2, 3])
+        .upload_or_update_file(&folder, &format!("{}.jpg", att.id), None, "image/jpeg", vec![1, 2, 3])
         .await
         .unwrap();
     store_a

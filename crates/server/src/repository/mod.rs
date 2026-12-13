@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono_tz::Tz;
 use core_rs::time::{
-    deterministic_ulid, format_local_datetime, next_ulid, now_utc_iso, parse_utc_iso,
-    utc_to_local_year_month_str,
+    compare_utc_iso, deterministic_ulid, format_local_datetime, next_ulid, normalize_utc_iso,
+    now_utc_iso, parse_utc_iso, utc_to_local_year_month_str, validate_safe_id,
 };
 use core_rs::{
     content_hash, parse_content, FlagUpdatedAt, MemoSource, PushItemResult, PushItemStatus,
@@ -85,14 +85,6 @@ pub struct MemoPushOutcome {
 pub struct EntityPushOutcome<T> {
     pub result: PushItemResult,
     pub server_record: Option<T>,
-}
-
-#[derive(Debug, Clone)]
-pub struct BackupSnapshot {
-    pub memos: Vec<RemoteMemo>,
-    pub attachments: Vec<RemoteAttachment>,
-    pub tags: Vec<RemoteTag>,
-    pub settings: Vec<RemoteSetting>,
 }
 
 #[async_trait]
@@ -196,8 +188,6 @@ pub trait CloudRepository: Send + Sync {
 
     async fn set_last_backup_at(&self, now_iso: &str) -> ServerResult<()>;
 
-    async fn export_all_for_backup(&self) -> ServerResult<BackupSnapshot>;
-
     async fn restore_memo(&self, memo: RemoteMemo) -> ServerResult<()>;
 
     async fn restore_attachment(&self, att: RemoteAttachment) -> ServerResult<()>;
@@ -205,6 +195,29 @@ pub trait CloudRepository: Send + Sync {
     async fn restore_tag(&self, tag: RemoteTag) -> ServerResult<()>;
 
     async fn restore_setting(&self, setting: RemoteSetting) -> ServerResult<()>;
+
+    /// Optional batch-restore hook for high-throughput restores (default falls back to single writes).
+    async fn restore_batch(
+        &self,
+        memos: Vec<RemoteMemo>,
+        attachments: Vec<RemoteAttachment>,
+        tags: Vec<RemoteTag>,
+        settings: Vec<RemoteSetting>,
+    ) -> ServerResult<()> {
+        for s in settings {
+            self.restore_setting(s).await?;
+        }
+        for t in tags {
+            self.restore_tag(t).await?;
+        }
+        for a in attachments {
+            self.restore_attachment(a).await?;
+        }
+        for m in memos {
+            self.restore_memo(m).await?;
+        }
+        Ok(())
+    }
 
     async fn cleanup_expired_idempotency_keys(&self, cutoff_iso: &str) -> ServerResult<u32>;
 }
@@ -241,6 +254,7 @@ pub fn compute_memo_transition(
     now_iso: &str,
     tz: Tz,
 ) -> ServerResult<ComputedMemoTransition> {
+    validate_safe_id(&mutation.entity_id, "entity_id")?;
     let payload = &mutation.payload;
     let op = mutation.op_type.as_str();
 
@@ -278,11 +292,10 @@ pub fn compute_memo_transition(
 
     // 2. Purge operation (convert to permanent tombstone)
     if op == "purge" {
-        let purged_at = payload
-            .get("purged_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(now_iso)
-            .to_string();
+        let purged_at = match payload.get("purged_at").and_then(|v| v.as_str()) {
+            Some(ts) => normalize_utc_iso(ts)?,
+            None => now_iso.to_string(),
+        };
 
         let (created_at, deleted_at, source, att_ids) = match existing {
             Some(srv) => (
@@ -343,27 +356,42 @@ pub fn compute_memo_transition(
 
     // 3. Create new memo (when not yet present on server)
     let Some(srv) = existing else {
-        let content = payload
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let content_opt = payload.get("content").and_then(|v| v.as_str());
+        let mut attachment_ids = extract_string_vec(payload, "add_attachment_ids");
+        for att_id in &attachment_ids {
+            validate_safe_id(att_id, "add_attachment_ids")?;
+        }
+        dedup_preserve_order(&mut attachment_ids);
+
+        // Guard against out-of-order flag/review-only mutations creating empty phantom memos.
+        if op != "create" && content_opt.is_none() && attachment_ids.is_empty() {
+            return Ok(ComputedMemoTransition {
+                updated_memo: None,
+                conflict_copy: None,
+                attachments_to_soft_delete: Vec::new(),
+                mark_primary_month_dirty: false,
+                status: PushItemStatus::SkippedStale,
+            });
+        }
+
+        let content = content_opt.unwrap_or("").to_string();
         let hash = content_hash(&content);
         let parsed = parse_content(&content);
-        let created_at = payload
-            .get("created_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(now_iso)
-            .to_string();
-        let updated_at = payload
-            .get("updated_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&created_at)
-            .to_string();
-        let annotation_of = payload
-            .get("annotation_of")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        let created_at = match payload.get("created_at").and_then(|v| v.as_str()) {
+            Some(ts) => normalize_utc_iso(ts)?,
+            None => now_iso.to_string(),
+        };
+        let updated_at = match payload.get("updated_at").and_then(|v| v.as_str()) {
+            Some(ts) => normalize_utc_iso(ts)?,
+            None => created_at.clone(),
+        };
+        let annotation_of = match payload.get("annotation_of").and_then(|v| v.as_str()) {
+            Some(pid) => {
+                validate_safe_id(pid, "annotation_of")?;
+                Some(pid.to_string())
+            }
+            None => None,
+        };
         let is_pinned = payload
             .get("is_pinned")
             .and_then(|v| v.as_bool())
@@ -376,14 +404,14 @@ pub fn compute_memo_transition(
             .get("review_excluded")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let deleted_at = payload
-            .get("deleted_at")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let last_reviewed_at = payload
-            .get("last_reviewed_at")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        let deleted_at = match payload.get("deleted_at").and_then(|v| v.as_str()) {
+            Some(ts) => Some(normalize_utc_iso(ts)?),
+            None => None,
+        };
+        let last_reviewed_at = match payload.get("last_reviewed_at").and_then(|v| v.as_str()) {
+            Some(ts) => Some(normalize_utc_iso(ts)?),
+            None => None,
+        };
         let source = payload
             .get("source")
             .and_then(|v| v.as_str())
@@ -406,9 +434,6 @@ pub fn compute_memo_transition(
         if deleted_at.is_some() && flags.deleted_at.is_none() {
             flags.deleted_at = deleted_at.clone();
         }
-
-        let mut attachment_ids = extract_string_vec(payload, "add_attachment_ids");
-        dedup_preserve_order(&mut attachment_ids);
 
         let is_active = deleted_at.is_none();
         let embedding_pending = is_active && !content.trim().is_empty();
@@ -488,17 +513,30 @@ pub fn compute_memo_transition(
 
     // 4b. Attachment delta merge (`add_attachment_ids` / `remove_attachment_ids`)
     let remove_ids = extract_string_vec(payload, "remove_attachment_ids");
-    if !remove_ids.is_empty() {
-        let before_len = next.remote.attachment_ids.len();
-        next.remote
-            .attachment_ids
-            .retain(|id| !remove_ids.contains(id));
-        if next.remote.attachment_ids.len() != before_len {
-            mark_dirty = true;
-        }
-        attachments_to_soft_delete.extend(remove_ids);
-    }
     let add_ids = extract_string_vec(payload, "add_attachment_ids");
+    for att_id in &remove_ids {
+        validate_safe_id(att_id, "remove_attachment_ids")?;
+    }
+    for att_id in &add_ids {
+        validate_safe_id(att_id, "add_attachment_ids")?;
+    }
+
+    // Only soft-delete attachments that actually belonged to this memo AND are not being re-added.
+    if !remove_ids.is_empty() {
+        let mut actually_removed = Vec::new();
+        next.remote.attachment_ids.retain(|id| {
+            if remove_ids.contains(id) && !add_ids.contains(id) {
+                actually_removed.push(id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !actually_removed.is_empty() {
+            mark_dirty = true;
+            attachments_to_soft_delete.extend(actually_removed);
+        }
+    }
     if !add_ids.is_empty() {
         let before_len = next.remote.attachment_ids.len();
         for att_id in add_ids {
@@ -553,10 +591,10 @@ pub fn compute_memo_transition(
     }
 
     if payload.get("deleted_at").is_some() {
-        let incoming_del = payload
-            .get("deleted_at")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        let incoming_del = match payload.get("deleted_at").and_then(|v| v.as_str()) {
+            Some(ts) => Some(normalize_utc_iso(ts)?),
+            None => None,
+        };
         if is_newer_ts(
             incoming_flags.deleted_at.as_deref(),
             next.remote.flag_updated_at.deleted_at.as_deref(),
@@ -570,20 +608,22 @@ pub fn compute_memo_transition(
         }
     }
 
-    // 4d. `last_reviewed_at`: take maximum timestamp
-    if let Some(rev_ts) = payload.get("last_reviewed_at").and_then(|v| v.as_str()) {
+    // 4d. `last_reviewed_at`: take maximum timestamp (chronological comparison)
+    if let Some(raw_rev_ts) = payload.get("last_reviewed_at").and_then(|v| v.as_str()) {
+        let rev_ts = normalize_utc_iso(raw_rev_ts)?;
         let should_update = match next.remote.last_reviewed_at.as_deref() {
             None => true,
-            Some(existing_rev) => rev_ts > existing_rev,
+            Some(existing_rev) => compare_utc_iso(&rev_ts, existing_rev).is_gt(),
         };
         if should_update {
-            next.remote.last_reviewed_at = Some(rev_ts.to_string());
+            next.remote.last_reviewed_at = Some(rev_ts);
         }
     }
 
-    if let Some(client_updated_at) = payload.get("updated_at").and_then(|v| v.as_str()) {
-        if client_updated_at > next.remote.updated_at.as_str() {
-            next.remote.updated_at = client_updated_at.to_string();
+    if let Some(raw_updated_at) = payload.get("updated_at").and_then(|v| v.as_str()) {
+        let client_updated_at = normalize_utc_iso(raw_updated_at)?;
+        if compare_utc_iso(&client_updated_at, &next.remote.updated_at).is_gt() {
+            next.remote.updated_at = client_updated_at;
         }
     }
 
@@ -669,12 +709,12 @@ pub fn build_webhook_memo(req: &WebhookMemoRequest) -> ServerResult<CloudMemo> {
             "webhook memo content cannot be empty".into(),
         ));
     }
+    if let Some(ref pid) = req.annotation_of {
+        validate_safe_id(pid, "annotation_of")?;
+    }
     let now = now_utc_iso();
     let created_at = match &req.created_at {
-        Some(ts) => {
-            parse_utc_iso(ts)?;
-            ts.clone()
-        }
+        Some(ts) => normalize_utc_iso(ts)?,
         None => now.clone(),
     };
     let id = next_ulid();
@@ -724,7 +764,7 @@ pub fn is_newer_ts(incoming: Option<&str>, existing: Option<&str>) -> bool {
     match (incoming, existing) {
         (_, None) => true,
         (None, Some(_)) => false,
-        (Some(inc), Some(ext)) => inc >= ext,
+        (Some(inc), Some(ext)) => !compare_utc_iso(inc, ext).is_lt(),
     }
 }
 

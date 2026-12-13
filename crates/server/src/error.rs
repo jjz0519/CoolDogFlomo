@@ -33,35 +33,56 @@ pub type ServerResult<T> = Result<T, ServerError>;
 impl From<core_rs::CoreError> for ServerError {
     fn from(err: core_rs::CoreError) -> Self {
         match err {
-            core_rs::CoreError::InvalidArgument(m) => {
-                ServerError::BadRequest(m)
-            }
+            core_rs::CoreError::InvalidArgument(m) => ServerError::BadRequest(m),
             core_rs::CoreError::NotFound(m) => ServerError::NotFound(m),
             other => ServerError::Internal(other.to_string()),
         }
     }
 }
 
-impl From<serde_json::Error> for ServerError {
-    fn from(err: serde_json::Error) -> Self {
-        ServerError::BadRequest(format!("json error: {err}"))
-    }
-}
-
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
-        let (status, code) = match &self {
-            ServerError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            ServerError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
-            ServerError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
-            ServerError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-            ServerError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
-            ServerError::Upstream(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
-            ServerError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        let (status, code, public_message) = match &self {
+            ServerError::Unauthorized(_) => {
+                tracing::warn!(error = %self, "request rejected (401)");
+                (StatusCode::UNAUTHORIZED, "unauthorized", self.to_string())
+            }
+            ServerError::Forbidden(_) => {
+                tracing::warn!(error = %self, "request rejected (403)");
+                (StatusCode::FORBIDDEN, "forbidden", self.to_string())
+            }
+            ServerError::BadRequest(_) => {
+                tracing::warn!(error = %self, "bad request (400)");
+                (StatusCode::BAD_REQUEST, "bad_request", self.to_string())
+            }
+            ServerError::NotFound(_) => {
+                tracing::debug!(error = %self, "not found (404)");
+                (StatusCode::NOT_FOUND, "not_found", self.to_string())
+            }
+            ServerError::Conflict(_) => {
+                tracing::warn!(error = %self, "conflict (409)");
+                (StatusCode::CONFLICT, "conflict", self.to_string())
+            }
+            ServerError::Upstream(_) => {
+                tracing::error!(error = %self, "upstream service error (502)");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    "upstream service temporarily unavailable".to_string(),
+                )
+            }
+            ServerError::Internal(_) => {
+                tracing::error!(error = %self, "internal server error (500)");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "internal server error".to_string(),
+                )
+            }
         };
         let body = Json(json!({
             "error": code,
-            "message": self.to_string(),
+            "message": public_message,
         }));
         (status, body).into_response()
     }

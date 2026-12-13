@@ -285,12 +285,12 @@ fn push_ack_applies_untouched_server_records_unless_edited_again() {
         .unwrap()
         .memo
         .id;
-    let (_, pushed_seq) = store.build_push_batch("Win-B", None).unwrap().unwrap();
+    let (batch, pushed_seq) = store.build_push_batch("Win-B", None).unwrap().unwrap();
     // Edit `b` while the push is in flight.
     store.toggle_star(&b).unwrap();
 
-    let ignored = |id: &str| PushItemResult {
-        local_seq: pushed_seq,
+    let ignored = |seq: i64, id: &str| PushItemResult {
+        local_seq: seq,
         entity_type: "memos".into(),
         entity_id: id.to_string(),
         status: PushItemStatus::IgnoredTombstone,
@@ -298,7 +298,10 @@ fn push_ack_applies_untouched_server_records_unless_edited_again() {
         conflict_copy_id: None,
     };
     let resp = SyncPushResponse {
-        results: vec![ignored(&a), ignored(&b)],
+        results: vec![
+            ignored(batch.mutations[0].local_seq, &a),
+            ignored(batch.mutations[1].local_seq, &b),
+        ],
         server_memos: vec![remote_tombstone(&a), remote_tombstone(&b)],
         ..Default::default()
     };
@@ -370,4 +373,78 @@ fn deterministic_ulid_is_stable_per_seed() {
     assert_ne!(a, deterministic_ulid(1_765_500_000_000, b"device|memo|8"));
     assert_eq!(a.len(), 26);
     assert!(core_rs::parse_content(&format!("@memo:{a}")).referenced_ids == vec![a.clone()]);
+}
+
+#[test]
+fn cursor_never_regresses_and_tombstone_cannot_resurrect_and_traversal_rejected() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+
+    // 1. Seed a memo and purge it locally.
+    let m = store
+        .create_memo(CreateMemoInput {
+            content: "将被永久清除 #test".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store.purge_memo(&m.memo.id).unwrap();
+    ack_all(&store);
+
+    // 2. Apply a stale remote snapshot with purged_at = None -> MUST NOT resurrect!
+    let stale_pull = SyncPullResponse {
+        memos: vec![RemoteMemo {
+            id: m.memo.id.clone(),
+            content: "试图复活的内容".into(),
+            content_hash: content_hash("试图复活的内容"),
+            tags: vec![],
+            referenced_ids: vec![],
+            annotation_of: None,
+            attachment_ids: vec![],
+            is_pinned: false,
+            is_starred: false,
+            review_excluded: false,
+            flag_updated_at: FlagUpdatedAt::default(),
+            last_reviewed_at: None,
+            created_at: "2026-12-01T00:00:00.000Z".into(),
+            updated_at: "2026-12-12T10:00:00.000Z".into(),
+            server_updated_at: "2026-12-12T10:00:10.000Z".into(),
+            deleted_at: None,
+            purged_at: None,
+            source: MemoSource::Manual,
+        }],
+        next_cursors: SyncCursors {
+            memos: SyncCursor {
+                server_updated_at: Some("2026-12-12T10:00:10.000Z".into()),
+                last_id: Some(m.memo.id.clone()),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    store.apply_pull_response(&stale_pull).unwrap();
+    assert!(store.get_memo(&m.memo.id).unwrap().memo.purged_at.is_some());
+
+    // 3. Idle pull echoing a 5-second rewound cursor MUST NOT regress stored cursor.
+    let idle_pull = SyncPullResponse {
+        next_cursors: SyncCursors {
+            memos: SyncCursor {
+                server_updated_at: Some("2026-12-12T10:00:05.000Z".into()),
+                last_id: None,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    store.apply_pull_response(&idle_pull).unwrap();
+    let cur = store.get_sync_cursors(0).unwrap();
+    assert_eq!(
+        cur.memos.server_updated_at.as_deref(),
+        Some("2026-12-12T10:00:10.000Z")
+    );
+    assert_eq!(cur.memos.last_id.as_deref(), Some(m.memo.id.as_str()));
+
+    // 4. Path traversal attachment IDs must be rejected on cache write.
+    assert!(store
+        .cache_downloaded_attachment("../../evil", false, b"abc")
+        .is_err());
 }

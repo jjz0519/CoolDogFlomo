@@ -1,5 +1,8 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
+use core_rs::sha256_hex;
+use core_rs::time::next_ulid;
 use reqwest::Client;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,11 +27,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
+    let state_token = sha256_hex(format!("cooldog-oauth-{}", next_ulid()).as_bytes());
     let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}",
         url_encode(client_id.trim()),
         url_encode(&redirect_uri),
         url_encode(DRIVE_FILE_SCOPE),
+        url_encode(&state_token),
     );
 
     println!("============================================================");
@@ -43,36 +48,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     println!("Waiting for OAuth callback on {redirect_uri} ...");
 
-    let (mut socket, _) = listener.accept().await?;
-    let mut buf = vec![0u8; 8192];
-    let n = socket.read(&mut buf).await?;
-    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let code = loop {
+        let (mut socket, _) = listener.accept().await?;
+        let mut buf = vec![0u8; 8192];
+        let n = socket.read(&mut buf).await?;
+        let req_str = String::from_utf8_lossy(&buf[..n]);
 
-    let first_line = req_str.lines().next().unwrap_or("");
-    let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
-    let code = extract_query_param(path_and_query, "code");
+        let first_line = req_str.lines().next().unwrap_or("");
+        let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
+        let path_only = path_and_query.split('?').next().unwrap_or("");
+        if path_only != "/callback" {
+            let _ = socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
 
-    let (status_line, html) = if code.is_some() {
-        (
-            "HTTP/1.1 200 OK",
-            "<html><body><h2>CoolDogFlomo Authorization Received</h2><p>You can close this tab and return to the terminal.</p></body></html>",
-        )
-    } else {
-        (
-            "HTTP/1.1 400 Bad Request",
-            "<html><body><h2>Authorization Failed</h2><p>Missing ?code= parameter.</p></body></html>",
-        )
+        let got_state = extract_query_param(path_and_query, "state");
+        let got_code = extract_query_param(path_and_query, "code");
+        let valid = got_code.is_some() && got_state.as_deref() == Some(state_token.as_str());
+
+        let (status_line, html) = if valid {
+            (
+                "HTTP/1.1 200 OK",
+                "<html><body><h2>CoolDogFlomo Authorization Received</h2><p>You can close this tab and return to the terminal.</p></body></html>",
+            )
+        } else {
+            (
+                "HTTP/1.1 400 Bad Request",
+                "<html><body><h2>Authorization Failed</h2><p>Invalid state or missing ?code= parameter.</p></body></html>",
+            )
+        };
+        let http_resp = format!(
+            "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        let _ = socket.write_all(http_resp.as_bytes()).await;
+
+        if !valid {
+            return Err("OAuth callback failed state validation or did not include code".into());
+        }
+        break got_code.unwrap();
     };
-    let http_resp = format!(
-        "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-        html.len()
-    );
-    let _ = socket.write_all(http_resp.as_bytes()).await;
-
-    let code = code.ok_or("OAuth callback did not include authorization code")?;
     println!("Authorization code received. Exchanging for refresh_token...");
 
-    let resp = Client::new()
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let resp = http
         .post("https://oauth2.googleapis.com/token")
         .form(&[
             ("code", code.as_str()),

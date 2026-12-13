@@ -6,8 +6,12 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use core_rs::time::{now_utc_iso, utc_to_local_year_month, BUCKET_TIMEZONE};
+use core_rs::time::{
+    now_utc_iso, utc_to_local_year_month, validate_safe_id, validate_safe_setting_key,
+    BUCKET_TIMEZONE,
+};
 use core_rs::{
+    extension_for_mime, is_allowed_image_mime, sanitize_image_mime, sha256_hex,
     AttachmentUploadMetadata, RemoteAttachment, SyncCursors, SyncPullRequest, SyncPullResponse,
     SyncPushRequest, SyncPushResponse, WebhookMemoRequest, SYNC_PULL_PAGE_LIMIT,
 };
@@ -15,7 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tower_http::trace::TraceLayer;
 
-use crate::auth::{verify_master_token, verify_webhook_token, OidcVerifier};
+use crate::auth::{MasterAuth, OidcVerifier, WebhookAuth};
 use crate::config::ServerConfig;
 use crate::drive::DriveStorage;
 use crate::error::{ServerError, ServerResult};
@@ -33,6 +37,7 @@ pub struct AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/v1/health", get(healthz))
         .route("/api/v1/sync/push", post(sync_push))
         .route("/api/v1/sync/pull", post(sync_pull))
         .route(
@@ -55,16 +60,46 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn sync_push(
+    _auth: MasterAuth,
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SyncPushRequest>,
 ) -> ServerResult<Json<SyncPushResponse>> {
-    verify_master_token(&headers, &state.config)?;
-
     if req.mutations.len() > 200 {
         return Err(ServerError::BadRequest(
             "push batch exceeds maximum size of 200 mutations".into(),
         ));
+    }
+
+    // Pre-validate every mutation BEFORE applying any, preventing partial commits on invalid batches.
+    for mutation in &req.mutations {
+        match mutation.entity_type.as_str() {
+            "memos" => {
+                validate_safe_id(&mutation.entity_id, "memo entity_id")?;
+            }
+            "tags" => {
+                let path = mutation
+                    .payload
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&mutation.entity_id);
+                if path.trim().is_empty() {
+                    return Err(ServerError::BadRequest("tag path cannot be empty".into()));
+                }
+            }
+            "settings" => {
+                let key = mutation
+                    .payload
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&mutation.entity_id);
+                validate_safe_setting_key(key)?;
+            }
+            other => {
+                return Err(ServerError::BadRequest(format!(
+                    "unsupported entity_type '{other}'"
+                )));
+            }
+        }
     }
 
     let mut resp = SyncPushResponse {
@@ -93,11 +128,7 @@ async fn sync_push(
                 resp.results.push(outcome.result);
                 resp.server_settings.extend(outcome.server_record);
             }
-            other => {
-                return Err(ServerError::BadRequest(format!(
-                    "unsupported entity_type '{other}'"
-                )));
-            }
+            _ => unreachable!("entity_type pre-validated above"),
         }
     }
 
@@ -105,12 +136,10 @@ async fn sync_push(
 }
 
 async fn sync_pull(
+    _auth: MasterAuth,
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SyncPullRequest>,
 ) -> ServerResult<Json<SyncPullResponse>> {
-    verify_master_token(&headers, &state.config)?;
-
     let limit = req
         .limit
         .unwrap_or(SYNC_PULL_PAGE_LIMIT)
@@ -147,12 +176,10 @@ async fn sync_pull(
 }
 
 async fn upload_attachment(
+    _auth: MasterAuth,
     State(state): State<AppState>,
-    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> ServerResult<Json<RemoteAttachment>> {
-    verify_master_token(&headers, &state.config)?;
-
     let mut meta: Option<AttachmentUploadMetadata> = None;
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut thumb_bytes: Option<Vec<u8>> = None;
@@ -169,7 +196,10 @@ async fn upload_attachment(
                     .text()
                     .await
                     .map_err(|e| ServerError::BadRequest(format!("failed reading metadata: {e}")))?;
-                meta = Some(serde_json::from_str(&text)?);
+                meta = Some(
+                    serde_json::from_str(&text)
+                        .map_err(|e| ServerError::BadRequest(format!("invalid metadata json: {e}")))?,
+                );
             }
             "file" => {
                 let data = field
@@ -192,11 +222,28 @@ async fn upload_attachment(
     let meta = meta.ok_or_else(|| ServerError::BadRequest("missing 'metadata' field".into()))?;
     let file_bytes =
         file_bytes.ok_or_else(|| ServerError::BadRequest("missing 'file' field".into()))?;
+    if file_bytes.is_empty() {
+        return Err(ServerError::BadRequest("attachment file cannot be empty".into()));
+    }
     let thumb_bytes = thumb_bytes.unwrap_or_else(|| file_bytes.clone());
 
-    if meta.id.trim().is_empty() {
-        return Err(ServerError::BadRequest("attachment id cannot be empty".into()));
+    validate_safe_id(&meta.id, "attachment.id")?;
+    validate_safe_id(&meta.memo_id, "attachment.memo_id")?;
+
+    if !is_allowed_image_mime(&meta.mime_type) {
+        return Err(ServerError::BadRequest(format!(
+            "unsupported image mime_type '{}'",
+            meta.mime_type
+        )));
     }
+    let safe_mime = sanitize_image_mime(&meta.mime_type);
+    let actual_sha256 = sha256_hex(&file_bytes);
+    if !meta.sha256.is_empty() && !meta.sha256.eq_ignore_ascii_case(&actual_sha256) {
+        return Err(ServerError::BadRequest(
+            "uploaded attachment sha256 does not match file bytes".into(),
+        ));
+    }
+    let actual_size = file_bytes.len() as u64;
 
     if let Some(existing) = state.repo.get_attachment(&meta.id).await? {
         // Never resurrect an attachment the server already deleted; the client picks up the
@@ -204,30 +251,43 @@ async fn upload_attachment(
         if existing.remote.deleted_at.is_some() {
             return Ok(Json(existing.remote));
         }
+        // Immutable attachment content check: reject conflicting sha256 for the same attachment ID.
+        if !existing.remote.sha256.is_empty()
+            && !existing.remote.sha256.eq_ignore_ascii_case(&actual_sha256)
+        {
+            return Err(ServerError::Conflict(format!(
+                "attachment {} already exists with different content",
+                meta.id
+            )));
+        }
         // Idempotent retry: this attachment ID with matching sha256 already has Drive IDs.
-        if existing.remote.sha256 == meta.sha256
-            && existing.remote.drive_file_id.is_some()
+        if existing.remote.drive_file_id.is_some()
             && existing.remote.thumb_drive_file_id.is_some()
         {
             return Ok(Json(existing.remote));
         }
     }
 
-    // Only store images that still belong to their memo. An image whose memo was purged, or that
-    // another device removed before this upload arrived, is recorded as deleted without touching
-    // Drive (clients push the memo change before uploading, so a live image is always listed).
-    if let Some(memo) = state.repo.get_memo(&meta.memo_id).await? {
-        if memo.remote.purged_at.is_some() || !memo.remote.attachment_ids.contains(&meta.id) {
+    // Only store images that still belong to an existing, non-purged memo.
+    let memo = state.repo.get_memo(&meta.memo_id).await?;
+    match memo {
+        None => {
+            return Err(ServerError::NotFound(format!(
+                "parent memo {} does not exist yet; push memo before uploading attachment",
+                meta.memo_id
+            )));
+        }
+        Some(m) if m.remote.purged_at.is_some() || !m.remote.attachment_ids.contains(&meta.id) => {
             let now = now_utc_iso();
             let rejected = CloudAttachment {
                 remote: RemoteAttachment {
                     id: meta.id,
                     memo_id: meta.memo_id,
-                    mime_type: meta.mime_type,
+                    mime_type: safe_mime,
                     width: meta.width,
                     height: meta.height,
-                    size_bytes: meta.size_bytes,
-                    sha256: meta.sha256,
+                    size_bytes: actual_size,
+                    sha256: actual_sha256,
                     drive_file_id: None,
                     thumb_drive_file_id: None,
                     drive_rel_path: meta.drive_rel_path,
@@ -240,9 +300,13 @@ async fn upload_attachment(
             let saved = state.repo.save_attachment(rejected, false).await?;
             return Ok(Json(saved.remote));
         }
+        Some(_) => {}
     }
 
     let (year, month) = parse_rel_year_month(&meta.drive_rel_path);
+    let ext = extension_for_mime(&safe_mime);
+    let canonical_rel_path = format!("Attachments/{year}/{month}/{}.{ext}", meta.id);
+
     let folder_id = state
         .drive
         .ensure_folder_path(
@@ -251,8 +315,8 @@ async fn upload_attachment(
         )
         .await?;
 
-    let main_name = format!("{}.webp", meta.id);
-    let thumb_name = format!("{}_thumb.webp", meta.id);
+    let main_name = format!("{}.{ext}", meta.id);
+    let thumb_name = format!("{}_thumb.{ext}", meta.id);
 
     // Reuse files left by an earlier attempt that failed midway, instead of creating duplicates.
     let existing_main = state.drive.find_file_in_folder(&folder_id, &main_name).await?;
@@ -262,7 +326,7 @@ async fn upload_attachment(
             &folder_id,
             &main_name,
             existing_main.as_deref(),
-            &meta.mime_type,
+            &safe_mime,
             file_bytes,
         )
         .await?;
@@ -273,7 +337,7 @@ async fn upload_attachment(
             &folder_id,
             &thumb_name,
             existing_thumb.as_deref(),
-            &meta.mime_type,
+            &safe_mime,
             thumb_bytes,
         )
         .await?;
@@ -282,14 +346,14 @@ async fn upload_attachment(
         remote: RemoteAttachment {
             id: meta.id,
             memo_id: meta.memo_id,
-            mime_type: meta.mime_type,
+            mime_type: safe_mime,
             width: meta.width,
             height: meta.height,
-            size_bytes: meta.size_bytes,
-            sha256: meta.sha256,
+            size_bytes: actual_size,
+            sha256: actual_sha256,
             drive_file_id: Some(drive_file_id),
             thumb_drive_file_id: Some(thumb_drive_file_id),
-            drive_rel_path: meta.drive_rel_path,
+            drive_rel_path: canonical_rel_path,
             updated_at: meta.updated_at,
             server_updated_at: String::new(),
             deleted_at: None,
@@ -297,7 +361,8 @@ async fn upload_attachment(
         drive_deleted_at: None,
     };
 
-    // Section 3.3.3: uploading an attachment marks its parent memo's month dirty.
+    // Section 3.3.3: save transactionally; marks parent memo's month dirty (or marks deleted if
+    // parent memo was purged/modified concurrently during Drive upload).
     let saved = state.repo.save_attachment(cloud_att, true).await?;
     Ok(Json(saved.remote))
 }
@@ -309,12 +374,12 @@ struct AttachmentQuery {
 }
 
 async fn download_attachment(
+    _auth: MasterAuth,
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<AttachmentQuery>,
 ) -> ServerResult<Response> {
-    verify_master_token(&headers, &state.config)?;
+    validate_safe_id(&id, "attachment_id")?;
 
     let want_thumb = matches!(
         q.thumb.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
@@ -347,27 +412,28 @@ async fn download_attachment(
     .ok_or_else(|| ServerError::NotFound(format!("attachment {id} not uploaded to Drive yet")))?;
 
     let (mime, bytes) = state.drive.download_file(drive_id).await?;
-    let content_type = if att.remote.mime_type.is_empty() {
-        mime
+    let raw_ct = if att.remote.mime_type.is_empty() {
+        mime.as_str()
     } else {
-        att.remote.mime_type
+        att.remote.mime_type.as_str()
     };
+    let content_type = sanitize_image_mime(raw_ct);
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .map_err(|e| ServerError::Internal(format!("failed building response: {e}")))
 }
 
 async fn webhook_create_memo(
+    _auth: WebhookAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<WebhookMemoRequest>,
 ) -> ServerResult<impl IntoResponse> {
-    verify_webhook_token(&headers, &state.config)?;
-
     let idem_key = headers
         .get("Idempotency-Key")
         .and_then(|v| v.to_str().ok())
@@ -427,7 +493,17 @@ async fn internal_flush(
 fn parse_rel_year_month(rel_path: &str) -> (String, String) {
     let parts: Vec<&str> = rel_path.split('/').collect();
     if parts.len() >= 3 && parts[0] == "Attachments" {
-        return (parts[1].to_string(), parts[2].to_string());
+        let y_ok = parts[1].len() == 4
+            && parts[1].bytes().all(|b| b.is_ascii_digit())
+            && parts[1]
+                .parse::<u32>()
+                .is_ok_and(|y| (1970..=2100).contains(&y));
+        let m_ok = parts[2].len() == 2
+            && parts[2].bytes().all(|b| b.is_ascii_digit())
+            && parts[2].parse::<u32>().is_ok_and(|m| (1..=12).contains(&m));
+        if y_ok && m_ok {
+            return (parts[1].to_string(), parts[2].to_string());
+        }
     }
     // Same bucket timezone as every other date-based folder.
     let (year, month) = utc_to_local_year_month(&now_utc_iso(), BUCKET_TIMEZONE)

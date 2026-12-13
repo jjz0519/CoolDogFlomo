@@ -7,7 +7,6 @@
   import Placeholder from "@tiptap/extension-placeholder";
   import Table from "@tiptap/extension-table";
   import TableRow from "@tiptap/extension-table-row";
-  import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
   import {
     Hash,
     Image as ImageIcon,
@@ -42,10 +41,12 @@
     type MemoSummary,
   } from "../lib/api";
   import {
+    isSafeUrl,
     markdownToTiptapDoc,
     tiptapDocToMarkdown,
     type MemoRefMeta,
   } from "../lib/markdown";
+  import { parseContent } from "../lib/syntax";
   import {
     MemoRefNode,
     SingleLineTableCell,
@@ -70,6 +71,7 @@
       removedAttachmentIds: string[];
     }) => Promise<void> | void;
     onCancel?: () => void;
+    onToast?: (msg: string) => void;
   }
 
   let {
@@ -83,6 +85,7 @@
     timezone = undefined,
     onSubmit,
     onCancel,
+    onToast,
   }: Props = $props();
 
   let editorEl = $state<HTMLDivElement | null>(null);
@@ -95,14 +98,11 @@
   let isInTable = $state(false);
 
   // Resizable editor height state
-  let editorHeight = $state(120);
+  let customHeight = $state<number | null>(null);
+  let editorHeight = $derived(customHeight ?? (compact ? 88 : 120));
   let isResizing = $state(false);
   let resizeStartY = 0;
   let resizeStartHeight = 120;
-
-  $effect(() => {
-    editorHeight = compact ? 88 : 120;
-  });
 
   // Active formatting flags
   let activeBold = $state(false);
@@ -131,6 +131,8 @@
   let popupPos = $state<{ top: number; left: number }>({ top: 44, left: 16 });
   let containerEl = $state<HTMLDivElement | null>(null);
   const refMetaCache = new Map<string, MemoRefMeta>();
+  let autocompleteTimer: ReturnType<typeof setTimeout> | null = null;
+  let autocompleteSeq = 0;
 
   function shortDateLabel(isoUtc: string): string {
     if (!isoUtc) return "";
@@ -164,25 +166,30 @@
     });
     if (missingIds.size === 0) return;
 
-    for (const id of missingIds) {
-      if (!refMetaCache.has(id)) {
-        try {
-          const detail = await api.getMemo(id);
-          const isDel = Boolean(detail.deleted_at || detail.purged_at);
-          refMetaCache.set(id, {
-            date: shortDateLabel(detail.created_at),
-            preview: isDel ? "原卡片已删除" : makeRefPreview(detail.content),
-            deleted: isDel,
-          });
-        } catch {
-          refMetaCache.set(id, {
-            date: "",
-            preview: "原卡片已删除",
-            deleted: true,
-          });
-        }
-      }
+    const toFetch = Array.from(missingIds).filter((id) => !refMetaCache.has(id));
+    if (toFetch.length > 0) {
+      await Promise.all(
+        toFetch.map(async (id) => {
+          try {
+            const detail = await api.getMemo(id);
+            const isDel = Boolean(detail.deleted_at || detail.purged_at);
+            refMetaCache.set(id, {
+              date: shortDateLabel(detail.created_at),
+              preview: isDel ? "原卡片已删除" : makeRefPreview(detail.content),
+              deleted: isDel,
+            });
+          } catch {
+            refMetaCache.set(id, {
+              date: "",
+              preview: "原卡片已删除",
+              deleted: true,
+            });
+          }
+        })
+      );
     }
+
+    if (ed.isDestroyed) return;
 
     // Apply resolved metadata without polluting undo history
     const { state, view } = ed;
@@ -250,6 +257,7 @@
           autolink: true,
           openOnClick: false,
           linkOnPaste: true,
+          isAllowedUri: (url) => isSafeUrl(url),
         }),
         Placeholder.configure({
           placeholder,
@@ -269,6 +277,9 @@
       content: markdownToTiptapDoc(initialContent, refMetaCache),
       editorProps: {
         handleKeyDown: (_view, event) => {
+          if (event.isComposing || event.keyCode === 229) {
+            return false;
+          }
           // Ctrl+Enter submits immediately
           if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
             event.preventDefault();
@@ -320,49 +331,89 @@
             void stageFiles(imageFiles);
             return true;
           }
-          // Convert pasted `@memo:<26-char ULID>` straight into rich memoRef chips
+          // Convert pasted `@memo:<26-char ULID>` outside code/URLs straight into rich memoRef chips,
+          // preserving newlines as separate paragraphs.
           const pastedText = event.clipboardData?.getData("text/plain") ?? "";
           if (
             pastedText &&
             !ed.isActive("codeBlock") &&
             !ed.isActive("code") &&
-            /@memo:[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}/.test(pastedText)
+            pastedText.includes("@memo:")
           ) {
-            event.preventDefault();
-            const parts = pastedText.split(/(@memo:[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26})/);
-            const nodes = parts
-              .filter(Boolean)
-              .map((part) => {
-                const m = part.match(/^@memo:([0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26})$/);
-                if (m) {
-                  const id = m[1].toUpperCase();
-                  const meta = refMetaCache.get(id);
-                  return {
+            const parsed = parseContent(pastedText);
+            if (parsed.refSpans.length > 0) {
+              event.preventDefault();
+              const normalizedText = pastedText.replace(/\r\n/g, "\n");
+              const lines = normalizedText.split("\n");
+              const makeLineNodes = (line: string) => {
+                const lineParsed = parseContent(line);
+                if (lineParsed.refSpans.length === 0) {
+                  return line ? [{ type: "text", text: line }] : [];
+                }
+                const out: Array<Record<string, unknown>> = [];
+                let cursor = 0;
+                for (const span of lineParsed.refSpans) {
+                  if (span.start > cursor) {
+                    out.push({ type: "text", text: line.slice(cursor, span.start) });
+                  }
+                  const meta = refMetaCache.get(span.targetId);
+                  out.push({
                     type: "memoRef",
                     attrs: {
-                      id,
+                      id: span.targetId,
                       date: meta?.date ?? "",
                       preview: meta?.preview ?? "",
                       deleted: meta?.deleted ?? false,
                     },
-                  };
+                  });
+                  cursor = span.end;
                 }
-                return { type: "text", text: part };
+                if (cursor < line.length) {
+                  out.push({ type: "text", text: line.slice(cursor) });
+                }
+                return out;
+              };
+
+              if (lines.length === 1) {
+                ed.chain().focus().insertContent(makeLineNodes(lines[0])).run();
+              } else {
+                const paragraphs = lines.map((line) => {
+                  const content = makeLineNodes(line);
+                  return content.length > 0
+                    ? { type: "paragraph", content }
+                    : { type: "paragraph" };
+                });
+                ed.chain().focus().insertContent(paragraphs).run();
+              }
+              void hydrateUnresolvedRefs(ed);
+              return true;
+            }
+          }
+          return false;
+        },
+        handleClick: (_view, _pos, event) => {
+          if (event.ctrlKey || event.metaKey) {
+            const target = event.target as HTMLElement | null;
+            const anchor = target?.closest<HTMLAnchorElement>("a[href]");
+            const href = anchor?.getAttribute("href");
+            if (href && isSafeUrl(href) && href !== "#") {
+              event.preventDefault();
+              void api.openExternalUrl(href).catch((err) => {
+                onToast?.(`无法打开链接：${String(err)}`);
               });
-            ed.chain().focus().insertContent(nodes).run();
-            void hydrateUnresolvedRefs(ed);
-            return true;
+              return true;
+            }
           }
           return false;
         },
       },
       onUpdate: ({ editor: e }) => {
         syncToolbarState(e);
-        void detectAutocomplete(e);
+        scheduleAutocomplete(e);
       },
       onSelectionUpdate: ({ editor: e }) => {
         syncToolbarState(e);
-        void detectAutocomplete(e);
+        scheduleAutocomplete(e);
       },
     });
 
@@ -373,21 +424,45 @@
 
   onDestroy(() => {
     stopResize();
+    if (autocompleteTimer) {
+      clearTimeout(autocompleteTimer);
+      autocompleteTimer = null;
+    }
+    autocompleteSeq++;
+    for (const id of addedAttachmentIds) {
+      void api.cancelStagedAttachment(id).catch(() => {});
+    }
     editor?.destroy();
   });
 
   function closePopup() {
+    if (autocompleteTimer) {
+      clearTimeout(autocompleteTimer);
+      autocompleteTimer = null;
+    }
+    autocompleteSeq++;
     popupKind = null;
     popupQuery = "";
     popupTriggerRange = null;
     popupIndex = 0;
   }
 
+  function scheduleAutocomplete(ed: Editor) {
+    if (autocompleteTimer) clearTimeout(autocompleteTimer);
+    autocompleteTimer = setTimeout(() => {
+      autocompleteTimer = null;
+      if (!ed.isDestroyed) {
+        void detectAutocomplete(ed);
+      }
+    }, 100);
+  }
+
   async function detectAutocomplete(ed: Editor) {
-    if (sourceMode) {
+    if (sourceMode || ed.isDestroyed) {
       closePopup();
       return;
     }
+    const reqSeq = ++autocompleteSeq;
     const { state, view } = ed;
     const { from, empty } = state.selection;
     if (!empty || ed.isActive("codeBlock") || ed.isActive("code")) {
@@ -430,6 +505,7 @@
       updatePopupCoords();
       try {
         const list = await api.suggestTags(prefix, 10);
+        if (reqSeq !== autocompleteSeq || ed.isDestroyed) return;
         const normalized = prefix.replace(/\/+$/, "").replace(/\/+/g, "/");
         if (normalized && !list.includes(normalized)) {
           tagSuggestions = [normalized, ...list];
@@ -438,13 +514,14 @@
         }
         popupIndex = 0;
       } catch {
+        if (reqSeq !== autocompleteSeq) return;
         tagSuggestions = [];
       }
       return;
     }
 
     // 2. Check `@` memo reference trigger (skip if already complete `@memo:<26 chars>`)
-    const refMatch = textBefore.match(/(^|[^A-Za-z0-9_])@([^\s@]{0,24})$/);
+    const refMatch = textBefore.match(/(^|[^A-Za-z0-9_])@([^\s@]{0,32})$/);
     if (refMatch && !/^memo:[0-9A-Za-z]{26}$/.test(refMatch[2])) {
       const query = refMatch[2];
       const triggerFrom = from - query.length - 1;
@@ -453,13 +530,16 @@
       popupTriggerRange = { from: triggerFrom, to: from };
       updatePopupCoords();
       try {
-        refSuggestions = await api.listMemos({
+        const found = await api.listMemos({
           view: "all",
           search: query.trim() ? query.trim() : null,
           limit: 8,
         });
+        if (reqSeq !== autocompleteSeq || ed.isDestroyed) return;
+        refSuggestions = found;
         popupIndex = 0;
       } catch {
+        if (reqSeq !== autocompleteSeq) return;
         refSuggestions = [];
       }
       return;
@@ -529,7 +609,7 @@
       return;
     }
     if (editorHeight < 196) {
-      editorHeight = 196;
+      customHeight = 196;
     }
     editor
       ?.chain()
@@ -585,7 +665,7 @@
   function onResizeMove(e: PointerEvent) {
     if (!isResizing) return;
     const delta = e.clientY - resizeStartY;
-    editorHeight = Math.max(80, Math.min(620, Math.round(resizeStartHeight + delta)));
+    customHeight = Math.max(80, Math.min(620, Math.round(resizeStartHeight + delta)));
   }
 
   function stopResize() {
@@ -595,7 +675,7 @@
   }
 
   function resetResizeHeight() {
-    editorHeight = compact ? 88 : 120;
+    customHeight = null;
   }
 
   function triggerHash() {
@@ -616,24 +696,13 @@
 
   async function pickImageFiles() {
     try {
-      const selected = await openFileDialog({
-        multiple: true,
-        filters: [
-          {
-            name: "图片",
-            extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
-          },
-        ],
-      });
-      if (!selected) return;
-      const paths = Array.isArray(selected) ? selected : [selected];
-      for (const path of paths) {
-        const att = await api.stageAttachmentFile(path);
-        attachments = [...attachments, att];
-        addedAttachmentIds = [...addedAttachmentIds, att.id];
+      const staged = await api.pickAndStageAttachments();
+      if (staged.length > 0) {
+        attachments = [...attachments, ...staged];
+        addedAttachmentIds = [...addedAttachmentIds, ...staged.map((a) => a.id)];
       }
     } catch (e) {
-      console.error("pickImageFiles failed:", e);
+      onToast?.(`添加图片失败：${String(e)}`);
     }
   }
 
@@ -642,11 +711,11 @@
       if (!file.type.startsWith("image/")) continue;
       try {
         const buf = await file.arrayBuffer();
-        const att = await api.stageAttachmentBytes(Array.from(new Uint8Array(buf)));
+        const att = await api.stageAttachmentBytes(buf);
         attachments = [...attachments, att];
         addedAttachmentIds = [...addedAttachmentIds, att.id];
       } catch (e) {
-        console.error("stageAttachmentBytes failed:", e);
+        onToast?.(`添加图片失败：${String(e)}`);
       }
     }
   }
@@ -697,22 +766,27 @@
         addedAttachmentIds: [...addedAttachmentIds],
         removedAttachmentIds: [...removedAttachmentIds],
       });
+      // Mark staged attachments as committed so onDestroy does not cancel them.
+      addedAttachmentIds = [];
+      removedAttachmentIds = [];
       // Reset if this is the top capture composer (not inline edit)
       if (!showCancel) {
         rawMarkdown = "";
         attachments = [];
-        addedAttachmentIds = [];
-        removedAttachmentIds = [];
         editor?.commands.clearContent();
         closePopup();
       }
+    } catch (e) {
+      onToast?.(`保存失败：${String(e)}`);
     } finally {
       isSubmitting = false;
     }
   }
 
   async function handleCancel() {
-    for (const id of addedAttachmentIds) {
+    const pendingIds = [...addedAttachmentIds];
+    addedAttachmentIds = [];
+    for (const id of pendingIds) {
       try {
         await api.cancelStagedAttachment(id);
       } catch {
@@ -723,6 +797,7 @@
   }
 
   function handleSourceKeydown(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229) return;
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
       void handleSubmit();
@@ -741,7 +816,11 @@
     e.preventDefault();
     isDragOver = true;
   }}
-  ondragleave={() => (isDragOver = false)}
+  ondragleave={(e) => {
+    if (!containerEl?.contains(e.relatedTarget as Node | null)) {
+      isDragOver = false;
+    }
+  }}
   ondrop={handleDrop}
 >
   <!-- Floating Table Row/Col Toolbar -->
@@ -937,10 +1016,10 @@
   <!-- Bottom Toolbar (DESIGN.md 2.8) -->
   <div class="editor-toolbar">
     <div class="toolbar-left">
-      <button type="button" class="tool-btn" title="插入标签 (#)" onclick={triggerHash}>
+      <button type="button" class="tool-btn" title="插入标签 (#)" aria-label="插入标签" onclick={triggerHash}>
         <Hash size={15} />
       </button>
-      <button type="button" class="tool-btn" title="添加图片（支持拖拽 / 粘贴截图）" onclick={pickImageFiles}>
+      <button type="button" class="tool-btn" title="添加图片（支持拖拽 / 粘贴截图）" aria-label="添加图片" onclick={pickImageFiles}>
         <ImageIcon size={15} />
       </button>
 
@@ -951,6 +1030,7 @@
         class="tool-btn text-btn"
         class:active={showFormatBar}
         title="文字格式 (加粗/斜体/删除线/高亮/代码)"
+        aria-label="文字格式"
         disabled={sourceMode}
         onclick={() => (showFormatBar = !showFormatBar)}
       >
@@ -961,6 +1041,7 @@
         class="tool-btn"
         class:active={activeBullet}
         title="无序列表"
+        aria-label="无序列表"
         disabled={sourceMode}
         onclick={() => editor?.chain().focus().toggleBulletList().run()}
       >
@@ -971,6 +1052,7 @@
         class="tool-btn"
         class:active={activeOrdered}
         title="有序列表"
+        aria-label="有序列表"
         disabled={sourceMode}
         onclick={() => editor?.chain().focus().toggleOrderedList().run()}
       >
@@ -981,6 +1063,7 @@
         class="tool-btn"
         class:active={isInTable}
         title="插入极简表格 (3×2)"
+        aria-label="插入表格"
         onclick={insertTable}
       >
         <TableIcon size={15} />
@@ -988,7 +1071,7 @@
 
       <span class="tool-divider"></span>
 
-      <button type="button" class="tool-btn" title="引用历史卡片 (@)" onclick={triggerAtRef}>
+      <button type="button" class="tool-btn" title="引用历史卡片 (@)" aria-label="引用历史卡片" onclick={triggerAtRef}>
         <AtSign size={15} />
       </button>
       <button
@@ -996,6 +1079,7 @@
         class="tool-btn"
         class:active={sourceMode}
         title={sourceMode ? "切回即时渲染模式" : "切换纯文本 Markdown 源码模式"}
+        aria-label="切换 Markdown 源码模式"
         onclick={toggleSourceMode}
       >
         <FileCode2 size={15} />

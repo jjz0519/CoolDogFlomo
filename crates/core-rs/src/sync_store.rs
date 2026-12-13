@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fs;
 use std::path::PathBuf;
 
@@ -5,7 +6,8 @@ use chrono::Duration;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
+use crate::media::{extension_for_mime, sanitize_image_mime};
 use crate::models::{Attachment, Memo, MemoSource};
 use crate::parser::parse_content;
 use crate::store::{
@@ -18,7 +20,10 @@ use crate::sync::{
     RemoteSetting, RemoteTag, SyncCursor, SyncCursors, SyncPullResponse, SyncPushRequest,
     SyncPushResponse, SYNC_PUSH_BATCH_SIZE,
 };
-use crate::time::{format_utc_iso, now_utc_iso, parse_utc_iso, utc_to_local_year_month};
+use crate::time::{
+    compare_utc_iso, format_utc_iso, now_utc_iso, parse_utc_iso, utc_to_local_year_month,
+    validate_safe_id, validate_safe_setting_key,
+};
 
 impl CoolDogStore {
     /// Count pending local outbox mutations waiting to be pushed.
@@ -26,6 +31,23 @@ impl CoolDogStore {
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Count pending local attachments waiting to be uploaded to Drive.
+    pub fn count_pending_attachment_uploads(&self) -> CoreResult<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM attachments a
+             JOIN memos m ON m.id = a.memo_id
+             WHERE a.memo_id != ''
+               AND a.deleted_at IS NULL
+               AND m.purged_at IS NULL
+               AND (a.drive_file_id IS NULL OR a.thumb_drive_file_id IS NULL)
+               AND a.local_path IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(count.max(0) as u64)
     }
 
@@ -77,17 +99,33 @@ impl CoolDogStore {
     ) -> CoreResult<PushAckStats> {
         let tx = self.conn.unchecked_transaction()?;
 
-        // Watermark delete: never remove entries created after this batch was snapshotted.
-        tx.execute(
-            "DELETE FROM sync_outbox WHERE local_seq <= ?1",
-            [pushed_seq],
-        )?;
+        // Watermark delete: delete only acknowledged local_seq entries (and never entries created
+        // after `pushed_seq`). If a caller passes empty `results` (e.g. an empty ack in tests),
+        // fall back to deleting <= pushed_seq only when there are no results to verify.
+        if !resp.results.is_empty() {
+            for item in &resp.results {
+                if item.local_seq <= pushed_seq {
+                    tx.execute(
+                        "DELETE FROM sync_outbox WHERE local_seq = ?1",
+                        [item.local_seq],
+                    )?;
+                }
+            }
+        } else {
+            tx.execute(
+                "DELETE FROM sync_outbox WHERE local_seq <= ?1",
+                [pushed_seq],
+            )?;
+        }
 
-        // Record server_updated_at on acknowledged entities when no newer outbox entries exist.
+        // Record server_updated_at on acknowledged entities ONLY when no newer outbox entries exist.
         for item in &resp.results {
             if let Some(ref ts) = item.server_updated_at {
                 match item.status {
                     PushItemStatus::Applied | PushItemStatus::IgnoredTombstone => {
+                        if has_pending_outbox_tx(&tx, &item.entity_type, &item.entity_id)? {
+                            continue;
+                        }
                         match item.entity_type.as_str() {
                             "memos" => {
                                 tx.execute(
@@ -234,12 +272,15 @@ impl CoolDogStore {
             enqueued += 1;
         }
 
+        // Clear all old-server remote IDs and server_updated_at across every table so stale Drive
+        // file IDs or timestamps from a previous server never leak into the new server.
         tx.execute(
-            "UPDATE attachments SET drive_file_id = NULL, thumb_drive_file_id = NULL, server_updated_at = NULL
-             WHERE local_path IS NOT NULL AND deleted_at IS NULL",
+            "UPDATE attachments SET drive_file_id = NULL, thumb_drive_file_id = NULL, server_updated_at = NULL",
             [],
         )?;
         tx.execute("UPDATE memos SET server_updated_at = NULL", [])?;
+        tx.execute("UPDATE tags SET server_updated_at = NULL", [])?;
+        tx.execute("UPDATE settings SET server_updated_at = NULL", [])?;
 
         tx.commit()?;
         Ok(enqueued)
@@ -330,43 +371,62 @@ impl CoolDogStore {
     /// Also cancels and cleans up local files for unuploaded attachments whose memo was purged
     /// (or that were removed from their memo) before upload completed (Section 3.3.3).
     pub fn list_pending_attachment_uploads(&self, limit: u32) -> CoreResult<Vec<Attachment>> {
-        // Cancel & clean up unuploaded attachments that can never be shown again.
-        let abandoned: Vec<(String, Option<String>, Option<String>)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT a.id, a.local_path, a.local_thumb_path
-                 FROM attachments a
-                 LEFT JOIN memos m ON m.id = a.memo_id
-                 WHERE a.memo_id != ''
-                   AND a.drive_file_id IS NULL
-                   AND (
-                       a.deleted_at IS NOT NULL
-                       OR m.id IS NULL
-                       OR m.purged_at IS NOT NULL
-                   )",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
+        self.list_pending_attachment_uploads_after(None, limit)
+    }
 
-        for (att_id, p1, p2) in abandoned {
-            let _ = self.conn.execute(
-                "UPDATE attachments SET local_path = NULL, local_thumb_path = NULL WHERE id = ?1",
-                [&att_id],
-            );
-            if let Some(p) = p1 {
-                let _ = fs::remove_file(p);
-            }
-            if let Some(p) = p2 {
-                let _ = fs::remove_file(p);
+    /// Keyset-paginated variant (`a.id > after_id`) so failed uploads never starve later attachments.
+    pub fn list_pending_attachment_uploads_after(
+        &self,
+        after_id: Option<&str>,
+        limit: u32,
+    ) -> CoreResult<Vec<Attachment>> {
+        // Only clean up abandoned rows that still have non-null local paths (avoids re-scanning history).
+        if after_id.is_none() {
+            let abandoned: Vec<(String, Option<String>, Option<String>)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT a.id, a.local_path, a.local_thumb_path
+                     FROM attachments a
+                     LEFT JOIN memos m ON m.id = a.memo_id
+                     WHERE a.memo_id != ''
+                       AND a.drive_file_id IS NULL
+                       AND (a.local_path IS NOT NULL OR a.local_thumb_path IS NOT NULL)
+                       AND (
+                           a.deleted_at IS NOT NULL
+                           OR m.id IS NULL
+                           OR m.purged_at IS NOT NULL
+                       )",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+
+            if !abandoned.is_empty() {
+                let tx = self.conn.unchecked_transaction()?;
+                for (att_id, _, _) in &abandoned {
+                    tx.execute(
+                        "UPDATE attachments SET local_path = NULL, local_thumb_path = NULL WHERE id = ?1",
+                        [att_id],
+                    )?;
+                }
+                tx.commit()?;
+                for (_, p1, p2) in abandoned {
+                    if let Some(p) = p1 {
+                        let _ = fs::remove_file(p);
+                    }
+                    if let Some(p) = p2 {
+                        let _ = fs::remove_file(p);
+                    }
+                }
             }
         }
 
+        let after_cursor = after_id.unwrap_or("");
         let mut stmt = self.conn.prepare(
             "SELECT a.id, a.memo_id, a.mime_type, a.width, a.height, a.size_bytes, a.sha256,
                     a.drive_file_id, a.thumb_drive_file_id, a.drive_rel_path,
@@ -374,6 +434,7 @@ impl CoolDogStore {
              FROM attachments a
              JOIN memos m ON m.id = a.memo_id
              WHERE a.memo_id != ''
+               AND a.id > ?1
                AND a.deleted_at IS NULL
                AND m.purged_at IS NULL
                AND (a.drive_file_id IS NULL OR a.thumb_drive_file_id IS NULL)
@@ -385,9 +446,9 @@ impl CoolDogStore {
                )
                AND a.local_path IS NOT NULL
              ORDER BY a.id ASC
-             LIMIT ?1",
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map([limit as i64], row_to_attachment)?;
+        let rows = stmt.query_map(params![after_cursor, limit as i64], row_to_attachment)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -418,6 +479,7 @@ impl CoolDogStore {
         thumb: bool,
         bytes: &[u8],
     ) -> CoreResult<PathBuf> {
+        validate_safe_id(id, "attachment_id")?;
         let att = self.get_attachment(id)?;
         let (year, month) = parse_year_month_from_rel_path(&att.drive_rel_path).unwrap_or_else(|| {
             utc_to_local_year_month(&att.updated_at, crate::time::BUCKET_TIMEZONE)
@@ -430,13 +492,31 @@ impl CoolDogStore {
             .join(format!("{month:02}"));
         fs::create_dir_all(&target_dir)?;
 
+        let ext = extension_for_mime(&att.mime_type);
         let filename = if thumb {
-            format!("{id}_thumb.webp")
+            format!("{id}_thumb.{ext}")
         } else {
-            format!("{id}.webp")
+            format!("{id}.{ext}")
         };
-        let target_path = target_dir.join(filename);
-        fs::write(&target_path, bytes)?;
+        let target_path = target_dir.join(&filename);
+        let canon_root = fs::canonicalize(&self.attachments_dir)?;
+        let canon_dir = fs::canonicalize(&target_dir)?;
+        if !canon_dir.starts_with(&canon_root) {
+            return Err(CoreError::InvalidArgument(
+                "attachment target directory escapes attachments_dir".into(),
+            ));
+        }
+
+        // Write via sibling temp file and rename to avoid partially-written cache files on concurrent downloads.
+        let tmp_name = format!(".{filename}.{}.tmp", crate::time::next_ulid());
+        let tmp_path = target_dir.join(tmp_name);
+        fs::write(&tmp_path, bytes)?;
+        if let Err(err) = fs::rename(&tmp_path, &target_path) {
+            // On Windows, rename fails if target already exists; fall back to direct write + cleanup.
+            let write_res = fs::write(&target_path, bytes);
+            let _ = fs::remove_file(&tmp_path);
+            write_res.map_err(|_| err)?;
+        }
         let path_str = target_path.to_string_lossy().to_string();
 
         if thumb {
@@ -507,6 +587,11 @@ fn upsert_remote_attachment_tx(
     att: &RemoteAttachment,
     files_to_delete: &mut Vec<String>,
 ) -> CoreResult<()> {
+    validate_safe_id(&att.id, "attachment.id")?;
+    if !att.memo_id.is_empty() {
+        validate_safe_id(&att.memo_id, "attachment.memo_id")?;
+    }
+    let safe_mime = sanitize_image_mime(&att.mime_type);
     let existing_paths: Option<(Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT local_path, local_thumb_path FROM attachments WHERE id = ?1",
@@ -553,7 +638,7 @@ fn upsert_remote_attachment_tx(
         params![
             att.id,
             att.memo_id,
-            att.mime_type,
+            safe_mime,
             att.width,
             att.height,
             att.size_bytes as i64,
@@ -576,6 +661,13 @@ fn upsert_remote_memo_tx(
     memo: &RemoteMemo,
     files_to_delete: &mut Vec<String>,
 ) -> CoreResult<()> {
+    validate_safe_id(&memo.id, "memo.id")?;
+    if let Some(ref pid) = memo.annotation_of {
+        validate_safe_id(pid, "memo.annotation_of")?;
+    }
+    for att_id in &memo.attachment_ids {
+        validate_safe_id(att_id, "memo.attachment_id")?;
+    }
     let flags_json = serde_json::to_string(&memo.flag_updated_at)?;
 
     if memo.purged_at.is_some() {
@@ -617,7 +709,7 @@ fn upsert_remote_memo_tx(
                 updated_at = excluded.updated_at,
                 server_updated_at = excluded.server_updated_at,
                 deleted_at = COALESCE(excluded.deleted_at, excluded.purged_at),
-                purged_at = excluded.purged_at",
+                purged_at = COALESCE(memos.purged_at, excluded.purged_at)",
             params![
                 memo.id,
                 flags_json,
@@ -638,6 +730,18 @@ fn upsert_remote_memo_tx(
             params![memo.purged_at, memo.id],
         )?;
         delete_fts_tx(tx, &memo.id)?;
+        return Ok(());
+    }
+
+    // Monotonic tombstone protection: never resurrect a locally purged tombstone from a stale remote snapshot.
+    let local_purged: Option<Option<String>> = tx
+        .query_row(
+            "SELECT purged_at FROM memos WHERE id = ?1",
+            [&memo.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if matches!(local_purged, Some(Some(_))) {
         return Ok(());
     }
 
@@ -662,7 +766,8 @@ fn upsert_remote_memo_tx(
             server_updated_at = excluded.server_updated_at,
             deleted_at = excluded.deleted_at,
             purged_at = NULL,
-            source = excluded.source",
+            source = excluded.source
+         WHERE memos.purged_at IS NULL",
         params![
             memo.id,
             memo.content,
@@ -746,6 +851,7 @@ fn upsert_remote_setting_tx(
     tx: &rusqlite::Transaction<'_>,
     setting: &RemoteSetting,
 ) -> CoreResult<()> {
+    validate_safe_setting_key(&setting.key)?;
     let serialized = serde_json::to_string(&setting.value)?;
     tx.execute(
         "INSERT INTO settings (key, value, updated_at, server_updated_at)
@@ -769,9 +875,34 @@ fn save_cursor_tx(
     collection: &str,
     cursor: &SyncCursor,
 ) -> CoreResult<()> {
-    if cursor.server_updated_at.is_none() && cursor.last_id.is_none() {
+    let Some(ref new_ts) = cursor.server_updated_at else {
         return Ok(());
+    };
+
+    // Never regress an existing cursor (e.g. when a 5-second rewound idle pull echoes back the
+    // rewound request cursor). Advance only when `(new_ts, new_id)` is strictly greater.
+    let existing: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT server_updated_at, last_id FROM sync_cursors WHERE collection = ?1",
+            [collection],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((Some(old_ts), old_id)) = existing {
+        let ord = compare_utc_iso(new_ts, &old_ts).then_with(|| {
+            match (cursor.last_id.as_deref(), old_id.as_deref()) {
+                (Some(ni), Some(oi)) => ni.cmp(oi),
+                (Some(_), None) => Ordering::Greater,
+                (None, Some(_)) => Ordering::Less,
+                (None, None) => Ordering::Equal,
+            }
+        });
+        if ord != Ordering::Greater {
+            return Ok(());
+        }
     }
+
     tx.execute(
         "INSERT INTO sync_cursors (collection, server_updated_at, last_id)
          VALUES (?1, ?2, ?3)

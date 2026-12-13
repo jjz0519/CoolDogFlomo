@@ -2,24 +2,35 @@
 # Build from repository root:
 #   docker build -f infra/cloudrun/Dockerfile -t cooldog-server .
 
-FROM rust:1.86-bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 
 WORKDIR /app
 
-# Copy workspace manifests first for dependency caching
+# Copy workspace manifests first and pre-build dependencies with dummy targets for Docker layer caching
 COPY Cargo.toml Cargo.lock ./
 COPY crates/core-rs/Cargo.toml crates/core-rs/Cargo.toml
 COPY crates/core-uniffi/Cargo.toml crates/core-uniffi/Cargo.toml
 COPY crates/server/Cargo.toml crates/server/Cargo.toml
 
-# Copy sources
+RUN mkdir -p crates/core-rs/src crates/core-uniffi/src crates/server/src/bin \
+    && echo "pub fn _stub() {}" > crates/core-rs/src/lib.rs \
+    && echo "pub fn _stub() {}" > crates/core-uniffi/src/lib.rs \
+    && echo "pub fn _stub() {}" > crates/server/src/lib.rs \
+    && echo "fn main() {}" > crates/server/src/main.rs \
+    && echo "fn main() {}" > crates/server/src/bin/verify_gcp.rs \
+    && echo "fn main() {}" > crates/server/src/bin/restore_backup.rs \
+    && echo "fn main() {}" > crates/server/src/bin/drive_oauth.rs \
+    && cargo build --release --locked -p cooldog-server --bin cooldog-server \
+    && rm -rf crates/core-rs/src crates/core-uniffi/src crates/server/src
+
+# Copy real sources and build final binary
 COPY crates/core-rs crates/core-rs
 COPY crates/core-uniffi crates/core-uniffi
 COPY crates/server crates/server
 COPY shared shared
 
-# Build release binary for cooldog-server
-RUN cargo build --release -p cooldog-server --bin cooldog-server
+RUN touch crates/core-rs/src/lib.rs crates/server/src/lib.rs crates/server/src/main.rs \
+    && cargo build --release --locked -p cooldog-server --bin cooldog-server
 
 FROM debian:bookworm-slim AS runtime
 

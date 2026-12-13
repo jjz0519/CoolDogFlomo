@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use core_rs::{
-    parse_content, CoolDogStore, CoreError, CreateMemoInput, HeatmapDay, ListMemosQuery,
+    parse_content, CoolDogStore, CoreError, CreateMemoInput, HeatmapDay, ListMemosQuery, Memo,
     MemoDetail, MemoViewFilter, OverviewStats, TagTreeNode, UpdateMemoInput,
 };
 use thiserror::Error;
@@ -50,21 +50,27 @@ pub struct FfiMemo {
     pub deleted_at: Option<String>,
 }
 
+impl From<Memo> for FfiMemo {
+    fn from(m: Memo) -> Self {
+        Self {
+            id: m.id,
+            content: m.content,
+            content_hash: m.content_hash,
+            tags: m.tags,
+            referenced_ids: m.referenced_ids,
+            annotation_of: m.annotation_of,
+            is_pinned: m.is_pinned,
+            is_starred: m.is_starred,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            deleted_at: m.deleted_at,
+        }
+    }
+}
+
 impl From<MemoDetail> for FfiMemo {
     fn from(d: MemoDetail) -> Self {
-        Self {
-            id: d.memo.id,
-            content: d.memo.content,
-            content_hash: d.memo.content_hash,
-            tags: d.memo.tags,
-            referenced_ids: d.memo.referenced_ids,
-            annotation_of: d.memo.annotation_of,
-            is_pinned: d.memo.is_pinned,
-            is_starred: d.memo.is_starred,
-            created_at: d.memo.created_at,
-            updated_at: d.memo.updated_at,
-            deleted_at: d.memo.deleted_at,
-        }
+        Self::from(d.memo)
     }
 }
 
@@ -185,12 +191,12 @@ impl CoolDogClient {
     ) -> Result<Vec<FfiMemo>, FfiError> {
         let guard = self.lock_store()?;
         let tags = tag.into_iter().collect();
-        let list = guard.list_memos(&ListMemosQuery {
+        let list = guard.list_memos_light(&ListMemosQuery {
             view: MemoViewFilter::All,
             tags,
             date,
             search,
-            limit: Some(limit),
+            limit: Some(limit.clamp(1, 500)),
             ..Default::default()
         })?;
         Ok(list.into_iter().map(FfiMemo::from).collect())

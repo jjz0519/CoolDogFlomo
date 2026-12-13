@@ -24,6 +24,7 @@
     "@tiptap/extension-table-row": "^2.11.5",
     "@tiptap/pm": "^2.11.5",
     "@tiptap/starter-kit": "^2.11.5",
+    "dompurify": "^3.5.1",
     "lucide-svelte": "^0.475.0",
     "marked": "^15.0.6",
     "svelte": "^5.20.0"

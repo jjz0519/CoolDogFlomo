@@ -2,8 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
-use core_rs::time::{format_utc_iso, parse_utc_iso, BUCKET_TIMEZONE};
+use chrono::Utc;
+use core_rs::time::{
+    compare_utc_iso, format_utc_iso, normalize_utc_iso, validate_safe_setting_key, BUCKET_TIMEZONE,
+};
 use core_rs::{
     tag_doc_id, PushItemResult, PushItemStatus, PushMutation, RemoteAttachment, RemoteMemo,
     RemoteSetting, RemoteTag, SyncCursor, WebhookMemoRequest, WebhookMemoResponse,
@@ -13,10 +15,11 @@ use tokio::sync::RwLock;
 
 use crate::error::ServerResult;
 use crate::repository::{
-    build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, BackupSnapshot,
-    CloudAttachment, CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome,
-    MemoPushOutcome, PullPage, SystemState,
+    build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, CloudAttachment,
+    CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome, MemoPushOutcome, PullPage,
+    SystemState,
 };
+pub use crate::service::backup::is_backup_due;
 
 #[derive(Default)]
 struct MemoryState {
@@ -148,9 +151,11 @@ impl CloudRepository for MemoryRepository {
 
         for att_id in transition.attachments_to_soft_delete {
             if let Some(att) = guard.attachments.get_mut(&att_id) {
-                att.remote.deleted_at = Some(server_ts.clone());
-                att.remote.updated_at = server_ts.clone();
-                att.remote.server_updated_at = server_ts.clone();
+                if att.remote.memo_id == mutation.entity_id {
+                    att.remote.deleted_at = Some(server_ts.clone());
+                    att.remote.updated_at = server_ts.clone();
+                    att.remote.server_updated_at = server_ts.clone();
+                }
             }
         }
 
@@ -187,12 +192,10 @@ impl CloudRepository for MemoryRepository {
             .to_string();
         let doc_id = tag_doc_id(&path);
         let server_ts = guard.next_server_ts();
-        let incoming_updated = mutation
-            .payload
-            .get("updated_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&server_ts)
-            .to_string();
+        let incoming_updated = match mutation.payload.get("updated_at").and_then(|v| v.as_str()) {
+            Some(ts) => normalize_utc_iso(ts)?,
+            None => "1970-01-01T00:00:00.000Z".to_string(),
+        };
 
         if let Some(ext) = guard.tags.get(&doc_id) {
             if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
@@ -215,11 +218,17 @@ impl CloudRepository for MemoryRepository {
             .get("is_pinned")
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| guard.tags.get(&doc_id).map(|t| t.is_pinned).unwrap_or(false));
-        let deleted_at = mutation
-            .payload
-            .get("deleted_at")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        let deleted_at = if mutation.payload.get("deleted_at").is_some() {
+            match mutation.payload.get("deleted_at").and_then(|v| v.as_str()) {
+                Some(ts) => Some(normalize_utc_iso(ts)?),
+                None => None,
+            }
+        } else {
+            guard
+                .tags
+                .get(&doc_id)
+                .and_then(|t| t.deleted_at.clone())
+        };
 
         guard.tags.insert(
             doc_id,
@@ -256,18 +265,17 @@ impl CloudRepository for MemoryRepository {
             .and_then(|v| v.as_str())
             .unwrap_or(&mutation.entity_id)
             .to_string();
+        validate_safe_setting_key(&key)?;
         let value = mutation
             .payload
             .get("value")
             .cloned()
             .unwrap_or(Value::Null);
         let server_ts = guard.next_server_ts();
-        let incoming_updated = mutation
-            .payload
-            .get("updated_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&server_ts)
-            .to_string();
+        let incoming_updated = match mutation.payload.get("updated_at").and_then(|v| v.as_str()) {
+            Some(ts) => normalize_utc_iso(ts)?,
+            None => "1970-01-01T00:00:00.000Z".to_string(),
+        };
 
         if let Some(ext) = guard.settings.get(&key) {
             if !is_newer_ts(Some(&incoming_updated), Some(&ext.updated_at)) {
@@ -389,11 +397,29 @@ impl CloudRepository for MemoryRepository {
         let server_ts = guard.next_server_ts();
         att.remote.server_updated_at = server_ts.clone();
         let memo_id = att.remote.memo_id.clone();
+
+        // Guard against TOCTOU race during Drive upload: if the parent memo was purged or removed
+        // this attachment while uploading, persist as deleted (`drive_deleted_at: None`) so flush
+        // cleans up the Drive files instead of orphaning them.
+        if mark_memo_month_dirty && att.remote.deleted_at.is_none() && !memo_id.is_empty() {
+            let still_attached = guard
+                .memos
+                .get(&memo_id)
+                .is_some_and(|m| {
+                    m.remote.purged_at.is_none() && m.remote.attachment_ids.contains(&att.remote.id)
+                });
+            if !still_attached {
+                att.remote.deleted_at = Some(server_ts.clone());
+                att.remote.updated_at = server_ts.clone();
+                att.drive_deleted_at = None;
+            }
+        }
+
         guard
             .attachments
             .insert(att.remote.id.clone(), att.clone());
 
-        if mark_memo_month_dirty && !memo_id.is_empty() {
+        if mark_memo_month_dirty && att.remote.deleted_at.is_none() && !memo_id.is_empty() {
             if let Some(created_at) = guard.memos.get(&memo_id).map(|m| m.remote.created_at.clone())
             {
                 if let Some(ym) = memo_year_month(&created_at, BUCKET_TIMEZONE) {
@@ -558,7 +584,7 @@ impl CloudRepository for MemoryRepository {
             });
         entry.drive_file_id = Some(drive_file_id.to_string());
         let keep_dirty = match (expected_dirty_since, entry.dirty_since.as_deref()) {
-            (Some(exp), Some(cur)) => cur > exp,
+            (Some(exp), Some(cur)) => cur != exp,
             (None, Some(_)) => true,
             _ => false,
         };
@@ -642,25 +668,6 @@ impl CloudRepository for MemoryRepository {
         Ok(())
     }
 
-    async fn export_all_for_backup(&self) -> ServerResult<BackupSnapshot> {
-        let guard = self.state.read().await;
-        let mut memos: Vec<RemoteMemo> = guard.memos.values().map(|m| m.remote.clone()).collect();
-        memos.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut attachments: Vec<RemoteAttachment> =
-            guard.attachments.values().map(|a| a.remote.clone()).collect();
-        attachments.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut tags: Vec<RemoteTag> = guard.tags.values().cloned().collect();
-        tags.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut settings: Vec<RemoteSetting> = guard.settings.values().cloned().collect();
-        settings.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(BackupSnapshot {
-            memos,
-            attachments,
-            tags,
-            settings,
-        })
-    }
-
     async fn restore_memo(&self, mut memo: RemoteMemo) -> ServerResult<()> {
         let mut guard = self.state.write().await;
         let server_ts = guard.next_server_ts();
@@ -683,12 +690,13 @@ impl CloudRepository for MemoryRepository {
         let mut guard = self.state.write().await;
         let server_ts = guard.next_server_ts();
         att.server_updated_at = server_ts;
+        let drive_deleted_at = att.deleted_at.clone();
         let id = att.id.clone();
         guard.attachments.insert(
             id,
             CloudAttachment {
                 remote: att,
-                drive_deleted_at: None,
+                drive_deleted_at,
             },
         );
         Ok(())
@@ -727,15 +735,17 @@ fn paginate_sorted<T>(
     cursor: &SyncCursor,
     limit: u32,
 ) -> PullPage<T> {
-    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rows.sort_by(|a, b| compare_utc_iso(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
 
     let filtered: Vec<(String, String, T)> = rows
         .into_iter()
         .filter(|(ts, id, _)| match (&cursor.server_updated_at, &cursor.last_id) {
             (None, _) => true,
-            (Some(c_ts), None) => ts.as_str() >= c_ts.as_str(),
+            (Some(c_ts), None) => !compare_utc_iso(ts, c_ts).is_lt(),
             (Some(c_ts), Some(c_id)) => {
-                (ts.as_str(), id.as_str()) > (c_ts.as_str(), c_id.as_str())
+                compare_utc_iso(ts, c_ts)
+                    .then_with(|| id.as_str().cmp(c_id.as_str()))
+                    .is_gt()
             }
         })
         .collect();
@@ -758,18 +768,4 @@ fn paginate_sorted<T>(
         next_cursor,
         has_more,
     }
-}
-
-/// Helper for tests / callers checking whether a weekly backup is due (>= 7 days since `last_backup_at`).
-pub fn is_backup_due(last_backup_at: Option<&str>, now_iso: &str) -> bool {
-    let Some(last) = last_backup_at else {
-        return true;
-    };
-    let Ok(last_dt) = parse_utc_iso(last) else {
-        return true;
-    };
-    let Ok(now_dt) = parse_utc_iso(now_iso) else {
-        return true;
-    };
-    now_dt - last_dt >= Duration::days(7)
 }

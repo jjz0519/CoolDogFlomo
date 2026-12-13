@@ -54,19 +54,45 @@
     return padded;
   }
 
+  let currentYearMonthCells = $derived.by(() => {
+    if (!currentYearStats) return [];
+    return currentYearStats.months.map((m) => ({
+      month: m,
+      cells: buildMonthCells(m),
+    }));
+  });
+
+  let yearViewRows = $derived.by(() => {
+    if (!stats) return [];
+    return stats.years.map((y) => ({
+      yearStats: y,
+      days: buildYearDays(y.year, y.months),
+    }));
+  });
+
   function pickDate(date: string) {
     onSelectDate(date);
     onClose();
   }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    }
+  }
 </script>
 
+<svelte:window onkeydown={handleWindowKeydown} />
+
+<!-- svelte-ignore a11y_click_events_have_key_events -->
 <div
   class="stats-backdrop"
   role="dialog"
   aria-modal="true"
   tabindex="-1"
   onclick={onClose}
-  onkeydown={(e) => e.key === "Escape" && onClose()}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -75,7 +101,7 @@
     <header class="stats-head">
       <div class="head-spacer"></div>
       <h3>记录统计</h3>
-      <button type="button" class="close-btn" title="关闭 (Esc)" onclick={onClose}>
+      <button type="button" class="close-btn" title="关闭 (Esc)" aria-label="关闭统计" onclick={onClose}>
         <X size={18} />
       </button>
     </header>
@@ -120,7 +146,8 @@
         </div>
 
         <div class="months-grid">
-          {#each currentYearStats.months as m (`${m.year}-${m.month}`)}
+          {#each currentYearMonthCells as item (`${item.month.year}-${item.month.month}`)}
+            {@const m = item.month}
             <section class="month-card">
               <div class="mc-title">{m.month} 月</div>
               <div class="mc-stats">
@@ -138,7 +165,7 @@
               </div>
 
               <div class="mc-days">
-                {#each buildMonthCells(m) as cell, idx (idx)}
+                {#each item.cells as cell, idx (idx)}
                   {#if cell}
                     <div class="mc-day-slot">
                       <span class="mc-day-num">{cell.dayNum}</span>
@@ -165,8 +192,9 @@
       {:else}
         <!-- Year Mode -->
         <div class="years-list">
-          {#each stats.years as y (y.year)}
-            {@const yearDays = buildYearDays(y.year, y.months)}
+          {#each yearViewRows as row (row.yearStats.year)}
+            {@const y = row.yearStats}
+            {@const yearDays = row.days}
             <section class="year-card">
               <div class="yc-head">
                 <span class="yc-title">{y.year} 年</span>

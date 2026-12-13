@@ -140,11 +140,24 @@ pub fn fs_document_to_json(doc: &Value) -> ServerResult<(String, Map<String, Val
     Ok((doc_id, map))
 }
 
-/// Normalize Firestore's nanosecond RFC 3339 timestamps (e.g. `2026-12-12T10:00:00.123456789Z` or `...Z`)
-/// to canonical millisecond precision `YYYY-MM-DDTHH:MM:SS.fffZ` used throughout CoolDogFlomo.
+/// Normalize Firestore's RFC 3339 timestamps to canonical UTC ISO while **preserving sub-millisecond
+/// microsecond/nanosecond precision** when non-zero!
+///
+/// Preserving full precision is critical for Firestore `startAt` cursor pagination: Firestore
+/// `REQUEST_TIME` writes microsecond timestamps (e.g. `.123456Z`). Floor-truncating to `.123Z`
+/// makes `startAt(.123000Z, doc_id, before=false)` strictly less than `(.123456Z, doc_id)`,
+/// causing infinite pagination loops and perpetual duplicate pulls.
 pub fn normalize_fs_timestamp(raw: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return core_rs::time::format_utc_iso(dt.with_timezone(&chrono::Utc));
+        let utc = dt.with_timezone(&chrono::Utc);
+        let subsec = utc.timestamp_subsec_nanos();
+        if subsec % 1_000_000 == 0 {
+            return core_rs::time::format_utc_iso(utc);
+        } else if subsec % 1_000 == 0 {
+            return utc.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
+        } else {
+            return utc.format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string();
+        }
     }
     raw.to_string()
 }
@@ -183,7 +196,18 @@ mod tests {
         assert_eq!(decoded["count"], json!(42));
         assert_eq!(decoded["pinned"], json!(true));
         assert_eq!(decoded["tags"], json!(["工具", "工具/笔记"]));
-        assert_eq!(decoded["server_updated_at"], json!("2026-12-12T10:00:00.123Z"));
+        assert_eq!(
+            decoded["server_updated_at"],
+            json!("2026-12-12T10:00:00.123456Z")
+        );
         assert_eq!(decoded["deleted_at"], Value::Null);
+        assert_eq!(
+            normalize_fs_timestamp("2026-12-12T10:00:00Z"),
+            "2026-12-12T10:00:00.000Z"
+        );
+        assert_eq!(
+            normalize_fs_timestamp("2026-12-12T10:00:00.123456789Z"),
+            "2026-12-12T10:00:00.123456789Z"
+        );
     }
 }

@@ -282,6 +282,9 @@ pub struct SyncReport {
     /// Server records applied from the push response (see `SyncPushResponse::server_memos`).
     #[serde(default)]
     pub server_records_applied: usize,
+    /// True if a push/pull loop reached its per-cycle safety cap with more data remaining.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 impl SyncReport {

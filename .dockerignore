@@ -1,0 +1,15 @@
+.git/
+target/
+apps/
+docs/
+scripts/
+node_modules/
+secrets.json
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+*.log

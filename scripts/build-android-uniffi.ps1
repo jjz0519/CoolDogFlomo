@@ -1,16 +1,17 @@
 param(
-    [string]$NdkHome = $env:ANDROID_NDK_HOME
+    [string]$NdkHome = $env:ANDROID_NDK_HOME,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = "Stop"
 
 if (-not $NdkHome) {
     $candidates = @(
-        "E:\softwares\Android-SDK\ndk\android-ndk-r27c",
-        "$env:LOCALAPPDATA\Android\Sdk\ndk\android-ndk-r27c"
+        "$env:LOCALAPPDATA\Android\Sdk\ndk\android-ndk-r27c",
+        "$env:ANDROID_HOME\ndk\android-ndk-r27c"
     )
     foreach ($c in $candidates) {
-        if (Test-Path $c) { $NdkHome = $c; break }
+        if ($c -and (Test-Path $c)) { $NdkHome = $c; break }
     }
 }
 
@@ -32,7 +33,14 @@ $env:AR_aarch64_linux_android = $ArExe
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $ClangCmd
 
 Write-Host "Cross-compiling core-uniffi for aarch64-linux-android using $ClangCmd..."
-cargo build -p core-uniffi --target aarch64-linux-android --release --offline
+$cargoArgs = @("build", "-p", "core-uniffi", "--target", "aarch64-linux-android", "--release")
+if ($Offline) {
+    $cargoArgs += "--offline"
+}
+& cargo @cargoArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build failed with exit code $LASTEXITCODE"
+}
 
 $SoPath = "target\aarch64-linux-android\release\libcore_uniffi.so"
 if (-not (Test-Path $SoPath)) {

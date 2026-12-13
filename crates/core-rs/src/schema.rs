@@ -1,12 +1,13 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 pub fn init_schema(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
         r#"
+        PRAGMA busy_timeout = 5000;
         PRAGMA foreign_keys = ON;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
@@ -15,7 +16,27 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        "#,
+    )?;
 
+    let existing_version: i32 = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+
+    if existing_version > SCHEMA_VERSION {
+        return Err(CoreError::InvalidArgument(format!(
+            "database schema version {existing_version} is newer than supported version {SCHEMA_VERSION}; please upgrade CoolDogFlomo"
+        )));
+    }
+
+    conn.execute_batch(
+        r#"
         CREATE TABLE IF NOT EXISTS memos (
             id TEXT PRIMARY KEY,
             content TEXT NOT NULL,
@@ -82,6 +103,7 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
             FOREIGN KEY (memo_id) REFERENCES memos(id) ON DELETE CASCADE,
             FOREIGN KEY (attachment_id) REFERENCES attachments(id) ON DELETE CASCADE
         );
+        CREATE INDEX IF NOT EXISTS idx_memo_attachments_att ON memo_attachments(attachment_id);
 
         CREATE TABLE IF NOT EXISTS tags (
             path TEXT PRIMARY KEY,
@@ -96,6 +118,12 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
             value TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             server_updated_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS daily_review_cache (
+            date TEXT PRIMARY KEY,
+            rule_hash TEXT NOT NULL,
+            items_json TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS sync_outbox (
@@ -123,19 +151,20 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
         "#,
     )?;
 
-    migrate_schema(conn)?;
-
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    migrate_schema_tx(&tx, existing_version)?;
+    tx.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
         [SCHEMA_VERSION.to_string()],
     )?;
+    tx.commit()?;
 
     Ok(())
 }
 
-fn migrate_schema(conn: &Connection) -> CoreResult<()> {
+fn migrate_schema_tx(tx: &rusqlite::Transaction<'_>, existing_version: i32) -> CoreResult<()> {
     let has_source_col = {
-        let mut stmt = conn.prepare("PRAGMA table_info(memos)")?;
+        let mut stmt = tx.prepare("PRAGMA table_info(memos)")?;
         let mut rows = stmt.query([])?;
         let mut found = false;
         while let Some(row) = rows.next()? {
@@ -149,16 +178,27 @@ fn migrate_schema(conn: &Connection) -> CoreResult<()> {
     };
 
     if !has_source_col {
-        conn.execute(
+        tx.execute(
             "ALTER TABLE memos ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
             [],
         )?;
     }
 
-    conn.execute(
+    tx.execute(
         "CREATE INDEX IF NOT EXISTS idx_memos_source ON memos(source)",
         [],
     )?;
+
+    // v3: align memos_fts.rowid with memos.rowid so FTS5 deletes & upserts are O(log N) instead of full scans.
+    if existing_version < 3 {
+        tx.execute("DELETE FROM memos_fts", [])?;
+        tx.execute(
+            "INSERT INTO memos_fts (rowid, memo_id, content)
+             SELECT rowid, id, content FROM memos
+             WHERE deleted_at IS NULL AND purged_at IS NULL",
+            [],
+        )?;
+    }
 
     Ok(())
 }

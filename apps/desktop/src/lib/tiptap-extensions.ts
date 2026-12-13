@@ -19,10 +19,10 @@ export const MemoRefNode = Node.create({
 
   addAttributes() {
     return {
-      id: { default: "" },
-      date: { default: "" },
-      preview: { default: "" },
-      deleted: { default: false },
+      id: { default: "", rendered: false },
+      date: { default: "", rendered: false },
+      preview: { default: "", rendered: false },
+      deleted: { default: false, rendered: false },
     };
   },
 
@@ -145,7 +145,9 @@ export const TrailingParagraphExtension = Extension.create({
             const paragraph = newState.schema.nodes.paragraph;
             if (!paragraph) return null;
             const endPos = newState.doc.content.size;
-            return newState.tr.insert(endPos, paragraph.create());
+            return newState.tr
+              .insert(endPos, paragraph.create())
+              .setMeta("addToHistory", false);
           }
           return null;
         },
@@ -156,9 +158,64 @@ export const TrailingParagraphExtension = Extension.create({
 
 const highlightPluginKey = new PluginKey("cooldogSyntaxHighlight");
 
+function buildSyntaxDecorations(doc: Parameters<typeof DecorationSet.create>[0]): DecorationSet {
+  const decorations: Decoration[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name === "codeBlock") {
+      return false;
+    }
+    if (!node.isTextblock) return true;
+
+    // Collect text segments with exact doc positions, skipping only inline code marks
+    // (link labels can legitimately contain tags/refs, matching core-rs/src/parser.rs).
+    let blockText = "";
+    const posMap: number[] = [];
+    node.forEach((child, offset) => {
+      if (child.isText && child.text) {
+        const hasCodeMark = child.marks.some((m) => m.type.name === "code");
+        const childStart = pos + 1 + offset;
+        for (let idx = 0; idx < child.text.length; idx++) {
+          blockText += hasCodeMark ? " " : child.text[idx];
+          posMap.push(childStart + idx);
+        }
+      } else {
+        blockText += " ";
+        posMap.push(pos + 1 + offset);
+      }
+    });
+
+    if (!blockText.includes("#") && !blockText.includes("@memo:")) {
+      return false;
+    }
+
+    const parsed = parseContent(blockText);
+    for (const span of parsed.tagSpans) {
+      const from = posMap[span.start];
+      const to = posMap[span.end - 1] + 1;
+      if (from !== undefined && to !== undefined && to > from) {
+        decorations.push(
+          Decoration.inline(from, to, { class: "editor-tag-pill" })
+        );
+      }
+    }
+    for (const span of parsed.refSpans) {
+      const from = posMap[span.start];
+      const to = posMap[span.end - 1] + 1;
+      if (from !== undefined && to !== undefined && to > from) {
+        decorations.push(
+          Decoration.inline(from, to, { class: "editor-ref-pill" })
+        );
+      }
+    }
+    return false;
+  });
+  return DecorationSet.create(doc, decorations);
+}
+
 /**
  * ProseMirror Decoration extension that highlights `#tags` and `@memo:<ULID>`
  * live in the editor using the exact same `parseContent` parser as core-rs.
+ * Caches DecorationSet in plugin state so selection-only transactions do zero work.
  */
 export const SyntaxHighlightExtension = Extension.create({
   name: "cooldogSyntaxHighlight",
@@ -166,60 +223,18 @@ export const SyntaxHighlightExtension = Extension.create({
     return [
       new Plugin({
         key: highlightPluginKey,
+        state: {
+          init(_config, state) {
+            return buildSyntaxDecorations(state.doc);
+          },
+          apply(tr, oldSet, _oldState, newState) {
+            if (!tr.docChanged) return oldSet;
+            return buildSyntaxDecorations(newState.doc);
+          },
+        },
         props: {
           decorations(state) {
-            const decorations: Decoration[] = [];
-            state.doc.descendants((node, pos) => {
-              if (node.type.name === "codeBlock") {
-                return false;
-              }
-              if (!node.isTextblock) return true;
-
-              // Collect text segments with exact doc positions, skipping inline code marks
-              let blockText = "";
-              const posMap: number[] = [];
-              node.forEach((child, offset) => {
-                if (child.isText && child.text) {
-                  const hasCodeMark = child.marks.some((m) => m.type.name === "code");
-                  const hasLinkMark = child.marks.some((m) => m.type.name === "link");
-                  const childStart = pos + 1 + offset;
-                  for (let idx = 0; idx < child.text.length; idx++) {
-                    // Replace code/link text with spaces so parser skips them identically
-                    blockText += hasCodeMark || hasLinkMark ? " " : child.text[idx];
-                    posMap.push(childStart + idx);
-                  }
-                } else {
-                  blockText += " ";
-                  posMap.push(pos + 1 + offset);
-                }
-              });
-
-              if (!blockText.includes("#") && !blockText.includes("@memo:")) {
-                return false;
-              }
-
-              const parsed = parseContent(blockText);
-              for (const span of parsed.tagSpans) {
-                const from = posMap[span.start];
-                const to = posMap[span.end - 1] + 1;
-                if (from !== undefined && to !== undefined && to > from) {
-                  decorations.push(
-                    Decoration.inline(from, to, { class: "editor-tag-pill" })
-                  );
-                }
-              }
-              for (const span of parsed.refSpans) {
-                const from = posMap[span.start];
-                const to = posMap[span.end - 1] + 1;
-                if (from !== undefined && to !== undefined && to > from) {
-                  decorations.push(
-                    Decoration.inline(from, to, { class: "editor-ref-pill" })
-                  );
-                }
-              }
-              return false;
-            });
-            return DecorationSet.create(state.doc, decorations);
+            return highlightPluginKey.getState(state) as DecorationSet | undefined;
           },
         },
       }),

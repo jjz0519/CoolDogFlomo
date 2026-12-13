@@ -43,15 +43,6 @@
       class="tag-row"
       class:active={isActive}
       style="padding-left: {8 + depth * 14}px"
-      role="button"
-      tabindex="0"
-      onclick={(e) => onSelectTag(node.full_path, e.ctrlKey || e.metaKey || e.shiftKey)}
-      onkeydown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onSelectTag(node.full_path, e.ctrlKey || e.metaKey);
-        }
-      }}
     >
       {#if hasChildren}
         <button
@@ -70,12 +61,18 @@
         <span class="expand-spacer"></span>
       {/if}
 
-      <span class="tag-hash"><Hash size={13} /></span>
-      <span class="tag-name" title="#{node.full_path}">{node.name}</span>
-
-      {#if node.is_pinned}
-        <span class="pinned-dot" title="已置顶"><Pin size={11} /></span>
-      {/if}
+      <button
+        type="button"
+        class="tag-main-btn"
+        title="#{node.full_path}"
+        onclick={(e) => onSelectTag(node.full_path, e.ctrlKey || e.metaKey || e.shiftKey)}
+      >
+        <span class="tag-hash"><Hash size={13} /></span>
+        <span class="tag-name">{node.name}</span>
+        {#if node.is_pinned}
+          <span class="pinned-dot" title="已置顶"><Pin size={11} /></span>
+        {/if}
+      </button>
 
       <span class="tag-count">{node.count}</span>
 
@@ -84,6 +81,7 @@
           type="button"
           class="mini-action"
           title={node.is_pinned ? "取消置顶" : "置顶标签"}
+          aria-label={node.is_pinned ? `取消置顶 ${node.full_path}` : `置顶标签 ${node.full_path}`}
           onclick={(e) => {
             e.stopPropagation();
             onTogglePin(node.full_path);
@@ -95,6 +93,7 @@
           type="button"
           class="mini-action"
           title="重命名标签"
+          aria-label={`重命名标签 ${node.full_path}`}
           onclick={(e) => {
             e.stopPropagation();
             onRenameTag(node.full_path);
@@ -173,6 +172,21 @@
     flex-shrink: 0;
   }
 
+  .tag-main-btn {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    text-align: left;
+  }
+
   .tag-hash {
     display: inline-flex;
     color: var(--text-muted);
@@ -210,10 +224,12 @@
     flex-shrink: 0;
   }
 
-  .tag-row:hover .tag-actions {
+  .tag-row:hover .tag-actions,
+  .tag-row:focus-within .tag-actions {
     display: flex;
   }
-  .tag-row:hover .tag-count {
+  .tag-row:hover .tag-count,
+  .tag-row:focus-within .tag-count {
     display: none;
   }
 

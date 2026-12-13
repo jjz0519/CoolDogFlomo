@@ -300,18 +300,27 @@ fn image_attachment_processing_and_purge() {
     let dir = TempDir::new().unwrap();
     let store = CoolDogStore::open(dir.path()).unwrap();
 
-    // Generate a tiny in-memory PNG
+    // Opaque PNG -> lossy JPEG (avoids lossless-WebP bloat on photographs)
     let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
         ImageBuffer::from_fn(400, 200, |x, y| Rgba([(x % 255) as u8, (y % 255) as u8, 120, 255]));
     let mut png_bytes = std::io::Cursor::new(Vec::new());
     img.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
 
     let att = store.stage_attachment(&png_bytes.into_inner()).unwrap();
-    assert_eq!(att.mime_type, "image/webp");
+    assert_eq!(att.mime_type, "image/jpeg");
     assert_eq!(att.width, 400);
     assert_eq!(att.height, 200);
     assert!(std::path::Path::new(att.local_path.as_ref().unwrap()).exists());
     assert!(std::path::Path::new(att.local_thumb_path.as_ref().unwrap()).exists());
+
+    // Transparent PNG -> lossless WebP (preserves alpha)
+    let alpha_img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_fn(64, 64, |x, y| Rgba([100, 150, 200, if x < 32 && y < 32 { 128 } else { 255 }]));
+    let mut alpha_bytes = std::io::Cursor::new(Vec::new());
+    alpha_img.write_to(&mut alpha_bytes, image::ImageFormat::Png).unwrap();
+    let alpha_att = store.stage_attachment(&alpha_bytes.into_inner()).unwrap();
+    assert_eq!(alpha_att.mime_type, "image/webp");
+    store.cancel_staged_attachment(&alpha_att.id).unwrap();
 
     let memo = store
         .create_memo(CreateMemoInput {
@@ -599,4 +608,76 @@ fn memo_sorting_source_filtering_and_v1_migration() {
     assert_eq!(only_manual.len(), 1);
     assert_eq!(only_manual[0].memo.id, legacy.memo.id);
 }
+
+#[test]
+fn audit_regressions_created_at_rename_tag_review_and_bounds() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+
+    // 1. created_at normalization (+13:00 offset -> canonical UTC .fffZ)
+    let m_tz = store
+        .create_memo(CreateMemoInput {
+            content: "时区规范化 #my_tag/sub".into(),
+            created_at: Some("2026-12-12T01:30:00+13:00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m_tz.memo.created_at, "2026-12-11T12:30:00.000Z");
+
+    // 2. normalize_tag rejects spaces/punctuation
+    assert!(core_rs::normalize_tag("new tag").is_none());
+    assert!(core_rs::normalize_tag("a!b").is_none());
+    assert!(store.rename_tag("my_tag", "bad tag").is_err());
+
+    // 3. rename_tag handles `_` tags, descendant rename `a` -> `a/b`, and preserves merged pin in outbox
+    store.toggle_tag_pin("my_tag/sub").unwrap();
+    let renamed = store.rename_tag("my_tag", "my_tag/nested").unwrap();
+    assert_eq!(renamed, 1);
+    let tree = store.get_tag_tree().unwrap();
+    assert!(tree[0].full_path == "my_tag");
+    assert_eq!(tree[0].children[0].full_path, "my_tag/nested");
+    assert!(tree[0].children[0].children[0].is_pinned);
+    assert_eq!(
+        tree[0].children[0].children[0].full_path,
+        "my_tag/nested/sub"
+    );
+
+    // 4. suggest_tags(limit = 0) returns empty
+    assert!(store.suggest_tags("", 0).unwrap().is_empty());
+
+    // 5. Invalid tag filter returns 0 memos instead of all memos
+    let invalid_tag_list = store
+        .list_memos(&ListMemosQuery {
+            tags: vec!["invalid tag!".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(invalid_tag_list.is_empty());
+
+    // 6. Calendar stats handles extreme outlier year without OOM
+    store
+        .create_memo(CreateMemoInput {
+            content: "古老卡片 #历史".into(),
+            created_at: Some("1990-05-01T00:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let cal = store.get_calendar_stats().unwrap();
+    assert!(cal.available_years.contains(&1990));
+    assert!(cal.available_years.len() <= 3);
+
+    // 7. Purged memo cannot be modified by flag/review mutations
+    let doomed = store
+        .create_memo(CreateMemoInput {
+            content: "待彻底删除".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store.purge_memo(&doomed.memo.id).unwrap();
+    assert!(store.toggle_pin(&doomed.memo.id).is_err());
+    assert!(store.toggle_star(&doomed.memo.id).is_err());
+    assert!(store.set_review_excluded(&doomed.memo.id, true).is_err());
+    assert!(store.mark_reviewed(&doomed.memo.id).is_err());
+}
+
 
