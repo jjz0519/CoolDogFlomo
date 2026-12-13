@@ -97,12 +97,19 @@
   let showFormatBar = $state(false);
   let isInTable = $state(false);
 
-  // Resizable editor height state
+  // Resizable editor height state (~40% of the 780px initial window height by default)
+  const DEFAULT_EDITOR_HEIGHT = 312;
+  const COMPACT_EDITOR_HEIGHT = 88;
+  const MIN_EDITOR_HEIGHT = 80;
+  const MAX_EDITOR_HEIGHT = 720;
+
   let customHeight = $state<number | null>(null);
-  let editorHeight = $derived(customHeight ?? (compact ? 88 : 120));
+  let editorHeight = $derived(
+    customHeight ?? (compact ? COMPACT_EDITOR_HEIGHT : DEFAULT_EDITOR_HEIGHT)
+  );
   let isResizing = $state(false);
   let resizeStartY = 0;
-  let resizeStartHeight = 120;
+  let resizeStartHeight = DEFAULT_EDITOR_HEIGHT;
 
   // Active formatting flags
   let activeBold = $state(false);
@@ -665,7 +672,10 @@
   function onResizeMove(e: PointerEvent) {
     if (!isResizing) return;
     const delta = e.clientY - resizeStartY;
-    customHeight = Math.max(80, Math.min(620, Math.round(resizeStartHeight + delta)));
+    customHeight = Math.max(
+      MIN_EDITOR_HEIGHT,
+      Math.min(MAX_EDITOR_HEIGHT, Math.round(resizeStartHeight + delta))
+    );
   }
 
   function stopResize() {

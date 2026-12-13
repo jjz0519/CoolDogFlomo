@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import { confirm } from "@tauri-apps/plugin-dialog";
   import {
     MoreHorizontal,
@@ -13,6 +13,7 @@
     Link2,
     CornerDownRight,
     ChevronDown,
+    ChevronUp,
     ChevronRight,
     Check,
   } from "lucide-svelte";
@@ -34,6 +35,7 @@
     isTrash?: boolean;
     highlightKeyword?: string;
     focused?: boolean;
+    collapsible?: boolean;
     onTagClick: (tag: string) => void;
     onJumpMemo: (id: string) => void;
     onOpenLightbox: (attachments: Attachment[], index: number) => void;
@@ -48,6 +50,7 @@
     isTrash = false,
     highlightKeyword = "",
     focused = false,
+    collapsible = true,
     onTagClick,
     onJumpMemo,
     onOpenLightbox,
@@ -56,6 +59,9 @@
     onToast,
   }: Props = $props();
 
+  const COLLAPSED_MAX_HEIGHT = 260;
+  const COLLAPSE_THRESHOLD = 308;
+
   let menuOpen = $state(false);
   let editing = $state(false);
   let annotating = $state(false);
@@ -63,6 +69,78 @@
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let thumbFallbacks = $state<Record<string, string>>({});
+  let cardEl = $state<HTMLElement | null>(null);
+  let bodyEl = $state<HTMLDivElement | null>(null);
+  let expanded = $state(false);
+  let isOverflowing = $state(false);
+  let prevMemoId = $state<string | null>(null);
+
+  let isCollapsed = $derived(collapsible && isOverflowing && !expanded);
+
+  $effect(() => {
+    if (memo.id !== prevMemoId) {
+      prevMemoId = memo.id;
+      expanded = false;
+    }
+  });
+
+  $effect(() => {
+    if (focused) {
+      expanded = true;
+    }
+  });
+
+  function measureBodyOverflow() {
+    if (!collapsible || !bodyEl) {
+      isOverflowing = false;
+      return;
+    }
+    const contentHeight = Math.max(
+      bodyEl.scrollHeight,
+      bodyEl.getBoundingClientRect().height
+    );
+    isOverflowing = contentHeight > COLLAPSE_THRESHOLD;
+  }
+
+  $effect(() => {
+    // Re-measure whenever rendered content, editing state, or collapsible mode changes
+    void renderedHtml;
+    const isEditing = editing;
+    const canCollapse = collapsible;
+    const el = bodyEl;
+
+    if (!canCollapse || isEditing || !el) {
+      isOverflowing = false;
+      return;
+    }
+
+    measureBodyOverflow();
+
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+
+    const observer = new ResizeObserver(() => {
+      measureBodyOverflow();
+    });
+    observer.observe(el);
+
+    return () => {
+      observer.disconnect();
+    };
+  });
+
+  async function toggleExpanded() {
+    const next = !expanded;
+    expanded = next;
+    if (!next && cardEl) {
+      await tick();
+      const rect = cardEl.getBoundingClientRect();
+      if (rect.top < 64) {
+        cardEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
+  }
 
   onDestroy(() => {
     if (copiedTimer) clearTimeout(copiedTimer);
@@ -117,6 +195,13 @@
         void api.openExternalUrl(href).catch((err) => {
           onToast(`无法打开链接：${String(err)}`);
         });
+      }
+      return;
+    }
+    if (isCollapsed) {
+      const selectedText = window.getSelection()?.toString() ?? "";
+      if (selectedText.length === 0) {
+        expanded = true;
       }
     }
   }
@@ -258,7 +343,7 @@
   }
 </script>
 
-<article class="memo-card" class:focused id="memo-{memo.id}">
+<article class="memo-card" class:focused id="memo-{memo.id}" bind:this={cardEl}>
   {#if editing}
     <MemoEditor
       initialContent={memo.content}
@@ -266,7 +351,6 @@
       initialReferences={memo.references}
       submitLabel="保存"
       showCancel={true}
-      compact={true}
       {timezone}
       onSubmit={handleSaveEdit}
       onCancel={() => (editing = false)}
@@ -395,11 +479,45 @@
     {/if}
 
     <!-- Markdown Body -->
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="memo-markdown" onclick={handleBodyClick}>
-      {@html renderedHtml}
+    <div
+      class="memo-body-wrap"
+      class:collapsed={isCollapsed}
+      style={isCollapsed ? `max-height: ${COLLAPSED_MAX_HEIGHT}px` : undefined}
+    >
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="memo-markdown" bind:this={bodyEl} onclick={handleBodyClick}>
+        {@html renderedHtml}
+      </div>
+
+      {#if isCollapsed}
+        <button
+          type="button"
+          class="collapse-fade"
+          aria-label="展开全文"
+          onclick={() => (expanded = true)}
+        ></button>
+      {/if}
     </div>
+
+    {#if collapsible && isOverflowing}
+      <div class="expand-toggle-row">
+        <button
+          type="button"
+          class="expand-toggle-btn"
+          aria-expanded={expanded}
+          onclick={toggleExpanded}
+        >
+          {#if expanded}
+            <ChevronUp size={13} />
+            <span>收起</span>
+          {:else}
+            <ChevronDown size={13} />
+            <span>展开全文</span>
+          {/if}
+        </button>
+      </div>
+    {/if}
 
     <!-- Image Attachments Grid (independent at bottom of card) -->
     {#if memo.attachments.length > 0}
@@ -718,6 +836,59 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .memo-body-wrap {
+    position: relative;
+  }
+
+  .memo-body-wrap.collapsed {
+    overflow: hidden;
+  }
+
+  .memo-body-wrap.collapsed .memo-markdown {
+    cursor: pointer;
+  }
+
+  .collapse-fade {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 56px;
+    border: none;
+    padding: 0;
+    background: linear-gradient(
+      to bottom,
+      rgba(255, 255, 255, 0) 0%,
+      rgba(255, 255, 255, 0.84) 68%,
+      var(--bg-card) 100%
+    );
+    cursor: pointer;
+  }
+
+  .expand-toggle-row {
+    margin-top: 6px;
+    display: flex;
+    align-items: center;
+  }
+
+  .expand-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    border: none;
+    background: transparent;
+    color: var(--accent-deep);
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 500;
+    padding: 2px 7px 2px 4px;
+    margin-left: -4px;
+    border-radius: 6px;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .expand-toggle-btn:hover {
+    background: var(--accent-soft);
   }
 
   .card-attachments {

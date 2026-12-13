@@ -194,6 +194,7 @@
     <MemoCard
       memo={currentMemo}
       {timezone}
+      collapsible={false}
       {onTagClick}
       {onJumpMemo}
       {onOpenLightbox}
