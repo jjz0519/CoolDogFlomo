@@ -1,7 +1,14 @@
-# CoolDogFlomo Cloud Run Deployment & Operations Guide (Phase 2)
+# CoolDogFlomo Cloud Run Deployment & Operations Guide (Phase 2 & Phase 3)
 
 ## 1. Prerequisites
-- A GCP project with **Firestore (Native Mode)**, **Cloud Run**, **Cloud Build**, **Secret Manager**, **Cloud Scheduler**, and **Google Drive API** enabled.
+- A GCP project with the following APIs enabled:
+  - **Firestore (Native Mode)** (`firestore.googleapis.com`)
+  - **Cloud Run** (`run.googleapis.com`)
+  - **Cloud Build** (`cloudbuild.googleapis.com`)
+  - **Secret Manager** (`secretmanager.googleapis.com`)
+  - **Cloud Scheduler** (`cloudscheduler.googleapis.com`)
+  - **Google Drive API** (`drive.googleapis.com`)
+  - **Vertex AI API** (`aiplatform.googleapis.com`) — required for Phase 3 `gemini-embedding-001` (256-dim int8 quantized embeddings)
 - A Google Cloud OAuth 2.0 Client ID (Desktop app) with the OAuth consent screen **published to Production (正式版)** so the `drive.file` refresh token never expires after 7 days (see `docs/DESIGN.md` Section 6.3).
 
 ## 2. Obtain Google Drive Refresh Token (One-Time)
@@ -12,13 +19,13 @@ cargo run -p cooldog-server --bin drive-oauth
 ```
 Follow the printed Google OAuth URL (requests minimal `https://www.googleapis.com/auth/drive.file` scope).
 
-## 3. Create Single Merged JSON Secret in Secret Manager
-Generate three independent 256-bit random tokens (`MASTER_API_TOKEN`, `WEBHOOK_TOKEN`, `MCP_TOKEN`), then store one JSON secret `cooldog-secrets`:
+## 3. Create Single Merged JSON Secret in Secret Manager & Grant IAM
+Generate independent 256-bit random tokens (`MASTER_API_TOKEN`, `WEBHOOK_TOKEN`), then store one JSON secret `cooldog-secrets`:
 ```json
 {
   "master_api_token": "<256-bit-hex>",
   "webhook_token": "<256-bit-hex>",
-  "mcp_token": "<256-bit-hex>",
+  "mcp_token": "<optional-unused-reserved>",
   "drive_client_id": "<oauth-client-id>",
   "drive_client_secret": "<oauth-client-secret>",
   "drive_refresh_token": "<oauth-refresh-token>",
@@ -30,33 +37,64 @@ Generate three independent 256-bit random tokens (`MASTER_API_TOKEN`, `WEBHOOK_T
 ```powershell
 gcloud secrets create cooldog-secrets --data-file=secrets.json --project <PROJECT_ID>
 ```
-Grant the Cloud Run runtime service account `roles/secretmanager.secretAccessor` and `roles/datastore.user`.
+Grant the Cloud Run runtime service account these three roles:
+- `roles/secretmanager.secretAccessor`
+- `roles/datastore.user`
+- `roles/aiplatform.user` (for Vertex AI `gemini-embedding-001` online prediction)
 
 `scheduler_service_account` and the three `drive_*` fields are required: the server refuses `/internal/flush` without the scheduler account (any Google account can mint a signed ID token), and refuses to start in Firestore mode without Drive credentials (instead of silently keeping uploads in memory).
 
-## 4. Pre-Flight Verification (Rust -> Firestore & Drive REST API)
-Before deploying, verify Rust direct REST calls against your live Firestore and Drive:
+## 4. Pre-Flight Verification (Firestore + Google Drive + Vertex AI)
+Before deploying, verify Rust direct REST calls against live Firestore, Google Drive, and Vertex AI (`gemini-embedding-001`, 256-dim int8 quantized):
 ```powershell
 $env:GCP_PROJECT_ID = "<PROJECT_ID>"
+$env:VERTEX_AI_LOCATION = "us-central1"
 $env:COOLDOG_SECRET_JSON = Get-Content secrets.json -Raw
 cargo run -p cooldog-server --bin verify-gcp
 ```
 
-## 5. Deploy to Cloud Run + Cloud Scheduler
+## 5. Deploy Firestore Indexes & Field Exclusions
+Apply [firestore.indexes.json](firestore.indexes.json) (either via `firebase deploy --only firestore:indexes` or `gcloud firestore indexes`):
+- Composite indexes:
+  - `memos`: `(is_active ASC, created_at DESC)`
+  - `memos`: `(is_active ASC, embedding_pending ASC)` (used by `/internal/flush` embedding backfill)
+  - `memos`: `(purged_at ASC, deleted_at ASC)`
+  - `attachments`: `(drive_deleted_at ASC, deleted_at ASC)`
+- **No Firestore vector indexes** (all vector cosine similarity runs locally on Windows & Android SQLite).
+- Single-field index exclusions (`fieldOverrides` with `indexes: []`) on `memos.content`, `memos.embedding_i8`, and `memos.flag_updated_at` to minimize Firestore storage cost.
+
+## 6. Deploy to Cloud Run + Cloud Scheduler
 ```powershell
 pwsh -File infra/cloudrun/deploy.ps1 `
   -ProjectId <PROJECT_ID> `
   -Region asia-east1 `
+  -VertexAiLocation us-central1 `
+  -DailyEmbeddingLimit 2000 `
   -SchedulerServiceAccount "cooldog-scheduler@<PROJECT_ID>.iam.gserviceaccount.com"
 ```
-Then create the composite indexes listed in `infra/cloudrun/firestore.indexes.json` in Firestore.
+Optional runtime environment variables:
+- `VERTEX_AI_LOCATION` (default `us-central1`)
+- `VERTEX_AI_EMBEDDING_MODEL` (default `gemini-embedding-001`)
+- `DAILY_EMBEDDING_LIMIT` (default `2000`; can be raised temporarily during initial historical backfill)
+- `EMBEDDING_BACKEND` (`vertex` / `mock` / `disabled`; defaults to `vertex` in Firestore mode and `mock` in Memory mode)
 
-## 6. Monitoring & Cost Guardrails
+## 7. Historical Embedding Backfill & Query Endpoint Test
+Existing active memos already carry `embedding_pending = true`. Once deployed, Cloud Scheduler's 10-minute `/internal/flush` automatically backfills up to 40 memos per tick (concurrency 4, 35s budget, protected by `DAILY_EMBEDDING_LIMIT`), and both desktop and Android clients incrementally pull the 256-byte `embedding_i8` vectors into local SQLite.
+
+Verify `POST /api/v1/embed/query` (returns 256-byte Base64 int8 query vector without reading Firestore):
+```powershell
+curl -X POST "https://<YOUR_CLOUD_RUN_URL>/api/v1/embed/query" `
+  -H "Authorization: Bearer <MASTER_API_TOKEN>" `
+  -H "Content-Type: application/json" `
+  -d '{"query":"手冲咖啡萃取参数"}'
+```
+
+## 8. Monitoring & Cost Guardrails
 - Cloud Run is deployed with `--min-instances 0 --max-instances 2 --cpu-boost`.
-- Configure a **Cloud Monitoring log/metric alert** on HTTP 5xx for `/internal/flush` (the endpoint returns `500` with JSON details whenever a Drive mirror/backup/cleanup sub-task fails, preventing silent OAuth token expiry).
-- Set a GCP Billing Budget alert (e.g. `$2/month`).
+- Daily Vertex AI calls are capped by `DAILY_EMBEDDING_LIMIT` (bucketed in `Pacific/Auckland` via `system_state`). Hitting the daily quota sets `embedding_quota_reached: true` and returns HTTP `200` on `/internal/flush` (protective circuit breaker, not a 5xx alert); Vertex AI auth/5xx failures still return `500` so Cloud Monitoring alerts fire.
+- Configure a **Cloud Monitoring log/metric alert** on HTTP 5xx for `/internal/flush` and a GCP Billing Budget alert (e.g. `$2/month`).
 
-## 7. Webhook Quick Test (Idempotent)
+## 9. Webhook Quick Test (Idempotent)
 ```powershell
 curl -X POST "https://<YOUR_CLOUD_RUN_URL>/api/v1/webhook/memo" `
   -H "Authorization: Bearer <WEBHOOK_TOKEN>" `
@@ -65,7 +103,7 @@ curl -X POST "https://<YOUR_CLOUD_RUN_URL>/api/v1/webhook/memo" `
   -d '{"content":"通过快捷指令写入 #收件箱"}'
 ```
 
-## 8. Disaster Recovery (Restore from Weekly `.jsonl.gz` Backup)
+## 10. Disaster Recovery (Restore from Weekly `.jsonl.gz` Backup)
 ```powershell
 # Restore from a local backup file:
 $env:GCP_PROJECT_ID = "<PROJECT_ID>"

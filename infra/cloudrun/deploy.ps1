@@ -8,7 +8,9 @@ param(
     [string]$SecretName = "cooldog-secrets",
     [string]$SchedulerJobName = "cooldog-flush-10m",
     [string]$SchedulerServiceAccount = "",
-    [string]$RuntimeServiceAccount = ""
+    [string]$RuntimeServiceAccount = "",
+    [string]$VertexAiLocation = "us-central1",
+    [int]$DailyEmbeddingLimit = 2000
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,7 +56,7 @@ $deployArgs = @(
     "--memory", "512Mi",
     "--cpu-boost",
     "--timeout", "120",
-    "--update-env-vars", "GCP_PROJECT_ID=$ProjectId,STORAGE_BACKEND=firestore",
+    "--update-env-vars", "GCP_PROJECT_ID=$ProjectId,STORAGE_BACKEND=firestore,VERTEX_AI_LOCATION=$VertexAiLocation,DAILY_EMBEDDING_LIMIT=$DailyEmbeddingLimit",
     "--set-secrets", "COOLDOG_SECRET_JSON=${SecretName}:latest"
 )
 if ($RuntimeServiceAccount -ne "") {

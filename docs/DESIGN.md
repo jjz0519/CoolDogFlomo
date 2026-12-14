@@ -1,6 +1,6 @@
 # CoolDogFlomo 功能清单与高阶架构设计文档
 
-> **项目定位**：面向个人自用的轻量级卡片式速记软件（对标 Flomo PRO），坚持 **Local-First（本地优先）**、**数据自主可控**、**低内存独立客户端**、**原生 AI 检索与开放 MCP**，并充分复用个人已有的 **Google Drive（2TB）** 与 **GCP 每月 \$10 赠金**。
+> **项目定位**：面向个人自用的轻量级卡片式速记软件（对标 Flomo PRO），坚持 **Local-First（本地优先）**、**数据自主可控**、**低内存独立客户端**、**双端纯本地向量检索与本地 AI CLI 生态**，并充分复用个人已有的 **Google Drive（2TB）** 与 **GCP 每月 \$10 赠金**。
 
 ---
 
@@ -63,32 +63,27 @@
   1. **历史上的今天**（如 1 年前、2 年前同日）
   2. **间隔记忆节点**（7 天前、30 天前、90 天前、180 天前）
   3. **久未回看池**（长时间未被回顾或编辑的沉睡卡片）
-  - **同日稳定约束**：浏览回顾卡片会更新 `last_reviewed_at`，为防止一端浏览并同步后导致另一端（或本端刷新时）重新计算的「久未回看池」发生漂移，计算当日候选池时仅参考**早于用户时区当日 0 点**的 `last_reviewed_at`（今日已回顾仅在 UI 标为已看，不改变当日抽卡池）。
+  - **同日稳定约束**：浏览回顾卡片会更新 `last_reviewed_at`，同时保留早于当日 0 点（`Pacific/Auckland`）的上一次回顾时间戳 `prev_reviewed_at` 并双端同步（服务端按早于最新 `last_reviewed_at` 自然日的最大值合并）。计算当日沉睡池排序时，若 `last_reviewed_at >= today_start` 则回退参考 `prev_reviewed_at`（而非一律视作从未看过），从而彻底消除跨端标已看后的排序漂移。
 - **自定义回顾规则**：可设置每日条数、时间范围（全部 / 近 1 年 / 近半年等）、标签白名单与黑名单（例如排除 `#订阅` 或 `#临时`）。规则存于 `settings` 并双端同步（见 4.4）。
 - **熵减与延展操作**：浏览每张回顾卡片时提供三个高频快捷动作：
   - **写批注**：基于当下视角补充新思考并自动关联原卡片
   - **不再回顾**：标记 `review_excluded = true`，降低后续噪音
   - **移入回收站**：顺手清理过时信息，保持知识库高信噪比
 
-### 2.6 随机漫步（Random Walk — 语义驱动）
-- **沉浸式灵感游走**：随机选取一张历史卡片作为起点，基于 Firestore 向量相似度（Cosine Similarity）实时推荐 2~3 张**跨标签、语义隐性相关**的下一站卡片。
-- **防回环与多样性**：单次漫步记录已访问 ID 集合，过滤掉同一天或完全同标签的近邻，刻意制造“打破分类盲区”的灵感碰撞。云端查询先以 `is_active == true` 过滤回收站与墓碑并过召回（如 top 50~100），再在 Cloud Run 内存完成已访问/同日/同标签排除。
-- **漫步结算明信片**：结束本次漫步时，展示本次漫步路径摘要（走过卡片数、跨越时间跨度、关联跳步轨迹），可选择一键将感悟保存为新卡片。
-- **离线降级**：语义近邻依赖云端向量，断网时退化为「跨标签、跨时间段的随机跳转」（同样排除同一天与完全同标签的卡片），联网后恢复语义推荐。
-  - *可选增强*：将向量量化后同步到本地（5 万条 768 维 int8 量化约 38MB，降至 256 维约 13MB），在本地暴力计算余弦相似度（毫秒级），即可完全离线地语义漫步。
+### 2.6 随机漫步（Random Walk — 完全离线语义驱动）
+- **完全离线本地语义近邻**：云端通过 Vertex AI `gemini-embedding-001`（`outputDimensionality = 256`）生成并量化为 256 字节 `int8` 向量，随增量同步下发至 Windows 与 Android 本地 SQLite（独立表 `memo_embeddings`）。随机漫步 100% 在本地 Rust 流式计算 256 字节整数余弦相似度（5 万条耗时约 5~15ms，断网可用、云端读费 \$0），在当前卡片下方实时推荐 **2~3 张跨日期、跨标签、语义相关的候选卡** 供点选跳转，同时提供「换一批」与「随机跳一张」。
+- **防回环与多样性**：单次漫步记录 `visited_ids` 与当前批 `exclude_ids`，优先筛选不同自然日（`Pacific/Auckland`）且非完全同标签集合的语义近邻；若当前卡片暂未生成向量或严格池不足，平滑回退/补齐为轻量跨日跨标签随机候选。
+- **漫步结算明信片**：结束本次漫步时，展示本次漫步路径摘要（走过卡片数、跨越标签数、关联跳步轨迹），可选择一键将感悟保存为带 `@memo:<ULID>` 双向引用的新卡片。
 
-### 2.7 混合检索、MCP 与开放 API（AI & Integration）
-- **App 内 `Ctrl+K` 混合检索**：
-  - **本地瞬时关键词检索**：基于 SQLite FTS5（配合中文分词），离线毫秒级响应。
-  - **云端语义检索**：输入自然语言意图（如“之前思考过关于精简工具的想法”），调用后端向量搜索召回语义相关卡片，与关键词结果合并排序（RRF 融合）。断网时仅返回本地关键词结果，并提示语义检索暂不可用。
-  - 支持按标签、日期区间、是否含图片、是否星标进行结构化过滤。
-- **远程 MCP Server（托管于 Cloud Run）**：提供标准 MCP（Streamable HTTP，**Stateless 无状态模式**以适配 Scale-to-Zero 与多实例）接入点，供 Claude Desktop、Cursor、Antigravity 等 AI 客户端直接调用（使用独立的 `MCP_TOKEN` 鉴权，见第 6 节）：
-  - `search_memos`（云端语义检索 + 结构化过滤 + 召回候选上的关键词加权重排；说明：FTS5 仅在本地客户端，Firestore 不支持原生全文索引，因此云端 MCP 不提供独立全库关键词检索）
-  - `list_memos`（按标签、日期范围、星标分页查询）
-  - `get_memo_context`（获取某条卡片及其双向引用/批注上下文）
-  - `create_memo` / `append_comment`（AI 对话沉淀直接写回笔记库；其中 `append_comment` 实现为创建一条 `annotation_of = target_id` 的新批注卡片，不修改原卡片正文，严格符合只追加安全边界）
-  - `list_tags`（获取多级标签树概览）
-- **Webhook 写入 API**：提供单人专用的 HTTP `POST /api/v1/webhook/memo` 接口，方便未来接入手机快捷指令、脚本或阅读软件自动导入。支持 `Idempotency-Key` 请求头，调用方重试时不会生成重复卡片。
+### 2.7 混合检索、本地 CLI 与开放 API（AI & Integration）
+- **双端本地混合语义检索（桌面端 `Ctrl+K` + Android 搜索页）**：
+  - **轨道 A（本地瞬时关键词）**：基于 SQLite FTS5（`trigram`）与短词 `LIKE`，100~120ms 防抖瞬时出结果。
+  - **轨道 B（混合语义 RRF 重排）**：非空查询防抖 400ms 后调用极简云端端点 `POST /api/v1/embed/query`（仅将搜索词转为 256 字节量化向量，**零 Firestore 读取**），随后在本地 Rust 对 `memo_embeddings` 算余弦相似度并与 FTS5 结果做 **RRF 融合重排**；断网、未启用同步或本地暂无向量时静默降级为纯本地 FTS5 并明确提示状态。
+  - 支持按标签、日期区间、是否含图片、是否星标进行结构化过滤（关键词与语义双轨道共用同一套过滤条件）。
+- **本地 `cooldog` CLI（替代远程 Cloud Run MCP）**：
+  - 提供独立 Rust CLI `crates/cooldog-cli`（产出 `cooldog.exe`），直接复用 `core-rs` 通过 WAL 并发读写桌面端同一份 SQLite，自动发现数据目录与 Windows Credential Manager 凭据，0 云端检索成本且原生支持全库 FTS5 + 混合语义检索（全命令支持 `--json` 输出，供 Claude Code / Antigravity 直接调用；详见 [docs/CLI_AGENT_GUIDE.md](CLI_AGENT_GUIDE.md)）。
+  - **严格只读 + 追加安全边界**：仅开放 `tags` / `list` / `search` / `show` / `stats` / `sync` 与 `add`（默认 `source=ai`）/ `comment`（追加 `annotation_of` 批注卡，绝不改原卡），**不暴露修改或删除命令**；写入后通过 Windows Named Event 实时唤醒桌面端刷新与 2 秒防抖同步。
+- **Webhook 写入 API**：提供单人专用的 HTTP `POST /api/v1/webhook/memo` 接口，方便接入手机快捷指令、脚本或阅读软件自动导入。支持 `Idempotency-Key` 请求头防重放，并对新创建非空卡片尝试 3 秒预算内联生成向量。
 
 ### 2.8 双端 UI 布局规范（参考 Flomo）
 
@@ -138,19 +133,21 @@
 
 ```mermaid
 flowchart TB
-    subgraph Clients["双端本地优先客户端（共享 Rust 内核 core-rs）"]
+    subgraph Clients["双端本地优先客户端 + 本地 CLI（共享 Rust 内核 core-rs）"]
         Win["Windows 桌面端\n(Tauri v2 + Svelte + Tiptap + core-rs)"]
+        CLI["cooldog-cli\n(供 Claude Code / Antigravity 本地调用)"]
         And["Android 移动端\n(Kotlin Compose + UniFFI + core-rs)"]
-        WinDB["Windows 本地 SQLite\n(主表 + FTS5 索引 + 同步队列 + 图片缩略图缓存)"]
-        AndDB["Android 本地 SQLite\n(同构 schema，两端各自独立)"]
+        WinDB["Windows 本地 SQLite\n(主表 + FTS5 + memo_embeddings + 同步队列)"]
+        AndDB["Android 本地 SQLite\n(同构 schema + memo_embeddings)"]
         Win --> WinDB
+        CLI -->|"WAL 并发读写 + Named Event 唤醒"| WinDB
         And --> AndDB
     end
 
     subgraph GCP["GCP 云端服务（Cloud Run + Firestore + Vertex AI）"]
-        API["Cloud Run 统一 Rust 服务 (axum)\nSync API / Webhook / MCP Server / 定时 flush"]
-        FS["Firestore Native Mode\n(文档主库 + Vector Search 向量索引 + 镜像/任务状态)"]
-        VAI["Vertex AI / Gemini Embedding\n(生成 768 维语义向量)"]
+        API["Cloud Run 统一 Rust 服务 (axum)\nSync API / Embed Query / Webhook / 定时 flush"]
+        FS["Firestore Native Mode\n(文档主库含 256B embedding_i8，零向量索引)"]
+        VAI["Vertex AI gemini-embedding-001\n(outputDimensionality=256，服务端 int8 量化)"]
         SM["GCP Secret Manager\n(单个 JSON Secret 存放各 Token / Drive 凭据)"]
         CS["Cloud Scheduler\n(每 10 分钟触发 /internal/flush)"]
         API <--> FS
@@ -166,17 +163,16 @@ flowchart TB
     end
 
     subgraph ExternalAI["外部 AI 与自动化生态"]
-        MCPClient["Claude / Cursor / Antigravity\n(通过 MCP 读写与检索)"]
         Gemini["Google Gemini / NotebookLM\n(直接读取 Drive 月度 .md)"]
         WebhookSrc["快捷指令 / 自动化脚本\n(通过 Webhook 写入)"]
     end
 
-    Win <-->|"HTTPS 增量同步 + 语义检索"| API
-    And <-->|"HTTPS 后台静默同步"| API
+    Win <-->|"HTTPS 增量同步(含 256B 向量) + /embed/query"| API
+    And <-->|"HTTPS 增量同步(含 256B 向量) + /embed/query"| API
+    CLI -.->|"可选 --sync 或由桌面端推送"| API
     API -->|"定时重写 dirty 月份"| MD
     API <-->|"图片上传/代理拉取"| IMG
-    API -->|"每周全量导出"| BAK
-    MCPClient <-->|"MCP (Streamable HTTP)"| API
+    API -->|"每周全量导出(不含向量)"| BAK
     WebhookSrc -->|"POST Webhook"| API
     Gemini -.->|"原生读取"| MD
 ```
@@ -212,18 +208,17 @@ flowchart TB
 - **不依赖进程内后台任务**：Cloud Run 默认按请求分配 CPU，响应返回后 CPU 被限流、实例可能随时回收，进程内的防抖定时器和后台协程都不可靠。因此：
   - 需要即时完成的工作（小批量推送的 embedding 生成）在请求内同步完成（使用 Vertex AI Batch Embedding 接口并设置单次请求时间预算；**空正文或纯空白卡片跳过调用**；超量/超时/失败均标记 `embedding_pending = true` 降级为异步补齐）；
   - 可以延迟的工作（Drive 镜像重写、embedding 失败重试与存量回填、回收站到期清理、已彻底删除附件的 Drive 文件异步删除、每周备份）统一由 Cloud Scheduler 每 10 分钟调用一次 `/internal/flush`，待办状态全部存在 Firestore，处理过程幂等、可重入。
-- 在同一个服务进程内暴露五组路由，减少运维面：
-  - `/api/v1/sync/*`：增量拉取（Pull）、批量推送（Push）、图片上传/读取代理
-  - `/api/v1/search/semantic` & `/api/v1/walk/next`：语义搜索与随机漫步下一跳
-  - `/api/v1/webhook/memo`：外部快捷写入接口
-  - `/mcp`：标准远程 MCP Server 端点（Stateless 无状态模式）
-  - `/internal/flush`：仅供 Cloud Scheduler 定时调用的后台任务入口
-- **Rust SDK 风险**：Rust 的 GCP 官方客户端起步较晚，Firestore `find_nearest`、Drive 上传、Vertex AI Embedding 可能需要直接调用 REST API（凭据从 Cloud Run 元数据服务获取）。Phase 2 开工前先做最小验证。
+- 在同一个服务进程内暴露四组路由，减少运维面：
+  - `/api/v1/sync/*`：增量拉取（Pull，携带 256B `embedding_i8`）、批量推送（Push，≤5 条内联生成向量并立即回传 `inline_embeddings`）、图片上传/读取代理
+  - `/api/v1/embed/query`：将搜索词单次调用 Vertex AI 转为 256 字节量化向量（不读 Firestore，供双端与 CLI 本地混合检索）
+  - `/api/v1/webhook/memo`：外部快捷写入接口（含幂等与 3s 内联向量生成）
+  - `/internal/flush`：仅供 Cloud Scheduler 定时调用的后台任务入口（含每轮最多 40 条向量回填与单日配额熔断）
+- **直接调用 REST API**：Firestore REST v1、Google Drive REST v3 与 Vertex AI Online Prediction 均直接由 Rust `reqwest` + GCP 访问令牌调用，零重型 SDK 依赖。
 
-#### 3.3.2 Firestore Native Mode（主库 + 向量检索）
-- 个人单人数据量：10 年积累约 50,000 条卡片时，纯文本约 20~50MB，向量约 300MB（Firestore 向量按 double 存储，每维约 8 字节），另有向量索引与单字段索引的开销。前几年完全落在 Firestore 免费额度（1 GiB 存储、每日 5 万次读 / 2 万写）之内，10 年规模的总存储可能接近 1 GiB，超出部分费用很低。
-- **原生向量检索（Vector Search）**：每条卡片文档内直接存储 `embedding: Vector(768)`，由 Vertex AI / Gemini Embedding 模型生成（常规推送请求内同步生成，失败/大批量/存量回填由 `/internal/flush` 异步补齐），直接通过 Firestore `find_nearest`（Cosine Distance）完成语义检索与「随机漫步」，无需额外购买 Pinecone / Qdrant / Cloud SQL。向量只在云端使用（语义检索、随机漫步、MCP），pull 时通过字段掩码排除 `embedding`，默认不下发客户端（可选增强见 2.6）。
-- **向量 Pre-filter 与复合索引约束**：Firestore `find_nearest` 不支持 `!=` / `NOT_IN`，且 `WHERE deleted_at == null` 无法匹配缺省该字段的文档，每种过滤条件组合都必须预先创建复合向量索引。因此卡片文档在云端显式维护布尔派生字段 `is_active`（正常为 `true`，进入回收站或变墓碑时为 `false`），预建 `(is_active, embedding)` 及按需 `(is_active, tags CONTAINS, embedding)` 复合向量索引；语义检索与随机漫步先按 `is_active == true` 过召回（如 top 50~100），其余动态过滤（同日、已访问、关键词重排等）在 Cloud Run 内存完成。
+#### 3.3.2 Firestore Native Mode（零向量索引、零检索读费）
+- **256 维 int8 量化存储**：每条活跃卡片文档仅以 `bytesValue` 存储 256 字节量化向量 `embedding_i8` 与对应 `embedding_content_hash`，**不建任何 Firestore 向量索引**，并通过 `fieldOverrides` 关闭 `content`、`embedding_i8`、`flag_updated_at` 的单字段索引。
+- **极致容量与成本**：5 万条规模下向量仅占约 14 MB；即便 100 万条规模也仅占约 270 MB，且漫步与语义检索全部在客户端本地 SQLite + Rust 完成，Firestore 端检索读费始终为 **\$0**。
+- **增量下发与回填**：推送小批量（≤5 条）时服务端内联生成并随 `SyncPushResponse.inline_embeddings` 即时回传；大批量/存量/超时失败由 `/internal/flush` 通过复合索引 `(is_active ASC, embedding_pending ASC)` 每轮回填最多 40 条并推进 `server_updated_at`，双端在后续增量 pull 自动拉取到本地 `memo_embeddings` 表。
 
 #### 3.3.3 Google Drive 三重职责（零小文件地狱）
 - **职责 A：按月聚合的纯 Markdown 镜像**
@@ -275,15 +270,17 @@ flowchart TB
 | `is_starred` | `BOOL` | 是否星标收藏 |
 | `review_excluded` | `BOOL` | 是否在「每日回顾」中排除 |
 | `flag_updated_at` | `JSON` | 置顶 / 星标 / 回顾排除 / 软删除与恢复（`deleted_at`）等标记字段各自的最后修改时间，用于字段级 LWW |
-| `last_reviewed_at` | `TIMESTAMP?` | 上次在每日回顾中展示的时间（用于久未回看排序；合并时取较大值） |
+| `last_reviewed_at` | `TIMESTAMP?` | 上次在每日回顾中展示的时间（合并时取较大值） |
+| `prev_reviewed_at` | `TIMESTAMP?` | 早于 `last_reviewed_at` 所在自然日（`Pacific/Auckland`）的上一次回顾时间，用于防止跨端今日标已看导致沉睡池排序漂移 |
 | `created_at` | `TIMESTAMP` | 客户端创建时间（按用户时区决定热力图归属与 Drive 归档月份） |
 | `updated_at` | `TIMESTAMP` | 最后修改时间（客户端时钟，仅用于展示与排序，不参与冲突判定） |
 | `server_updated_at` | `TIMESTAMP` | 服务端提交时间（取 Firestore 提交时间戳，不用服务实例时钟）；与 `id` 组成增量同步游标（不再用于正文冲突判定） |
 | `deleted_at` | `TIMESTAMP?` | 软删除时间（非空表示在回收站，30 天后由定时任务转为墓碑） |
 | `purged_at` | `TIMESTAMP?` | 彻底删除时间；非空表示墓碑（正文、向量、附件关联已清除，仅保留 ID，用于把删除同步到其他设备） |
-| `is_active` *(仅云端)* | `BOOL` | 派生布尔字段（`deleted_at == null && purged_at == null`），用于 Firestore 复合向量索引与月度镜像查询 pre-filter |
-| `embedding` *(仅云端)* | `VECTOR(768)` | Gemini Embedding 生成的语义向量 |
-| `embedding_pending` *(仅云端)* | `BOOL` | 向量待生成（生成失败、大批量降级或存量回填），由定时任务处理 |
+| `embedding_i8` | `BYTES(256)?` | Vertex AI `gemini-embedding-001`（256 维）量化后的 `int8` 向量；Firestore 关闭单字段索引，双端同步后独立存于 SQLite `memo_embeddings` 表 |
+| `embedding_content_hash` | `TEXT?` | 对应 `embedding_i8` 的正文哈希，正文变更后本地与云端旧向量自动失效 |
+| `is_active` *(仅云端)* | `BOOL` | 派生布尔字段（`deleted_at == null && purged_at == null`），用于月度镜像与待回填向量查询 pre-filter |
+| `embedding_pending` *(仅云端)* | `BOOL` | 向量待生成（生成失败、大批量降级或存量回填），由 `/internal/flush` 按 `(is_active, embedding_pending)` 索引处理 |
 
 ### 4.2 图片附件 (`attachments`)
 | 字段 | 类型 | 说明 |
@@ -378,7 +375,7 @@ sequenceDiagram
   - 客户端落地增量数据时优先写入 `attachments` 再写入 `memos`，且 UI 对暂未拉取到元数据的 `attachment_id` 做占位容错。
 - **批量变更限流（如标签重命名）**：客户端推送自动分批（如每批 ≤ 50 条，避开 Firestore 单事务 500 次写上限）；若单批需重算 embedding 的卡片数超过请求预算或超时，服务端直接标记 `embedding_pending = true` 交由 `/internal/flush` 分批补齐，保证推送本身快速返回。
 - **删除传播与 Drive 附件清理**：软删除通过 `deleted_at` 同步；彻底删除（手动清空或 30 天到期）时不物理删除文档，而是清除正文、向量与附件关联，写入 `purged_at`（同时置 `is_active = false`）作为墓碑永久保留，并将对应 `attachments` 标记 `deleted_at`；Drive 上的原图与缩略图由 `/internal/flush` 异步物理删除并回填 `drive_deleted_at`，避免客户端清空回收站时卡顿或残留孤儿文件。
-- **只在需要时重算向量与镜像**：服务端比较 `content_hash`，仅在正文非空且变化时重新生成 embedding（定时任务回写 embedding 时不更新 `server_updated_at`，避免触发客户端无效拉取）；`content`、`attachment_ids`、`deleted_at`、`purged_at` 变化或附件上传落库时标记对应月份 `dirty`。
+- **只在需要时重算向量与镜像**：服务端比较 `content_hash`，仅在正文非空且变化时重新生成 256B `embedding_i8`（定时任务回写向量时会通过 `REQUEST_TIME` 推进 `server_updated_at`，确保双端自动增量拉取最新向量到本地 `memo_embeddings`）；`content`、`attachment_ids`、`deleted_at`、`purged_at` 变化或附件上传落库时标记对应月份 `dirty`。
 - **图片异步流**：卡片文本先同步（毫秒级），图片附件走独立的上传队列，原图与缩略图一并上传；若某端暂未下载原图，列表先显示占位或拉取缩略图，点击看大图时按需从后端流式拉取并缓存到本地。
 
 ---
@@ -408,13 +405,13 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Cloud Run** | ~8,000 次请求（含每月约 4,300 次定时任务）/ 极短 CPU 时长 | 每月免费 200 万次请求 + 18 万 vCPU 秒 | **\$0.00** |
 | **Firestore Native** | ~10~20 万次读（每次重写月度镜像需读取整月约 450 条）/ ~1 万次写 / 前几年 < 200MB 存储 | 免费 1 GiB + 每日 5 万读 / 2 万写（按日计，日均远低于上限） | **\$0.00** |
-| **Vertex AI Embedding** | ~10 万 ~ 50 万 tokens/月 | Gemini Embedding 按输入 token 计费（单价以官方价格页为准） | **< \$0.10** |
+| **Vertex AI Embedding** | ~10 万 ~ 50 万 tokens/月（新卡片 + `/embed/query` 搜索词） | `gemini-embedding-001` 256 维按输入 token 计费 | **约 \$0.02** |
 | **Secret Manager** | 1 个合并 JSON 密钥版本（每次冷启动访问 1 次，约 4,300~5,000 次/月） | 免费 6 个活跃密钥版本 + 1 万次访问 | **\$0.00** |
 | **Cloud Scheduler** | 1 个定时任务 | 每个结算账号免费 3 个任务 | **\$0.00** |
 | **Google Drive（已有 2TB）** | 月度 `.md` + WebP 图片（年增 ~500MB） | 复用 Google AI Pro 自带空间 | **\$0.00** |
-| **合计** | — | **GCP \$10/月赠金绰绰有余** | **约 \$0.05 ~ \$0.50 / 月** |
+| **合计** | — | **零 Firestore 向量索引，GCP \$10/月赠金绰绰有余** | **约 \$0.02 ~ \$0.10 / 月** |
 
-- **长期存储**：10 年约 5 万条时，向量约 300MB，加上向量索引与正文，总存储可能接近 1 GiB 免费额度，超出部分费用很低。
+- **长期存储**：5 万条规模下 256B `int8` 向量仅占约 14 MB（即便 100 万条也仅约 270 MB），且关闭了 `content` / `embedding_i8` / `flag_updated_at` 单字段索引，彻底远离存储与检索读费压力。
 - **新设备首次全量同步**：会一次读取全部文档（5 万条约 5 万次读），当天可能超出免费读额度，费用同样可以忽略。
 
 ---
@@ -427,9 +424,10 @@ CoolDogFlomo/
 ├── docs/
 │   └── DESIGN.md               # 本文档
 ├── crates/
-│   ├── core-rs/                # 共享 Rust 内核（SQLite/FTS5、Markdown/Tag解析、同步引擎）
+│   ├── core-rs/                # 共享 Rust 内核（SQLite/FTS5、256B int8 向量检索/漫步、Markdown/Tag解析、同步引擎）
 │   ├── core-uniffi/            # 暴露给 Android Kotlin 的 UniFFI 绑定层
-│   └── server/                 # GCP Cloud Run 后端（Sync API + MCP + Webhook + Drive镜像）
+│   ├── cooldog-cli/            # 本地只读+追加 CLI（供 Claude Code / Antigravity 直接调用）
+│   └── server/                 # GCP Cloud Run 后端（Sync API + /embed/query + Webhook + Drive镜像 + flush回填）
 ├── apps/
 │   ├── desktop/                # Windows 桌面端（Tauri v2 + Svelte 5 + Tiptap）
 │   └── android/                # Android 移动端（Kotlin + Jetpack Compose）
@@ -443,6 +441,6 @@ CoolDogFlomo/
 | :--- | :--- | :--- |
 | **Phase 1: 内核与 Windows 离线 MVP** | `core-rs` + Windows 桌面端 + Android 交叉编译冒烟 | 断网可用：Flomo 风格两栏布局、即时渲染速记与极简表格、多级 `#tag` 自动新建与筛选、热力图点击按日查看、图片附件、置顶/星标、批注引用、回收站、本地 FTS5 搜索；标签语法测试集通过（内核与编辑器共用）；`core-rs` 能交叉编译到 Android 并通过 UniFFI 跑通一次增删查 |
 | **Phase 2: GCP 云端同步与 Drive 镜像** | `server`（Cloud Run + Firestore + Drive + Cloud Scheduler） | 开工前先验证 Rust 调用 Firestore / Drive API；桌面端在线增量同步（`base_content_hash` 冲突副本、多集合游标、outbox `local_seq` 保护、墓碑删除与 Drive 附件异步清理）、原图与缩略图上传至 Google Drive、定时任务按月重写 `YYYY-MM.md` 镜像、每周流式全量备份（排除向量）且可恢复、Webhook 写入接口可用（幂等） |
-| **Phase 3: AI 检索、MCP 与智能回顾** | Vertex AI Embedding + Vector Search + MCP | 建好 `is_active` 复合向量索引并完成存量卡片向量回填；`Ctrl+K` 支持混合语义检索（断网退回本地关键词）、语义驱动「随机漫步」（断网降级为随机跳转）、同日稳定的智能混排「每日回顾」、Claude/Cursor/Antigravity 通过独立 `MCP_TOKEN` 接入无状态远程 MCP（语义+重排检索与批注写入） |
+| **Phase 3: 本地向量混合检索、离线语义漫步与本地 CLI** | Vertex AI 256B int8 量化向量 + 双端纯本地计算 + `cooldog-cli` | 零 Firestore 向量索引；服务端提供推送/Webhook 内联生成、`/internal/flush` 批量回填与 `/api/v1/embed/query`；Windows 与 Android 双端均升级双轨防抖混合语义检索（断网降级 FTS5）与完全离线语义「随机漫步」（2~3 张跨日跨标签候选卡）；修复每日回顾 `prev_reviewed_at` 跨端漂移；交付本地只读+追加 `cooldog-cli` 并与桌面端实时联动 |
 | **Phase 4a: Android 极速速记 MVP** | `core-uniffi` + Kotlin Compose App | 手机端秒开离线速记、拍照/选图附件、卡片流与基础标签筛选、与 Windows 双端静默双向同步 |
 | **Phase 4b: Android 完整浏览体验** | 移动端侧滑抽屉与回顾漫步 | 补齐移动端统计数字、热力图、每日回顾、随机漫步与完整搜索，体验与 Windows 左侧边栏完全对齐 |
