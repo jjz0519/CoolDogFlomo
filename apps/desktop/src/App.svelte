@@ -12,12 +12,11 @@
     Calendar,
     Hash,
     ChevronDown,
+    ChevronLeft,
     ChevronRight,
     ArrowUpDown,
     Filter,
     Check,
-    PanelLeftClose,
-    PanelLeftOpen,
   } from "lucide-svelte";
 
   import {
@@ -956,27 +955,40 @@
       onpointerdown={handleSidebarResizeStart}
       ondblclick={resetSidebarWidth}
       onkeydown={handleSidebarResizerKeydown}
-    ></div>
+    >
+      <button
+        type="button"
+        class="divider-toggle-btn"
+        title="隐藏左侧栏 (Ctrl+\)"
+        aria-label="隐藏左侧栏"
+        onpointerdown={(e) => e.stopPropagation()}
+        ondblclick={(e) => e.stopPropagation()}
+        onclick={(e) => {
+          e.stopPropagation();
+          toggleSidebar();
+        }}
+      >
+        <ChevronLeft size={14} strokeWidth={2.3} />
+      </button>
+    </div>
+  {:else}
+    <div class="sidebar-collapsed-edge">
+      <button
+        type="button"
+        class="divider-toggle-btn collapsed-toggle-btn"
+        title="展开左侧栏 (Ctrl+\)"
+        aria-label="展开左侧栏"
+        onclick={toggleSidebar}
+      >
+        <ChevronRight size={14} strokeWidth={2.3} />
+      </button>
+    </div>
   {/if}
 
   <main class="workspace">
     <!-- Top Workspace Header -->
     <header class="topbar">
       <div class="topbar-left">
-        <button
-          type="button"
-          class="sidebar-toggle-btn"
-          title={sidebarCollapsed ? "显示左侧栏 (Ctrl+\\)" : "隐藏左侧栏 (Ctrl+\\)"}
-          aria-label={sidebarCollapsed ? "显示左侧栏" : "隐藏左侧栏"}
-          aria-pressed={sidebarCollapsed}
-          onclick={toggleSidebar}
-        >
-          {#if sidebarCollapsed}
-            <PanelLeftOpen size={17} />
-          {:else}
-            <PanelLeftClose size={17} />
-          {/if}
-        </button>
         {#if supportsTitleMenu}
           <div class="title-menu-wrap">
             <button
@@ -1251,6 +1263,7 @@
           hidden={activeView !== "all" && activeView !== "pinned_starred"}
         >
           <MemoEditor
+            draftKey="cooldog.captureDraft"
             placeholder="现在的想法是..."
             timezone={displayTimezone}
             onSubmit={handleCreateMemo}
@@ -1443,35 +1456,17 @@
     transition: none;
   }
 
-  .sidebar-toggle-btn {
-    width: 30px;
-    height: 30px;
-    margin-left: -6px;
-    border: none;
-    background: transparent;
-    border-radius: 8px;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    transition: background-color 0.14s ease, color 0.14s ease;
-  }
-  .sidebar-toggle-btn:hover {
-    background: rgba(15, 23, 42, 0.06);
-    color: var(--text-primary);
-  }
-
   .sidebar-resizer {
     position: relative;
-    width: 7px;
-    margin-left: -4px;
-    margin-right: -3px;
+    width: 10px;
+    margin-left: -5px;
+    margin-right: -5px;
     flex-shrink: 0;
     cursor: col-resize;
     z-index: 55;
     touch-action: none;
     outline: none;
+    overflow: visible;
   }
 
   .sidebar-resizer::after {
@@ -1479,7 +1474,7 @@
     position: absolute;
     top: 0;
     bottom: 0;
-    left: 3px;
+    left: 4px;
     width: 2px;
     background: transparent;
     transition: background-color 0.14s ease;
@@ -1489,6 +1484,68 @@
   .sidebar-resizer:focus-visible::after,
   .sidebar-resizer.active::after {
     background: var(--accent);
+  }
+
+  .sidebar-collapsed-edge {
+    position: fixed;
+    left: 0;
+    top: 54px;
+    bottom: 0;
+    width: 22px;
+    z-index: 56;
+  }
+
+  .divider-toggle-btn {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%) scale(0.92);
+    width: 22px;
+    height: 48px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid #dfe3e8;
+    background: #ffffff;
+    color: var(--text-secondary);
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.1);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    z-index: 58;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      opacity 0.16s ease,
+      transform 0.16s ease,
+      background-color 0.14s ease,
+      border-color 0.14s ease,
+      color 0.14s ease;
+  }
+
+  .collapsed-toggle-btn {
+    top: calc(50vh - 54px);
+    left: 14px;
+  }
+
+  .sidebar-resizer:hover .divider-toggle-btn,
+  .sidebar-resizer:focus-within .divider-toggle-btn,
+  .sidebar-collapsed-edge:hover .divider-toggle-btn,
+  .sidebar-collapsed-edge:focus-within .divider-toggle-btn {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(-50%, -50%) scale(1);
+  }
+
+  .sidebar-resizer.active .divider-toggle-btn {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .divider-toggle-btn:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent-deep);
   }
 
   .workspace {

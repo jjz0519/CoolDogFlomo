@@ -665,8 +665,9 @@
   }
 
   .card-time {
-    font-size: calc(12px * var(--ui-scale));
-    color: var(--text-muted);
+    font-size: calc(14px * var(--ui-scale));
+    font-weight: 500;
+    color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
   }
 

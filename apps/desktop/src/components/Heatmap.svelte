@@ -24,16 +24,61 @@
 
   const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
+  function getBucketToday(): string {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Pacific/Auckland",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).formatToParts(new Date());
+      const y = parts.find((p) => p.type === "year")?.value;
+      const m = parts.find((p) => p.type === "month")?.value;
+      const d = parts.find((p) => p.type === "day")?.value;
+      if (y && m && d) return `${y}-${m}-${d}`;
+    } catch {
+      // fallback to local calendar date
+    }
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  let todayDate = $derived.by(() => {
+    void monthStats;
+    return getBucketToday();
+  });
+
+  function resolveDotCount(item: HeatmapDay): number {
+    if (typeof item.dot_count === "number" && Number.isFinite(item.dot_count)) {
+      return Math.max(0, Math.min(5, Math.floor(item.dot_count)));
+    }
+    if (item.count <= 0) return 0;
+    const byCount =
+      item.count >= 7 ? 5 : item.count >= 5 ? 4 : item.count >= 3 ? 3 : item.count;
+    const chars = item.char_count ?? 0;
+    const byChars =
+      chars >= 1000 ? 5 : chars >= 500 ? 4 : chars >= 250 ? 3 : chars >= 100 ? 2 : 1;
+    return Math.max(byCount, byChars);
+  }
+
   let cells = $derived.by(() => {
     if (!monthStats || monthStats.days.length === 0) {
-      return [] as Array<{ dayNum: number; item: HeatmapDay } | null>;
+      return [] as Array<{ dayNum: number; item: HeatmapDay; dots: number } | null>;
     }
     const firstDate = new Date(`${monthStats.days[0].date}T12:00:00Z`);
     // Monday = 0 ... Sunday = 6
     const offset = (firstDate.getUTCDay() + 6) % 7;
-    const out: Array<{ dayNum: number; item: HeatmapDay } | null> = Array(offset).fill(null);
+    const out: Array<{ dayNum: number; item: HeatmapDay; dots: number } | null> =
+      Array(offset).fill(null);
     for (const item of monthStats.days) {
-      out.push({ dayNum: Number(item.date.slice(8, 10)), item });
+      out.push({
+        dayNum: Number(item.date.slice(8, 10)),
+        item,
+        dots: resolveDotCount(item),
+      });
     }
     return out;
   });
@@ -105,13 +150,20 @@
       {#if cell}
         <button
           type="button"
-          class="day-cell level-{cell.item.level}"
+          class="day-cell"
+          class:has-notes={cell.item.count > 0}
+          class:today={cell.item.date === todayDate}
           class:selected={selectedDate === cell.item.date}
-          title="{cell.item.date} · {cell.item.count} 条笔记"
+          title="{cell.item.date} · {cell.item.count} 条笔记{cell.item.char_count > 0 ? ` · ${cell.item.char_count} 字` : ''}"
           aria-label="{cell.item.date} {cell.item.count} 条笔记"
           onclick={() => handleCellClick(cell.item)}
         >
-          {cell.dayNum}
+          <span class="day-num">{cell.dayNum}</span>
+          <span class="day-dots" aria-hidden="true">
+            {#each Array(cell.dots) as _, dotIdx (dotIdx)}
+              <span class="day-dot"></span>
+            {/each}
+          </span>
         </button>
       {:else}
         <span class="day-cell spacer"></span>
@@ -214,9 +266,9 @@
   .weekday-row {
     display: grid;
     grid-template-columns: repeat(7, 1fr);
-    gap: 4px;
+    gap: 2px;
     text-align: center;
-    font-size: min(calc(10.5px * var(--ui-scale)), 13px);
+    font-size: min(calc(11px * var(--ui-scale)), 13px);
     color: var(--text-muted);
     margin-bottom: 4px;
   }
@@ -224,22 +276,25 @@
   .day-grid {
     display: grid;
     grid-template-columns: repeat(7, 1fr);
-    gap: 4px;
+    gap: 3px 2px;
+    justify-items: center;
   }
 
   .day-cell {
     width: 100%;
+    max-width: 34px;
     aspect-ratio: 1 / 1;
-    max-height: 30px;
-    border-radius: 5px;
+    border-radius: 50%;
     border: none;
+    background: transparent;
     padding: 0;
-    font-size: min(calc(10.5px * var(--ui-scale)), 13px);
     font-variant-numeric: tabular-nums;
     display: inline-flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
-    transition: transform 0.12s ease, box-shadow 0.12s ease;
+    gap: 2px;
+    transition: background-color 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease;
   }
 
   .day-cell.spacer {
@@ -247,33 +302,66 @@
     pointer-events: none;
   }
 
-  .day-cell.level-0 {
-    background: #ebedf0;
-    color: #9ba1a8;
-  }
-  .day-cell.level-1 {
-    background: #b7f2d0;
-    color: #166534;
+  .day-num {
+    font-size: min(calc(13.5px * var(--ui-scale)), 15.5px);
+    line-height: 1.08;
     font-weight: 500;
+    color: #848b96;
   }
-  .day-cell.level-2 {
-    background: #48d688;
-    color: #0b4a26;
+
+  .day-cell.has-notes .day-num {
+    color: var(--text-primary);
     font-weight: 600;
   }
-  .day-cell.level-3 {
-    background: #179c54;
-    color: #ffffff;
-    font-weight: 600;
+
+  .day-cell.today {
+    background: rgba(48, 207, 121, 0.18);
+  }
+
+  .day-cell.today .day-num {
+    color: var(--accent-deep);
+    font-weight: 700;
+  }
+
+  .day-dots {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1.5px;
+    height: 4px;
+    min-height: 4px;
+    line-height: 1;
+  }
+
+  .day-dot {
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: var(--accent-strong);
+    flex-shrink: 0;
   }
 
   button.day-cell:hover {
-    transform: scale(1.1);
+    background: var(--bg-hover);
     z-index: 2;
   }
 
+  button.day-cell.today:hover {
+    background: rgba(48, 207, 121, 0.28);
+  }
+
   button.day-cell.selected {
-    box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.5px var(--accent-deep);
+    background: rgba(48, 207, 121, 0.14);
+    box-shadow: inset 0 0 0 1.5px var(--accent-deep);
     z-index: 3;
+  }
+
+  button.day-cell.today.selected {
+    background: rgba(48, 207, 121, 0.24);
+  }
+
+  button.day-cell.selected .day-num {
+    color: var(--accent-deep);
+    font-weight: 700;
   }
 </style>

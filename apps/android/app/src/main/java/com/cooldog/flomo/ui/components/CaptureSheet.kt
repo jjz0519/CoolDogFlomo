@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -130,7 +131,9 @@ fun CaptureSheet(
     target: CaptureTarget,
     repository: CoolDogRepository,
     initialDraft: String,
+    initialDraftAttachmentIds: List<String>,
     onSaveDraft: (String) -> Unit,
+    onSaveDraftAttachmentIds: (List<String>) -> Unit,
     onStageFromUri: suspend (Uri) -> Result<FfiAttachment>,
     onStageFromFile: suspend (File) -> Result<FfiAttachment>,
     onCancelStaged: (String) -> Unit,
@@ -144,12 +147,13 @@ fun CaptureSheet(
     val focusRequester = remember { FocusRequester() }
     val isPlainNewCapture = target.editingMemo == null && target.annotationParent == null
     val isDisposed = remember { AtomicBoolean(false) }
+    val isSubmitted = remember { AtomicBoolean(false) }
 
     val initialText = remember(target) {
         when {
             target.editingMemo != null -> target.editingMemo.content
             target.annotationParent != null -> ""
-            initialDraft.isNotBlank() -> initialDraft
+            initialDraft.isNotBlank() || initialDraftAttachmentIds.isNotEmpty() -> initialDraft
             !target.initialTagPrefix.isNullOrBlank() -> "#${target.initialTagPrefix} "
             else -> ""
         }
@@ -179,31 +183,86 @@ fun CaptureSheet(
     var confirmDiscard by remember { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // Persist draft automatically for plain new capture so text is never lost accidentally.
-    LaunchedEffect(textField.text, isPlainNewCapture) {
-        if (isPlainNewCapture) {
-            delay(200)
-            onSaveDraft(textField.text)
+    val latestText by rememberUpdatedState(textField.text)
+    val latestOnSaveDraft by rememberUpdatedState(onSaveDraft)
+    val latestOnSaveDraftAttachmentIds by rememberUpdatedState(onSaveDraftAttachmentIds)
+
+    // Restore any staged attachments saved in the draft for plain new capture.
+    LaunchedEffect(target, isPlainNewCapture) {
+        if (isPlainNewCapture && initialDraftAttachmentIds.isNotEmpty()) {
+            val restored = runCatching {
+                repository.getStagedAttachments(initialDraftAttachmentIds)
+            }.getOrDefault(emptyList())
+            if (!isDisposed.get()) {
+                val existingIds = newlyStaged.map { it.id }.toHashSet()
+                restored.filterNot { it.id in existingIds }.forEach { newlyStaged.add(it) }
+                if (restored.size != initialDraftAttachmentIds.size) {
+                    latestOnSaveDraftAttachmentIds(newlyStaged.map { it.id })
+                }
+            }
         }
     }
 
-    DisposableEffect(Unit) {
+    // Persist draft automatically for plain new capture so text is never lost accidentally.
+    LaunchedEffect(textField.text, isPlainNewCapture) {
+        if (isPlainNewCapture) {
+            delay(150)
+            if (!isSubmitted.get()) {
+                latestOnSaveDraft(textField.text)
+            }
+        }
+    }
+
+    DisposableEffect(isPlainNewCapture) {
         onDispose {
             isDisposed.set(true)
+            if (isPlainNewCapture && !isSubmitted.get()) {
+                latestOnSaveDraft(latestText)
+                latestOnSaveDraftAttachmentIds(newlyStaged.map { it.id })
+            }
+        }
+    }
+
+    fun persistDraftNow() {
+        if (isPlainNewCapture) {
+            onSaveDraft(textField.text)
+            onSaveDraftAttachmentIds(newlyStaged.map { it.id })
+        }
+    }
+
+    fun clearDraftAndAttachments() {
+        newlyStaged.forEach { onCancelStaged(it.id) }
+        newlyStaged.clear()
+        textField = TextFieldValue("")
+        if (isPlainNewCapture) {
+            onSaveDraft("")
+            onSaveDraftAttachmentIds(emptyList())
         }
     }
 
     fun cleanupAndClose(clearDraft: Boolean = false) {
         isDisposed.set(true)
-        newlyStaged.forEach { onCancelStaged(it.id) }
-        newlyStaged.clear()
+        if (!isPlainNewCapture || clearDraft) {
+            newlyStaged.forEach { onCancelStaged(it.id) }
+            newlyStaged.clear()
+        }
         if (clearDraft && isPlainNewCapture) {
+            isSubmitted.set(true)
             onSaveDraft("")
+            onSaveDraftAttachmentIds(emptyList())
         }
         onDismiss()
     }
 
     fun requestDismiss() {
+        if (isPlainNewCapture) {
+            persistDraftNow()
+            if (textField.text.isNotBlank() || newlyStaged.isNotEmpty()) {
+                onToast("草稿已自动保存")
+            }
+            cleanupAndClose(clearDraft = false)
+            return
+        }
         val hasDirtyChanges = when {
             target.editingMemo != null ->
                 textField.text != target.editingMemo.content ||
@@ -211,15 +270,11 @@ fun CaptureSheet(
                     removedExistingIds.isNotEmpty()
             target.annotationParent != null ->
                 textField.text.isNotBlank() || newlyStaged.isNotEmpty()
-            else -> newlyStaged.isNotEmpty()
+            else -> false
         }
         if (hasDirtyChanges) {
             confirmDiscard = true
         } else {
-            if (isPlainNewCapture && textField.text.isNotBlank()) {
-                onSaveDraft(textField.text)
-                onToast("草稿已暂存")
-            }
             cleanupAndClose(clearDraft = false)
         }
     }
@@ -243,6 +298,7 @@ fun CaptureSheet(
                             onCancelStaged(att.id)
                         } else {
                             newlyStaged.add(att)
+                            persistDraftNow()
                         }
                     }
                     .onFailure { failed++ }
@@ -268,6 +324,7 @@ fun CaptureSheet(
                             onCancelStaged(att.id)
                         } else {
                             newlyStaged.add(att)
+                            persistDraftNow()
                         }
                     }
                     .onFailure { err ->
@@ -390,8 +447,13 @@ fun CaptureSheet(
             }
             saving = false
             res.onSuccess {
+                isSubmitted.set(true)
                 isDisposed.set(true)
                 newlyStaged.clear()
+                if (isPlainNewCapture) {
+                    onSaveDraft("")
+                    onSaveDraftAttachmentIds(emptyList())
+                }
                 onDismiss()
             }.onFailure { err ->
                 onToast("保存失败：${err.message ?: err}")
@@ -450,16 +512,33 @@ fun CaptureSheet(
                         fontWeight = FontWeight.SemiBold,
                         color = FlomoColors.TextSecondary,
                     )
-                    IconButton(
-                        onClick = { requestDismiss() },
-                        modifier = Modifier.size(30.dp),
-                    ) {
-                        Icon(
-                            Icons.Outlined.Close,
-                            contentDescription = "关闭",
-                            tint = FlomoColors.TextMuted,
-                            modifier = Modifier.size(18.dp),
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isPlainNewCapture && (textField.text.isNotBlank() || newlyStaged.isNotEmpty())) {
+                            Text(
+                                text = "清空草稿",
+                                fontSize = 12.sp,
+                                color = FlomoColors.TextMuted,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        clearDraftAndAttachments()
+                                        onToast("草稿已清空")
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        IconButton(
+                            onClick = { requestDismiss() },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.Close,
+                                contentDescription = "关闭",
+                                tint = FlomoColors.TextMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
 
@@ -558,6 +637,7 @@ fun CaptureSheet(
                                             if (newlyStaged.any { it.id == att.id }) {
                                                 newlyStaged.removeAll { it.id == att.id }
                                                 onCancelStaged(att.id)
+                                                persistDraftNow()
                                             } else {
                                                 existingAttachments.removeAll { it.id == att.id }
                                                 removedExistingIds.add(att.id)

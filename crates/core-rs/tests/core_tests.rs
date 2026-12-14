@@ -735,4 +735,46 @@ fn month_heatmap_queries_arbitrary_months_and_validates_bounds() {
     assert!(store.get_month_heatmap(1969, 12).is_err());
 }
 
+#[test]
+fn test_heatmap_dot_count_scales_with_memos_and_chars() {
+    use core_rs::heatmap_dot_count;
+
+    assert_eq!(heatmap_dot_count(0, 0), 0);
+    assert_eq!(heatmap_dot_count(0, 500), 0);
+    assert_eq!(heatmap_dot_count(1, 20), 1);
+    assert_eq!(heatmap_dot_count(1, 150), 2);
+    assert_eq!(heatmap_dot_count(1, 300), 3);
+    assert_eq!(heatmap_dot_count(1, 600), 4);
+    assert_eq!(heatmap_dot_count(1, 1200), 5);
+    assert_eq!(heatmap_dot_count(2, 10), 2);
+    assert_eq!(heatmap_dot_count(3, 10), 3);
+    assert_eq!(heatmap_dot_count(5, 10), 4);
+    assert_eq!(heatmap_dot_count(8, 10), 5);
+
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+
+    // Long single memo on 2026-08-05 (Pacific/Auckland) -> 1 memo, 300 chars -> 3 dots
+    let long_body = "字".repeat(300);
+    store
+        .create_memo(CreateMemoInput {
+            content: long_body,
+            created_at: Some("2026-08-05T02:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let aug = store.get_month_heatmap(2026, 8).unwrap();
+    let day5 = aug.days.iter().find(|d| d.date == "2026-08-05").unwrap();
+    assert_eq!(day5.count, 1);
+    assert_eq!(day5.char_count, 300);
+    assert_eq!(day5.dot_count, 3);
+
+    let day1 = aug.days.iter().find(|d| d.date == "2026-08-01").unwrap();
+    assert_eq!(day1.count, 0);
+    assert_eq!(day1.char_count, 0);
+    assert_eq!(day1.dot_count, 0);
+}
+
+
 

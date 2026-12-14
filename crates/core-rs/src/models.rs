@@ -200,8 +200,14 @@ pub struct HeatmapDay {
     /// Local calendar date `YYYY-MM-DD` in the bucket timezone (Pacific/Auckland).
     pub date: String,
     pub count: u32,
-    /// Color level: 0 (0), 1 (1-2), 2 (3-5), 3 (6+).
+    /// Total non-whitespace character count across active memos on this day.
+    #[serde(default)]
+    pub char_count: u64,
+    /// Legacy 4-level intensity: 0 (0), 1 (1-2), 2 (3-5), 3 (6+).
     pub level: u8,
+    /// Dot intensity (0..=5) driven by both memo count and character count.
+    #[serde(default)]
+    pub dot_count: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

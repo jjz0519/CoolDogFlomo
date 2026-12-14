@@ -27,7 +27,7 @@ pub use parser::{
     expand_tag_ancestors, normalize_tag, parse_content, rewrite_tag_in_content, ParseResult,
     ParsedRefSpan, ParsedTagSpan,
 };
-pub use store::CoolDogStore;
+pub use store::{heatmap_dot_count, CoolDogStore};
 pub use sync::*;
 #[cfg(feature = "sync-http")]
 pub use sync_client::{validate_server_url, SyncClient, SyncClientConfig};

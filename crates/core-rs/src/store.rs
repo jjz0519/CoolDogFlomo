@@ -1098,6 +1098,32 @@ impl CoolDogStore {
         Ok(())
     }
 
+    pub fn get_staged_attachments(&self, ids: &[String]) -> CoreResult<Vec<Attachment>> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            if let Ok(att) = self.get_attachment(id) {
+                let file_exists = att
+                    .local_path
+                    .as_deref()
+                    .map(|p| std::path::Path::new(p).exists())
+                    .unwrap_or(false)
+                    || att
+                        .local_thumb_path
+                        .as_deref()
+                        .map(|p| std::path::Path::new(p).exists())
+                        .unwrap_or(false);
+                if att.memo_id.is_empty() && att.deleted_at.is_none() && file_exists {
+                    out.push(att);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get_attachment(&self, id: &str) -> CoreResult<Attachment> {
         self.conn
             .query_row(
@@ -1510,18 +1536,22 @@ impl CoolDogStore {
 
         let (start_utc, _) = local_day_utc_bounds(&start_date.format("%Y-%m-%d").to_string(), tz)?;
 
-        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut daily: HashMap<String, (u32, u64)> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT created_at FROM memos
+                "SELECT created_at, content FROM memos
                  WHERE deleted_at IS NULL AND purged_at IS NULL AND created_at >= ?1",
             )?;
-            let rows = stmt.query_map([start_utc], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map([start_utc], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
             for row in rows {
-                let ts = row?;
+                let (ts, content) = row?;
                 if let Ok(local_date) = utc_to_local_date(&ts, tz) {
                     let key = local_date.format("%Y-%m-%d").to_string();
-                    *counts.entry(key).or_insert(0) += 1;
+                    let entry = daily.entry(key).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += count_non_ws_chars(&content);
                 }
             }
         }
@@ -1530,17 +1560,13 @@ impl CoolDogStore {
         let mut cursor = start_date;
         while cursor <= today {
             let date_str = cursor.format("%Y-%m-%d").to_string();
-            let count = counts.get(&date_str).copied().unwrap_or(0);
-            let level = match count {
-                0 => 0,
-                1..=2 => 1,
-                3..=5 => 2,
-                _ => 3,
-            };
+            let (count, day_chars) = daily.get(&date_str).copied().unwrap_or((0, 0));
             out.push(HeatmapDay {
                 date: date_str,
                 count,
-                level,
+                char_count: day_chars,
+                level: heatmap_level(count),
+                dot_count: heatmap_dot_count(count, day_chars),
             });
             cursor = cursor.succ_opt().unwrap();
         }
@@ -1572,7 +1598,7 @@ impl CoolDogStore {
         let (start_utc, _) = local_day_utc_bounds(&first_date, tz)?;
         let (_, end_utc) = local_day_utc_bounds(&last_date, tz)?;
 
-        let mut day_counts: HashMap<u32, u32> = HashMap::new();
+        let mut day_stats: HashMap<u32, (u32, u64)> = HashMap::new();
         let mut memo_count = 0u32;
         let mut char_count = 0u64;
 
@@ -1589,9 +1615,12 @@ impl CoolDogStore {
                 let (ts, content) = row?;
                 if let Ok(local_date) = utc_to_local_date(&ts, tz) {
                     if local_date.year() == year && local_date.month() == month {
-                        *day_counts.entry(local_date.day()).or_insert(0) += 1;
+                        let chars = count_non_ws_chars(&content);
+                        let entry = day_stats.entry(local_date.day()).or_insert((0, 0));
+                        entry.0 += 1;
+                        entry.1 += chars;
                         memo_count += 1;
-                        char_count += count_non_ws_chars(&content);
+                        char_count += chars;
                     }
                 }
             }
@@ -1599,11 +1628,13 @@ impl CoolDogStore {
 
         let mut days = Vec::with_capacity(total_days as usize);
         for d in 1..=total_days {
-            let count = day_counts.get(&d).copied().unwrap_or(0);
+            let (count, day_chars) = day_stats.get(&d).copied().unwrap_or((0, 0));
             days.push(HeatmapDay {
                 date: format!("{year:04}-{month:02}-{d:02}"),
                 count,
+                char_count: day_chars,
                 level: heatmap_level(count),
+                dot_count: heatmap_dot_count(count, day_chars),
             });
         }
 
@@ -1612,7 +1643,7 @@ impl CoolDogStore {
             month,
             memo_count,
             char_count,
-            active_days: day_counts.len() as u32,
+            active_days: day_stats.len() as u32,
             days,
         })
     }
@@ -1680,7 +1711,9 @@ impl CoolDogStore {
                     days.push(HeatmapDay {
                         date: format!("{year:04}-{month:02}-{day:02}"),
                         count: cnt,
+                        char_count: chars,
                         level: heatmap_level(cnt),
+                        dot_count: heatmap_dot_count(cnt, chars),
                     });
                 }
 
@@ -3043,6 +3076,29 @@ fn heatmap_level(count: u32) -> u8 {
         3..=5 => 2,
         _ => 3,
     }
+}
+
+/// Compute 0..=5 dot intensity from both daily memo count and total non-whitespace character count.
+pub fn heatmap_dot_count(count: u32, char_count: u64) -> u8 {
+    if count == 0 {
+        return 0;
+    }
+    let by_count = match count {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3..=4 => 3,
+        5..=6 => 4,
+        _ => 5,
+    };
+    let by_chars = match char_count {
+        0..=99 => 1,
+        100..=249 => 2,
+        250..=499 => 3,
+        500..=999 => 4,
+        _ => 5,
+    };
+    by_count.max(by_chars)
 }
 
 fn count_non_ws_chars(content: &str) -> u64 {

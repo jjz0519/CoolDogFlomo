@@ -564,6 +564,26 @@ async fn cancel_staged_attachment(state: State<'_, AppState>, id: String) -> Res
 }
 
 #[tauri::command]
+async fn get_staged_attachments(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<Attachment>, String> {
+    for id in &ids {
+        validate_safe_id(id, "attachment_id").map_err(map_err)?;
+    }
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .get_staged_attachments(&ids)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
 async fn get_attachment_data_url(
     state: State<'_, AppState>,
     id: String,
@@ -1244,6 +1264,7 @@ pub fn run() {
             stage_attachment_bytes,
             pick_and_stage_attachments,
             cancel_staged_attachment,
+            get_staged_attachments,
             get_attachment_data_url,
             open_external_url,
             get_tag_tree,

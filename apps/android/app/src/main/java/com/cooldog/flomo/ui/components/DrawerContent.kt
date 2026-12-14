@@ -190,24 +190,28 @@ fun DrawerContent(
                     active = state.activeView == NavView.ALL &&
                         state.selectedTags.isEmpty() &&
                         state.selectedDate == null,
+                    prominent = true,
                     onClick = { onSelectView(NavView.ALL) },
                 )
                 DrawerNavItem(
                     icon = Icons.Outlined.StarOutline,
                     label = "置顶与星标",
                     active = state.activeView == NavView.PINNED_STARRED,
+                    prominent = true,
                     onClick = { onSelectView(NavView.PINNED_STARRED) },
                 )
                 DrawerNavItem(
                     icon = Icons.Outlined.AutoAwesome,
                     label = "每日回顾",
                     active = state.activeView == NavView.DAILY_REVIEW,
+                    prominent = true,
                     onClick = { onSelectView(NavView.DAILY_REVIEW) },
                 )
                 DrawerNavItem(
                     icon = Icons.Outlined.Explore,
                     label = "随机漫步",
                     active = state.activeView == NavView.RANDOM_WALK,
+                    prominent = true,
                     onClick = { onSelectView(NavView.RANDOM_WALK) },
                 )
 
@@ -273,29 +277,42 @@ private fun DrawerNavItem(
     label: String,
     active: Boolean,
     badge: String? = null,
+    prominent: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val shape = RoundedCornerShape(if (prominent) 10.dp else 8.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 1.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .padding(vertical = if (prominent) 2.dp else 1.dp)
+            .clip(shape)
             .background(if (active) FlomoColors.Accent else Color.Transparent)
             .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(
+                horizontal = if (prominent) 12.dp else 10.dp,
+                vertical = if (prominent) 11.dp else 9.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (active) Color.White else FlomoColors.TextSecondary,
-            modifier = Modifier.size(18.dp),
+            tint = when {
+                active -> Color.White
+                prominent -> Color(0xFF2C323B)
+                else -> FlomoColors.TextSecondary
+            },
+            modifier = Modifier.size(if (prominent) 22.dp else 18.dp),
         )
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(if (prominent) 12.dp else 10.dp))
         Text(
             text = label,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Medium,
+            fontSize = if (prominent) 16.sp else 14.sp,
+            fontWeight = when {
+                active && prominent -> FontWeight.Bold
+                prominent -> FontWeight.SemiBold
+                else -> FontWeight.Medium
+            },
             color = if (active) Color.White else FlomoColors.TextPrimary,
             modifier = Modifier.weight(1f),
         )

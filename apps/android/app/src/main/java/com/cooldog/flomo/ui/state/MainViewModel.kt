@@ -153,8 +153,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.captureDraft = text
     }
 
+    fun loadCaptureDraftAttachmentIds(): List<String> = prefs.captureDraftAttachmentIds
+
+    fun saveCaptureDraftAttachmentIds(ids: List<String>) {
+        prefs.captureDraftAttachmentIds = ids
+    }
+
     fun clearCaptureDraft() {
         prefs.captureDraft = ""
+        prefs.captureDraftAttachmentIds = emptyList()
     }
 
     fun refreshAll(showPullRefresh: Boolean = false) {

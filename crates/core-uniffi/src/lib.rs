@@ -271,7 +271,9 @@ impl From<OverviewStats> for FfiOverviewStats {
 pub struct FfiHeatmapDay {
     pub date: String,
     pub count: u32,
+    pub char_count: u64,
     pub level: u8,
+    pub dot_count: u8,
 }
 
 impl From<HeatmapDay> for FfiHeatmapDay {
@@ -279,7 +281,9 @@ impl From<HeatmapDay> for FfiHeatmapDay {
         Self {
             date: h.date,
             count: h.count,
+            char_count: h.char_count,
             level: h.level,
+            dot_count: h.dot_count,
         }
     }
 }
@@ -793,6 +797,12 @@ impl CoolDogClient {
         let guard = self.lock_store()?;
         guard.cancel_staged_attachment(&id)?;
         Ok(())
+    }
+
+    pub fn get_staged_attachments(&self, ids: Vec<String>) -> Result<Vec<FfiAttachment>, FfiError> {
+        let guard = self.lock_store()?;
+        let list = guard.get_staged_attachments(&ids)?;
+        Ok(list.into_iter().map(FfiAttachment::from).collect())
     }
 
     pub fn read_attachment_bytes(

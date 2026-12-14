@@ -172,6 +172,11 @@ class CoolDogRepository(
     suspend fun cancelStagedAttachment(id: String) =
         withContext(Dispatchers.IO) { getClient().cancelStagedAttachment(id) }
 
+    suspend fun getStagedAttachments(ids: List<String>): List<FfiAttachment> =
+        withContext(Dispatchers.IO) {
+            if (ids.isEmpty()) emptyList() else getClient().getStagedAttachments(ids)
+        }
+
     fun getCachedBitmap(attachmentId: String, thumb: Boolean): Bitmap? {
         val key = "$attachmentId:${if (thumb) "t" else "f"}"
         return bitmapCache.get(key)

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronLeft
@@ -34,8 +35,10 @@ import com.cooldog.flomo.ui.theme.FlomoColors
 import uniffi.core_uniffi.FfiHeatmapDay
 import uniffi.core_uniffi.FfiMonthStats
 import java.time.LocalDate
+import java.time.ZoneId
 
 private val WEEKDAYS = listOf("一", "二", "三", "四", "五", "六", "日")
+private val BUCKET_ZONE: ZoneId = ZoneId.of("Pacific/Auckland")
 
 private data class HeatmapCell(
     val dayNum: Int,
@@ -54,6 +57,11 @@ fun MonthlyHeatmap(
     onResetToCurrentMonth: (() -> Unit)? = null,
     onOpenAllStats: (() -> Unit)? = null,
 ) {
+    val todayStr = remember(monthStats) {
+        runCatching { LocalDate.now(BUCKET_ZONE).toString() }
+            .getOrElse { LocalDate.now().toString() }
+    }
+
     val cells: List<HeatmapCell?> = remember(monthStats) {
         if (monthStats == null || monthStats.days.isEmpty()) {
             emptyList()
@@ -84,7 +92,7 @@ fun MonthlyHeatmap(
                     val titleText = monthStats?.let { "${it.year}年${it.month}月" } ?: "本月"
                     Text(
                         text = titleText,
-                        fontSize = 12.5.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (isCurrentMonth) FlomoColors.TextSecondary else FlomoColors.AccentDeep,
                         modifier = Modifier
@@ -146,12 +154,12 @@ fun MonthlyHeatmap(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             WEEKDAYS.forEach { w ->
                 Text(
                     text = w,
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     color = FlomoColors.TextMuted,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.weight(1f),
@@ -161,11 +169,11 @@ fun MonthlyHeatmap(
 
         // Calendar grid rows
         val rows = cells.chunked(7)
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
             rows.forEach { row ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     row.forEach { cell ->
                         if (cell == null) {
@@ -176,16 +184,35 @@ fun MonthlyHeatmap(
                             )
                         } else {
                             val isSelected = selectedDate == cell.day.date
-                            val (bg, fg) = heatmapColors(cell.day.level)
+                            val isToday = cell.day.date == todayStr
+                            val hasNotes = cell.day.count > 0u
+                            val dotCount = cell.day.dotCount.toInt().coerceIn(0, 5)
+                            val cellBg = when {
+                                isToday && isSelected -> FlomoColors.Accent.copy(alpha = 0.24f)
+                                isToday -> FlomoColors.Accent.copy(alpha = 0.18f)
+                                isSelected -> FlomoColors.Accent.copy(alpha = 0.14f)
+                                else -> Color.Transparent
+                            }
+                            val numColor = when {
+                                isToday || isSelected -> FlomoColors.AccentDeep
+                                hasNotes -> FlomoColors.TextPrimary
+                                else -> Color(0xFF848B96)
+                            }
+                            val numWeight = when {
+                                isToday || isSelected -> FontWeight.Bold
+                                hasNotes -> FontWeight.SemiBold
+                                else -> FontWeight.Medium
+                            }
+
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(bg)
+                                    .clip(CircleShape)
+                                    .background(cellBg)
                                     .then(
                                         if (isSelected) {
-                                            Modifier.border(2.dp, FlomoColors.AccentDeep, RoundedCornerShape(5.dp))
+                                            Modifier.border(1.5.dp, FlomoColors.AccentDeep, CircleShape)
                                         } else {
                                             Modifier
                                         }
@@ -195,12 +222,33 @@ fun MonthlyHeatmap(
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    text = cell.dayNum.toString(),
-                                    fontSize = 10.5.sp,
-                                    fontWeight = if (cell.day.level >= 2u) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = fg,
-                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Text(
+                                        text = cell.dayNum.toString(),
+                                        fontSize = 14.sp,
+                                        lineHeight = 16.sp,
+                                        fontWeight = numWeight,
+                                        color = numColor,
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Row(
+                                        modifier = Modifier.height(4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        repeat(dotCount) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(3.5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(FlomoColors.AccentStrong),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -215,11 +263,4 @@ fun MonthlyHeatmap(
             }
         }
     }
-}
-
-private fun heatmapColors(level: UByte): Pair<Color, Color> = when (level.toInt()) {
-    1 -> FlomoColors.Heat1Bg to FlomoColors.Heat1Text
-    2 -> FlomoColors.Heat2Bg to FlomoColors.Heat2Text
-    3 -> FlomoColors.Heat3Bg to FlomoColors.Heat3Text
-    else -> FlomoColors.Heat0Bg to FlomoColors.Heat0Text
 }

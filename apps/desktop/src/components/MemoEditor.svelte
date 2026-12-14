@@ -60,6 +60,7 @@
     initialContent?: string;
     initialAttachments?: Attachment[];
     initialReferences?: MemoSummary[];
+    draftKey?: string;
     placeholder?: string;
     submitLabel?: string;
     showCancel?: boolean;
@@ -78,6 +79,7 @@
     initialContent = "",
     initialAttachments = [],
     initialReferences = [],
+    draftKey = undefined,
     placeholder = "现在的想法是...",
     submitLabel = "发送",
     showCancel = false,
@@ -140,6 +142,97 @@
   const refMetaCache = new Map<string, MemoRefMeta>();
   let autocompleteTimer: ReturnType<typeof setTimeout> | null = null;
   let autocompleteSeq = 0;
+  let draftTimer: ReturnType<typeof setTimeout> | null = null;
+  let isComponentDestroyed = false;
+
+  interface StoredDraft {
+    content: string;
+    attachmentIds: string[];
+  }
+
+  function loadStoredDraft(): StoredDraft | null {
+    if (!draftKey) return null;
+    try {
+      const raw = localStorage.getItem(draftKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<StoredDraft> | string;
+      if (typeof parsed === "string") {
+        return { content: parsed, attachmentIds: [] };
+      }
+      if (parsed && typeof parsed === "object") {
+        const content = typeof parsed.content === "string" ? parsed.content : "";
+        const attachmentIds = Array.isArray(parsed.attachmentIds)
+          ? parsed.attachmentIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+          : [];
+        if (content.trim().length > 0 || attachmentIds.length > 0) {
+          return { content, attachmentIds };
+        }
+      }
+    } catch {
+      // Fallback if a legacy raw string was stored
+      try {
+        const raw = localStorage.getItem(draftKey);
+        if (raw && raw.trim().length > 0) {
+          return { content: raw, attachmentIds: [] };
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  function getDraftMarkdown(): string {
+    if (sourceMode) return rawMarkdown;
+    if (!editor) return rawMarkdown;
+    return tiptapDocToMarkdown(editor.getJSON());
+  }
+
+  function clearStoredDraft() {
+    if (draftTimer) {
+      clearTimeout(draftTimer);
+      draftTimer = null;
+    }
+    if (!draftKey) return;
+    try {
+      localStorage.removeItem(draftKey);
+    } catch {
+      // ignore
+    }
+  }
+
+  function saveDraftNow() {
+    if (!draftKey) return;
+    if (draftTimer) {
+      clearTimeout(draftTimer);
+      draftTimer = null;
+    }
+    const content = getDraftMarkdown();
+    const attachmentIds = addedAttachmentIds;
+    try {
+      if (content.trim().length === 0 && attachmentIds.length === 0) {
+        localStorage.removeItem(draftKey);
+      } else {
+        const payload: StoredDraft = { content, attachmentIds };
+        localStorage.setItem(draftKey, JSON.stringify(payload));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function scheduleSaveDraft() {
+    if (!draftKey) return;
+    if (draftTimer) clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => {
+      draftTimer = null;
+      saveDraftNow();
+    }, 200);
+  }
+
+  function handleWindowBeforeUnload() {
+    saveDraftNow();
+  }
 
   function shortDateLabel(isoUtc: string): string {
     if (!isoUtc) return "";
@@ -237,9 +330,38 @@
   }
 
   onMount(() => {
-    rawMarkdown = initialContent;
+    const restoredDraft = !initialContent && initialAttachments.length === 0 ? loadStoredDraft() : null;
+    const startContent = restoredDraft ? restoredDraft.content : initialContent;
+    rawMarkdown = startContent;
     attachments = [...initialAttachments];
     initialAttachmentIdSet = new Set(initialAttachments.map((a) => a.id));
+
+    if (restoredDraft && restoredDraft.attachmentIds.length > 0) {
+      void api
+        .getStagedAttachments(restoredDraft.attachmentIds)
+        .then((validAtts) => {
+          if (isComponentDestroyed) return;
+          if (validAtts.length > 0) {
+            const existingIds = new Set(attachments.map((a) => a.id));
+            const merged = validAtts.filter((a) => !existingIds.has(a.id));
+            if (merged.length > 0) {
+              attachments = [...merged, ...attachments];
+              addedAttachmentIds = [...merged.map((a) => a.id), ...addedAttachmentIds];
+            }
+          }
+          if (validAtts.length !== restoredDraft.attachmentIds.length) {
+            saveDraftNow();
+          }
+        })
+        .catch(() => {
+          // ignore if staged attachment lookup fails
+        });
+    }
+
+    if (draftKey) {
+      window.addEventListener("beforeunload", handleWindowBeforeUnload);
+      window.addEventListener("pagehide", handleWindowBeforeUnload);
+    }
 
     for (const refItem of initialReferences) {
       const id = refItem.id.toUpperCase();
@@ -281,7 +403,7 @@
         MemoRefNode,
         SyntaxHighlightExtension,
       ],
-      content: markdownToTiptapDoc(initialContent, refMetaCache),
+      content: markdownToTiptapDoc(startContent, refMetaCache),
       editorProps: {
         handleKeyDown: (_view, event) => {
           if (event.isComposing || event.keyCode === 229) {
@@ -417,6 +539,7 @@
       onUpdate: ({ editor: e }) => {
         syncToolbarState(e);
         scheduleAutocomplete(e);
+        scheduleSaveDraft();
       },
       onSelectionUpdate: ({ editor: e }) => {
         syncToolbarState(e);
@@ -430,14 +553,21 @@
   });
 
   onDestroy(() => {
+    isComponentDestroyed = true;
     stopResize();
     if (autocompleteTimer) {
       clearTimeout(autocompleteTimer);
       autocompleteTimer = null;
     }
     autocompleteSeq++;
-    for (const id of addedAttachmentIds) {
-      void api.cancelStagedAttachment(id).catch(() => {});
+    if (draftKey) {
+      window.removeEventListener("beforeunload", handleWindowBeforeUnload);
+      window.removeEventListener("pagehide", handleWindowBeforeUnload);
+      saveDraftNow();
+    } else {
+      for (const id of addedAttachmentIds) {
+        void api.cancelStagedAttachment(id).catch(() => {});
+      }
     }
     editor?.destroy();
   });
@@ -600,6 +730,7 @@
       editor.commands.focus("end");
       void hydrateUnresolvedRefs(editor);
     }
+    scheduleSaveDraft();
   }
 
   function getCurrentMarkdown(): string {
@@ -613,6 +744,7 @@
       rawMarkdown +=
         (rawMarkdown && !rawMarkdown.endsWith("\n") ? "\n" : "") +
         "| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n\n";
+      scheduleSaveDraft();
       return;
     }
     if (editorHeight < 196) {
@@ -691,6 +823,7 @@
   function triggerHash() {
     if (sourceMode) {
       rawMarkdown += " #";
+      scheduleSaveDraft();
       return;
     }
     editor?.chain().focus().insertContent("#").run();
@@ -699,6 +832,7 @@
   function triggerAtRef() {
     if (sourceMode) {
       rawMarkdown += " @";
+      scheduleSaveDraft();
       return;
     }
     editor?.chain().focus().insertContent("@").run();
@@ -710,6 +844,7 @@
       if (staged.length > 0) {
         attachments = [...attachments, ...staged];
         addedAttachmentIds = [...addedAttachmentIds, ...staged.map((a) => a.id)];
+        saveDraftNow();
       }
     } catch (e) {
       onToast?.(`添加图片失败：${String(e)}`);
@@ -724,6 +859,7 @@
         const att = await api.stageAttachmentBytes(buf);
         attachments = [...attachments, att];
         addedAttachmentIds = [...addedAttachmentIds, att.id];
+        saveDraftNow();
       } catch (e) {
         onToast?.(`添加图片失败：${String(e)}`);
       }
@@ -736,6 +872,7 @@
       removedAttachmentIds = [...removedAttachmentIds, att.id];
     } else {
       addedAttachmentIds = addedAttachmentIds.filter((id) => id !== att.id);
+      saveDraftNow();
       try {
         await api.cancelStagedAttachment(att.id);
       } catch {
@@ -783,6 +920,7 @@
       if (!showCancel) {
         rawMarkdown = "";
         attachments = [];
+        clearStoredDraft();
         editor?.commands.clearContent();
         closePopup();
       }
@@ -882,6 +1020,7 @@
       style="height: {editorHeight}px"
       bind:value={rawMarkdown}
       {placeholder}
+      oninput={scheduleSaveDraft}
       onkeydown={handleSourceKeydown}
     ></textarea>
   {/if}

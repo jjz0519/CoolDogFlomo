@@ -118,7 +118,9 @@ export interface OverviewStats {
 export interface HeatmapDay {
   date: string;
   count: number;
+  char_count: number;
   level: number;
+  dot_count: number;
 }
 
 export interface MonthStats {
@@ -317,6 +319,8 @@ export const api = {
     invoke<Attachment[]>("pick_and_stage_attachments"),
   cancelStagedAttachment: (id: string) =>
     invoke<void>("cancel_staged_attachment", { id }),
+  getStagedAttachments: (ids: string[]) =>
+    invoke<Attachment[]>("get_staged_attachments", { ids }),
   getAttachmentDataUrl: (id: string, thumb = false) =>
     invoke<string>("get_attachment_data_url", { id, thumb }),
   openExternalUrl: (url: string) =>

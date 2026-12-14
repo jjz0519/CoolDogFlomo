@@ -51,6 +51,17 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
         get() = prefs.getString(KEY_CAPTURE_DRAFT, "") ?: ""
         set(value) = prefs.edit { putString(KEY_CAPTURE_DRAFT, value) }
 
+    /** Persisted staged attachment IDs for the new quick-capture draft. */
+    var captureDraftAttachmentIds: List<String>
+        get() = prefs.getString(KEY_CAPTURE_DRAFT_ATTACHMENTS, "")
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
+        set(value) = prefs.edit {
+            putString(KEY_CAPTURE_DRAFT_ATTACHMENTS, value.filter { it.isNotBlank() }.joinToString(","))
+        }
+
     fun getSyncConfig(): SyncSettingsConfig = SyncSettingsConfig(
         enabled = syncEnabled,
         serverUrl = serverUrl,
@@ -76,6 +87,7 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
         private const val KEY_MEMO_FONT_SCALE = "memo_font_scale"
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_CAPTURE_DRAFT = "capture_draft"
+        private const val KEY_CAPTURE_DRAFT_ATTACHMENTS = "capture_draft_attachments"
 
         fun defaultDeviceName(): String {
             val model = Build.MODEL?.trim().orEmpty()

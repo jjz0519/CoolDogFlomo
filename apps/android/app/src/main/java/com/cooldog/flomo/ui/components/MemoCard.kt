@@ -144,8 +144,9 @@ fun MemoCard(
             ) {
                 Text(
                     text = TimeFormat.formatDeviceTimestamp(memo.createdAt),
-                    fontSize = 12.sp,
-                    color = FlomoColors.TextMuted,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = FlomoColors.TextSecondary,
                 )
                 if (memo.isPinned && !isTrash) {
                     Spacer(Modifier.width(6.dp))

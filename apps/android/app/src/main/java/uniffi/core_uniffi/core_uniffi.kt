@@ -794,6 +794,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -846,6 +848,8 @@ internal interface UniffiLib : Library {
     fun uniffi_core_uniffi_fn_method_cooldogclient_get_overview_stats(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_get_review_rule(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_core_uniffi_fn_method_cooldogclient_get_staged_attachments(`ptr`: Pointer,`ids`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_get_tag_tree(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1041,6 +1045,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_get_review_rule(
     ): Short
+    fun uniffi_core_uniffi_checksum_method_cooldogclient_get_staged_attachments(
+    ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_get_tag_tree(
     ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_hybrid_search(
@@ -1151,6 +1157,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_get_review_rule() != 59214.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_get_staged_attachments() != 29046.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_get_tag_tree() != 10992.toShort()) {
@@ -1676,6 +1685,8 @@ public interface CoolDogClientInterface {
     
     fun `getReviewRule`(): FfiReviewRule
     
+    fun `getStagedAttachments`(`ids`: List<kotlin.String>): List<FfiAttachment>
+    
     fun `getTagTree`(): List<FfiTagNode>
     
     fun `hybridSearch`(`query`: FfiListMemosQuery, `serverUrl`: kotlin.String?, `masterToken`: kotlin.String?, `deviceName`: kotlin.String?, `enableSemantic`: kotlin.Boolean): FfiHybridSearchResponse
@@ -1981,6 +1992,19 @@ open class CoolDogClient: Disposable, AutoCloseable, CoolDogClientInterface {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_core_uniffi_fn_method_cooldogclient_get_review_rule(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `getStagedAttachments`(`ids`: List<kotlin.String>): List<FfiAttachment> {
+            return FfiConverterSequenceTypeFfiAttachment.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_core_uniffi_fn_method_cooldogclient_get_staged_attachments(
+        it, FfiConverterSequenceString.lower(`ids`),_status)
 }
     }
     )
@@ -2538,7 +2562,9 @@ public object FfiConverterTypeFfiDailyReviewResult: FfiConverterRustBuffer<FfiDa
 data class FfiHeatmapDay (
     var `date`: kotlin.String, 
     var `count`: kotlin.UInt, 
-    var `level`: kotlin.UByte
+    var `charCount`: kotlin.ULong, 
+    var `level`: kotlin.UByte, 
+    var `dotCount`: kotlin.UByte
 ) {
     
     companion object
@@ -2552,6 +2578,8 @@ public object FfiConverterTypeFfiHeatmapDay: FfiConverterRustBuffer<FfiHeatmapDa
         return FfiHeatmapDay(
             FfiConverterString.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUByte.read(buf),
             FfiConverterUByte.read(buf),
         )
     }
@@ -2559,13 +2587,17 @@ public object FfiConverterTypeFfiHeatmapDay: FfiConverterRustBuffer<FfiHeatmapDa
     override fun allocationSize(value: FfiHeatmapDay) = (
             FfiConverterString.allocationSize(value.`date`) +
             FfiConverterUInt.allocationSize(value.`count`) +
-            FfiConverterUByte.allocationSize(value.`level`)
+            FfiConverterULong.allocationSize(value.`charCount`) +
+            FfiConverterUByte.allocationSize(value.`level`) +
+            FfiConverterUByte.allocationSize(value.`dotCount`)
     )
 
     override fun write(value: FfiHeatmapDay, buf: ByteBuffer) {
             FfiConverterString.write(value.`date`, buf)
             FfiConverterUInt.write(value.`count`, buf)
+            FfiConverterULong.write(value.`charCount`, buf)
             FfiConverterUByte.write(value.`level`, buf)
+            FfiConverterUByte.write(value.`dotCount`, buf)
     }
 }
 

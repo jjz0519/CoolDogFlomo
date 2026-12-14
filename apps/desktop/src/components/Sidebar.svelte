@@ -372,38 +372,38 @@
       <nav class="nav-list">
         <button
           type="button"
-          class="nav-item"
+          class="nav-item primary-nav"
           class:active={activeView === "all" && selectedTags.length === 0 && !selectedDate}
           onclick={() => onSelectView("all")}
         >
-          <FileText size={15} />
+          <FileText size={18} strokeWidth={2.1} />
           <span>全部笔记</span>
         </button>
         <button
           type="button"
-          class="nav-item"
+          class="nav-item primary-nav"
           class:active={activeView === "pinned_starred"}
           onclick={() => onSelectView("pinned_starred")}
         >
-          <Star size={15} />
+          <Star size={18} strokeWidth={2.1} />
           <span>置顶与星标</span>
         </button>
         <button
           type="button"
-          class="nav-item"
+          class="nav-item primary-nav"
           class:active={activeView === "daily_review"}
           onclick={() => onSelectView("daily_review")}
         >
-          <Sparkles size={15} />
+          <Sparkles size={18} strokeWidth={2.1} />
           <span>每日回顾</span>
         </button>
         <button
           type="button"
-          class="nav-item"
+          class="nav-item primary-nav"
           class:active={activeView === "random_walk"}
           onclick={() => onSelectView("random_walk")}
         >
-          <Compass size={15} />
+          <Compass size={18} strokeWidth={2.1} />
           <span>随机漫步</span>
         </button>
       </nav>
@@ -760,8 +760,8 @@
   .nav-list {
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    margin-bottom: 6px;
+    gap: 4px;
+    margin-bottom: 8px;
   }
 
   .nav-item {
@@ -778,7 +778,23 @@
     font-size: calc(13.5px * var(--ui-scale));
     font-weight: 500;
     text-align: left;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  .nav-item.primary-nav {
+    min-height: calc(40px * var(--ui-scale));
+    padding: 8px 12px;
+    gap: 10px;
+    border-radius: 10px;
+    color: var(--text-primary);
+    font-size: calc(15px * var(--ui-scale));
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+
+  .nav-item.primary-nav :global(svg) {
+    color: #3f4752;
+    transition: color 0.12s ease;
   }
 
   .nav-item :global(svg) {
@@ -796,8 +812,25 @@
     color: var(--text-primary);
   }
 
+  .nav-item.primary-nav:hover {
+    background: rgba(15, 23, 42, 0.065);
+    color: var(--text-primary);
+  }
+
+  .nav-item.primary-nav:hover :global(svg) {
+    color: var(--text-primary);
+  }
+
   .nav-item.active {
     background: var(--accent);
+    color: #fff;
+  }
+
+  .nav-item.primary-nav.active {
+    box-shadow: 0 2px 8px rgba(48, 207, 121, 0.28);
+  }
+
+  .nav-item.primary-nav.active :global(svg) {
     color: #fff;
   }
 
