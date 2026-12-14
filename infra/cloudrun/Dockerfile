@@ -11,8 +11,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/core-rs/Cargo.toml crates/core-rs/Cargo.toml
 COPY crates/core-uniffi/Cargo.toml crates/core-uniffi/Cargo.toml
 COPY crates/server/Cargo.toml crates/server/Cargo.toml
+COPY crates/cooldog-cli/Cargo.toml crates/cooldog-cli/Cargo.toml
 
-RUN mkdir -p crates/core-rs/src crates/core-uniffi/src crates/server/src/bin \
+RUN mkdir -p crates/core-rs/src crates/core-uniffi/src crates/server/src/bin crates/cooldog-cli/src \
     && echo "pub fn _stub() {}" > crates/core-rs/src/lib.rs \
     && echo "pub fn _stub() {}" > crates/core-uniffi/src/lib.rs \
     && echo "pub fn _stub() {}" > crates/server/src/lib.rs \
@@ -20,13 +21,16 @@ RUN mkdir -p crates/core-rs/src crates/core-uniffi/src crates/server/src/bin \
     && echo "fn main() {}" > crates/server/src/bin/verify_gcp.rs \
     && echo "fn main() {}" > crates/server/src/bin/restore_backup.rs \
     && echo "fn main() {}" > crates/server/src/bin/drive_oauth.rs \
+    && echo "pub fn _stub() {}" > crates/cooldog-cli/src/lib.rs \
+    && echo "fn main() {}" > crates/cooldog-cli/src/main.rs \
     && cargo build --release --locked -p cooldog-server --bin cooldog-server \
-    && rm -rf crates/core-rs/src crates/core-uniffi/src crates/server/src
+    && rm -rf crates/core-rs/src crates/core-uniffi/src crates/server/src crates/cooldog-cli/src
 
 # Copy real sources and build final binary
 COPY crates/core-rs crates/core-rs
 COPY crates/core-uniffi crates/core-uniffi
 COPY crates/server crates/server
+COPY crates/cooldog-cli crates/cooldog-cli
 COPY shared shared
 
 RUN touch crates/core-rs/src/lib.rs crates/server/src/lib.rs crates/server/src/main.rs \
