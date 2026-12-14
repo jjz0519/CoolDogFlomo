@@ -162,6 +162,11 @@ impl SyncManager {
             .unwrap_or(false)
     }
 
+    /// Return a clone of the shared `SyncClient` when cloud sync is enabled and configured.
+    pub fn active_client(&self) -> Option<SyncClient> {
+        self.cached_client.read().ok().and_then(|g| g.clone())
+    }
+
     pub fn status_snapshot(&self) -> SyncStatusSnapshot {
         let pending = count_total_pending(&self.store);
         let mut snap = self

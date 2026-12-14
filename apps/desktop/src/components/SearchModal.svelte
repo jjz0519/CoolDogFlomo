@@ -1,7 +1,13 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
-  import { Search, X, Star, Image as ImageIcon, Calendar, Tag } from "lucide-svelte";
-  import { api, formatMemoTimestamp, type MemoDetail } from "../lib/api";
+  import { Search, X, Star, Image as ImageIcon, Calendar, Tag, Sparkles } from "lucide-svelte";
+  import {
+    api,
+    formatMemoTimestamp,
+    type HybridSearchHit,
+    type ListMemosQuery,
+    type MemoDetail,
+  } from "../lib/api";
 
   interface Props {
     timezone: string;
@@ -20,61 +26,127 @@
   let filterHasImages = $state(false);
   let dateFrom = $state("");
   let dateTo = $state("");
-  let results = $state<MemoDetail[]>([]);
+  let hits = $state<HybridSearchHit[]>([]);
   let loading = $state(false);
+  let semanticLoading = $state(false);
+  let semanticUsed = $state(false);
+  let fallbackReason = $state<string | null>(null);
+  let embeddedMemoCount = $state(0);
   let activeIdx = $state(0);
 
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let kwTimer: ReturnType<typeof setTimeout> | null = null;
+  let semTimer: ReturnType<typeof setTimeout> | null = null;
   let searchSeq = 0;
 
   onMount(() => {
     inputEl?.focus();
-    void runSearch();
+    triggerSearchNow();
   });
 
   onDestroy(() => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
+    clearTimers();
     searchSeq++;
   });
 
-  function scheduleSearch() {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = null;
-      void runSearch();
-    }, 100);
+  function clearTimers() {
+    if (kwTimer) {
+      clearTimeout(kwTimer);
+      kwTimer = null;
+    }
+    if (semTimer) {
+      clearTimeout(semTimer);
+      semTimer = null;
+    }
   }
 
-  async function runSearch() {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
+  function buildQuery(): ListMemosQuery {
+    return {
+      view: "all",
+      search: keyword.trim() ? keyword.trim() : null,
+      tags: filterTag ? [filterTag] : [],
+      is_starred: filterStarred ? true : null,
+      has_attachments: filterHasImages ? true : null,
+      date_from: dateFrom || null,
+      date_to: dateTo || null,
+      limit: 40,
+    };
+  }
+
+  function scheduleSearch() {
+    clearTimers();
+    const seq = ++searchSeq;
+    const hasKw = keyword.trim().length > 0;
+    semanticUsed = false;
+    fallbackReason = null;
+    semanticLoading = false;
+
+    // Track A: 100ms debounce for instant local FTS5 results
+    kwTimer = setTimeout(() => {
+      kwTimer = null;
+      void runTrack(seq, false);
+    }, 100);
+
+    // Track B: 400ms debounce for hybrid semantic RRF fusion (non-empty query only)
+    if (hasKw) {
+      semTimer = setTimeout(() => {
+        semTimer = null;
+        void runTrack(seq, true);
+      }, 400);
     }
-    const reqSeq = ++searchSeq;
-    loading = true;
+  }
+
+  function triggerSearchNow() {
+    clearTimers();
+    const seq = ++searchSeq;
+    const hasKw = keyword.trim().length > 0;
+    semanticUsed = false;
+    fallbackReason = null;
+    semanticLoading = false;
+
+    void runTrack(seq, false);
+    if (hasKw) {
+      semTimer = setTimeout(() => {
+        semTimer = null;
+        void runTrack(seq, true);
+      }, 400);
+    }
+  }
+
+  async function runTrack(reqSeq: number, enableSemantic: boolean) {
+    const query = buildQuery();
+    if (enableSemantic) {
+      semanticLoading = true;
+    } else {
+      loading = hits.length === 0;
+    }
+
     try {
-      const list = await api.listMemos({
-        view: "all",
-        search: keyword.trim() ? keyword.trim() : null,
-        tags: filterTag ? [filterTag] : [],
-        is_starred: filterStarred ? true : null,
-        has_attachments: filterHasImages ? true : null,
-        date_from: dateFrom || null,
-        date_to: dateTo || null,
-        limit: 40,
-      });
+      const resp = await api.hybridSearch(query, enableSemantic);
       if (reqSeq !== searchSeq) return;
-      results = list;
-      activeIdx = 0;
+      hits = resp.hits;
+      embeddedMemoCount = resp.embedded_memo_count;
+      if (enableSemantic) {
+        semanticUsed = resp.semantic_used;
+        fallbackReason = resp.semantic_fallback_reason ?? null;
+      }
+      if (activeIdx >= hits.length) {
+        activeIdx = 0;
+      }
     } catch {
       if (reqSeq !== searchSeq) return;
-      results = [];
+      if (!enableSemantic) {
+        hits = [];
+      } else {
+        semanticUsed = false;
+        fallbackReason = "离线或云端暂不可用，已降级为本地 FTS5";
+      }
     } finally {
       if (reqSeq === searchSeq) {
-        loading = false;
+        if (enableSemantic) {
+          semanticLoading = false;
+        } else {
+          loading = false;
+        }
       }
     }
   }
@@ -99,23 +171,61 @@
       target instanceof HTMLSelectElement ||
       (target instanceof HTMLInputElement && target.type === "date");
 
-    if (e.key === "ArrowDown" && !isFilterControl && results.length > 0) {
+    if (e.key === "ArrowDown" && !isFilterControl && hits.length > 0) {
       e.preventDefault();
-      activeIdx = (activeIdx + 1) % results.length;
+      activeIdx = (activeIdx + 1) % hits.length;
       scrollActiveIntoView();
-    } else if (e.key === "ArrowUp" && !isFilterControl && results.length > 0) {
+    } else if (e.key === "ArrowUp" && !isFilterControl && hits.length > 0) {
       e.preventDefault();
-      activeIdx = (activeIdx - 1 + results.length) % results.length;
+      activeIdx = (activeIdx - 1 + hits.length) % hits.length;
       scrollActiveIntoView();
-    } else if (e.key === "Enter" && !isFilterControl && results[activeIdx]) {
+    } else if (e.key === "Enter" && !isFilterControl && hits[activeIdx]) {
       e.preventDefault();
-      onSelectMemo(results[activeIdx], keyword.trim());
+      onSelectMemo(hits[activeIdx].memo, keyword.trim());
     }
   }
 
   function snippet(content: string): string {
     return content.replace(/\s+/g, " ").trim().slice(0, 140);
   }
+
+  function matchBadgeLabel(hit: HybridSearchHit): string {
+    if (hit.match_kind === "both") return "混合";
+    if (hit.match_kind === "semantic") {
+      const pct =
+        hit.semantic_score != null
+          ? ` ${Math.round(Math.max(0, Math.min(1, hit.semantic_score)) * 100)}%`
+          : "";
+      return `语义${pct}`;
+    }
+    return "关键词";
+  }
+
+  let statusPillLabel = $derived.by(() => {
+    if (!keyword.trim()) return "本地 FTS5";
+    if (semanticLoading) return "语义融合中...";
+    if (semanticUsed) return "混合检索";
+    return "本地 FTS5";
+  });
+
+  let footerStatusText = $derived.by(() => {
+    const countText = `共 ${hits.length} 条结果`;
+    if (!keyword.trim()) {
+      return embeddedMemoCount > 0
+        ? `${countText} · 已本地索引 ${embeddedMemoCount} 条向量`
+        : `${countText} · 输入关键词开启混合语义检索`;
+    }
+    if (semanticLoading) {
+      return `${countText} · 正在请求语义重排...`;
+    }
+    if (semanticUsed) {
+      return `${countText} · 混合检索（FTS5 + 语义 · ${embeddedMemoCount} 条向量）`;
+    }
+    if (fallbackReason) {
+      return `${countText} · ${fallbackReason}`;
+    }
+    return `${countText} · 本地 FTS5`;
+  });
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -137,17 +247,22 @@
         bind:this={inputEl}
         type="text"
         bind:value={keyword}
-        placeholder="搜索笔记关键词..."
+        placeholder="搜索关键词或语义描述..."
         oninput={scheduleSearch}
       />
-      <span class="mode-pill">本地 FTS5</span>
+      <span class="mode-pill" class:hybrid={semanticUsed} class:loading={semanticLoading}>
+        {#if semanticUsed}
+          <Sparkles size={11} />
+        {/if}
+        {statusPillLabel}
+      </span>
       <button type="button" class="close-btn" aria-label="关闭搜索" onclick={onClose}><X size={16} /></button>
     </div>
 
     <div class="filter-bar">
       <label class="filter-select">
         <Tag size={12} />
-        <select bind:value={filterTag} onchange={() => void runSearch()}>
+        <select bind:value={filterTag} onchange={triggerSearchNow}>
           <option value="">全部标签</option>
           {#each availableTags as t (t)}
             <option value={t}>#{t}</option>
@@ -161,7 +276,7 @@
         class:active={filterStarred}
         onclick={() => {
           filterStarred = !filterStarred;
-          void runSearch();
+          triggerSearchNow();
         }}
       >
         <Star size={12} /> 仅星标
@@ -173,7 +288,7 @@
         class:active={filterHasImages}
         onclick={() => {
           filterHasImages = !filterHasImages;
-          void runSearch();
+          triggerSearchNow();
         }}
       >
         <ImageIcon size={12} /> 含图片
@@ -181,35 +296,46 @@
 
       <div class="date-range">
         <Calendar size={12} />
-        <input type="date" bind:value={dateFrom} onchange={() => void runSearch()} title="开始日期" />
+        <input type="date" bind:value={dateFrom} onchange={triggerSearchNow} title="开始日期" />
         <span>~</span>
-        <input type="date" bind:value={dateTo} onchange={() => void runSearch()} title="结束日期" />
+        <input type="date" bind:value={dateTo} onchange={triggerSearchNow} title="结束日期" />
       </div>
     </div>
 
     <div class="results-list" bind:this={resultsListEl}>
       {#if loading}
         <div class="empty-state">检索中...</div>
-      {:else if results.length === 0}
+      {:else if hits.length === 0}
         <div class="empty-state">没有找到匹配的卡片</div>
       {:else}
-        {#each results as memo, idx (memo.id)}
+        {#each hits as hit, idx (hit.memo.id)}
           <button
             type="button"
             class="result-row"
             class:active={idx === activeIdx}
             onmouseenter={() => (activeIdx = idx)}
-            onclick={() => onSelectMemo(memo, keyword.trim())}
+            onclick={() => onSelectMemo(hit.memo, keyword.trim())}
           >
             <div class="res-top">
-              <span class="res-time">{formatMemoTimestamp(memo.created_at, timezone)}</span>
-              <div class="res-tags">
-                {#each memo.tags.slice(0, 4) as t (t)}
-                  <span class="res-tag">#{t}</span>
-                {/each}
+              <span class="res-time">{formatMemoTimestamp(hit.memo.created_at, timezone)}</span>
+              <div class="res-meta-right">
+                <div class="res-tags">
+                  {#each hit.memo.tags.slice(0, 3) as t (t)}
+                    <span class="res-tag">#{t}</span>
+                  {/each}
+                </div>
+                {#if keyword.trim()}
+                  <span
+                    class="match-badge"
+                    class:both={hit.match_kind === "both"}
+                    class:semantic={hit.match_kind === "semantic"}
+                  >
+                    {matchBadgeLabel(hit)}
+                  </span>
+                {/if}
               </div>
             </div>
-            <div class="res-body">{snippet(memo.content) || "(图片卡片)"}</div>
+            <div class="res-body">{snippet(hit.memo.content) || "(图片卡片)"}</div>
           </button>
         {/each}
       {/if}
@@ -217,7 +343,7 @@
 
     <div class="modal-footer">
       <span>↑↓ 选择 · Enter 定位 · Esc 关闭</span>
-      <span>共 {results.length} 条结果 · 离线模式（语义检索将于 Phase 3 接入）</span>
+      <span class="footer-status">{footerStatusText}</span>
     </div>
   </div>
 </div>
@@ -236,7 +362,7 @@
   }
 
   .search-modal {
-    width: 640px;
+    width: 660px;
     max-width: 92vw;
     max-height: 76vh;
     background: #fff;
@@ -265,13 +391,24 @@
   }
 
   .mode-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: calc(11px * var(--ui-scale));
-    padding: 2px 7px;
+    padding: 2px 8px;
     border-radius: 99px;
-    background: var(--accent-soft);
-    color: var(--accent-deep);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
     font-weight: 500;
     white-space: nowrap;
+  }
+  .mode-pill.hybrid {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+  }
+  .mode-pill.loading {
+    background: #eef2ff;
+    color: #4338ca;
   }
 
   .close-btn {
@@ -391,6 +528,13 @@
     gap: 8px;
   }
 
+  .res-meta-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
   .res-time {
     font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
@@ -410,6 +554,24 @@
     border-radius: 4px;
   }
 
+  .match-badge {
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: #f1f5f9;
+    color: #475569;
+    white-space: nowrap;
+  }
+  .match-badge.both {
+    background: rgba(48, 207, 121, 0.18);
+    color: var(--accent-deep);
+  }
+  .match-badge.semantic {
+    background: #eef2ff;
+    color: #4338ca;
+  }
+
   .res-body {
     font-family: var(--memo-font-family);
     font-size: calc(13.5px * var(--ui-scale));
@@ -423,10 +585,18 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
     padding: 8px 16px;
     background: #fafbfc;
     border-top: 1px solid var(--border-light);
     font-size: calc(11.5px * var(--ui-scale));
     color: var(--text-muted);
+  }
+
+  .footer-status {
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

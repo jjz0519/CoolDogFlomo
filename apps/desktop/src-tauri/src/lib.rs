@@ -16,9 +16,9 @@ use base64::Engine;
 use core_rs::{
     process_and_save_image, sanitize_image_mime, validate_safe_id, validate_server_url, Attachment,
     CalendarStatsBundle, CoolDogStore, CreateMemoInput, DailyReviewResult, HeatmapDay,
-    ListMemosQuery, MemoDetail, MonthStats, OverviewStats, ReviewRule, SyncClient,
-    SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput, BUCKET_TIMEZONE,
-    MAX_INPUT_IMAGE_BYTES,
+    HybridSearchResponse, ListMemosQuery, MemoDetail, MemoViewFilter, MonthStats, OverviewStats,
+    RandomWalkCandidatesResult, ReviewRule, SyncClient, SyncClientConfig, SyncReport, TagTreeNode,
+    UpdateMemoInput, BUCKET_TIMEZONE, MAX_INPUT_IMAGE_BYTES,
 };
 use desktop_prefs::{
     default_device_name, is_auto_launch_enabled, is_launched_from_autostart, set_auto_launch,
@@ -32,11 +32,12 @@ use tauri::{
     ipc::{InvokeBody, Request as IpcRequest},
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, RunEvent, State, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
 
 const TRAY_ID: &str = "cooldog-main-tray";
+const EVENT_EXTERNAL_WRITE: &str = "cooldog://external-write";
 
 struct AppState {
     store: Arc<Mutex<CoolDogStore>>,
@@ -239,6 +240,89 @@ async fn list_memos(state: State<'_, AppState>, query: ListMemosQuery) -> Result
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?
             .list_memos(&query)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn hybrid_search(
+    state: State<'_, AppState>,
+    query: ListMemosQuery,
+    enable_semantic: bool,
+) -> Result<HybridSearchResponse, String> {
+    let trimmed_kw = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut fallback_reason: Option<String> = None;
+    let mut query_vec: Option<Vec<u8>> = None;
+
+    if enable_semantic
+        && trimmed_kw.is_some()
+        && !matches!(query.view, MemoViewFilter::Trash)
+    {
+        let store_check = Arc::clone(&state.store);
+        let embedded_count = tauri::async_runtime::spawn_blocking(move || {
+            store_check
+                .lock()
+                .ok()
+                .and_then(|s| s.count_embedded_active_memos().ok())
+                .unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
+
+        if embedded_count == 0 {
+            fallback_reason = Some("本地暂无卡片向量，等待同步回填".to_string());
+        } else if let Some(client) = state.sync.active_client() {
+            match client.embed_query(trimmed_kw.as_deref().unwrap()).await {
+                Ok(v) => query_vec = Some(v),
+                Err(_) => {
+                    fallback_reason = Some("离线或云端暂不可用，已降级为本地 FTS5".to_string());
+                }
+            }
+        } else {
+            fallback_reason = Some("未启用云端同步，已降级为本地 FTS5".to_string());
+        }
+    }
+
+    let store = Arc::clone(&state.store);
+    let mut resp = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .hybrid_search(&query, query_vec.as_deref())
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+
+    if !resp.semantic_used && resp.semantic_fallback_reason.is_none() {
+        resp.semantic_fallback_reason = fallback_reason;
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+async fn random_walk_candidates(
+    state: State<'_, AppState>,
+    visited_ids: Vec<String>,
+    exclude_ids: Vec<String>,
+    current_id: Option<String>,
+    count: Option<u32>,
+) -> Result<RandomWalkCandidatesResult, String> {
+    let store = Arc::clone(&state.store);
+    let target_count = count.unwrap_or(3);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?
+            .random_walk_candidates(&visited_ids, &exclude_ids, current_id.as_deref(), target_count)
             .map_err(map_err)
     })
     .await
@@ -1033,17 +1117,29 @@ pub fn run() {
                 }
             };
             let app_for_activate = app.handle().clone();
-            let instance_guard = instance_lock.into_guard_with_activation(move || {
-                let app_handle = app_for_activate.clone();
-                let _ = app_for_activate.run_on_main_thread(move || {
-                    if let Some(state) = app_handle.try_state::<AppState>() {
+            let app_for_ext_write = app.handle().clone();
+            let instance_guard = instance_lock.into_guard_with_listeners(
+                move || {
+                    let app_handle = app_for_activate.clone();
+                    let _ = app_for_activate.run_on_main_thread(move || {
+                        if let Some(state) = app_handle.try_state::<AppState>() {
+                            if state.is_quitting.load(Ordering::Acquire) {
+                                return;
+                            }
+                        }
+                        show_main_window(&app_handle);
+                    });
+                },
+                move || {
+                    if let Some(state) = app_for_ext_write.try_state::<AppState>() {
                         if state.is_quitting.load(Ordering::Acquire) {
                             return;
                         }
+                        state.sync.notify_local_write();
                     }
-                    show_main_window(&app_handle);
-                });
-            });
+                    let _ = app_for_ext_write.emit(EVENT_EXTERNAL_WRITE, ());
+                },
+            );
             let store = CoolDogStore::open(&data_dir).expect("failed to open CoolDogStore");
             let attachments_dir = store.attachments_dir().to_path_buf();
             // Auto-purge trash items older than 30 days on startup
@@ -1136,6 +1232,7 @@ pub fn run() {
             update_memo,
             get_memo,
             list_memos,
+            hybrid_search,
             toggle_pin,
             toggle_star,
             set_review_excluded,
@@ -1161,6 +1258,7 @@ pub fn run() {
             get_calendar_stats,
             get_daily_review,
             random_walk_next,
+            random_walk_candidates,
             get_settings_bundle,
             set_review_rule,
             set_auto_launch_enabled,

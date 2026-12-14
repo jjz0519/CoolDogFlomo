@@ -49,42 +49,74 @@ pub struct InstanceLock {
     _lock_file: Option<File>,
 }
 
-/// Lifetime guard holding the OS-level instance lock and the Windows activation event listener.
+/// Lifetime guard holding the OS-level instance lock and Windows named event listeners.
 pub struct InstanceGuard {
     _lock_file: Option<File>,
     #[cfg(target_os = "windows")]
-    listener: Option<ActivationListener>,
+    activation_listener: Option<NamedEventListener>,
+    #[cfg(target_os = "windows")]
+    external_write_listener: Option<NamedEventListener>,
 }
 
 impl InstanceGuard {
     pub fn shutdown(&self) {
         #[cfg(target_os = "windows")]
-        if let Some(listener) = &self.listener {
+        if let Some(listener) = &self.activation_listener {
+            listener.shutdown();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(listener) = &self.external_write_listener {
             listener.shutdown();
         }
     }
 }
 
 impl InstanceLock {
-    /// Convert the lock into a managed `InstanceGuard` and start listening for activation signals
-    /// from subsequent launches of the executable.
-    pub fn into_guard_with_activation<F>(self, on_activate: F) -> InstanceGuard
+    /// Convert the lock into a managed `InstanceGuard` and start listening for both single-instance
+    /// activation signals and external CLI SQLite write notifications.
+    pub fn into_guard_with_listeners<F1, F2>(
+        self,
+        on_activate: F1,
+        on_external_write: F2,
+    ) -> InstanceGuard
     where
-        F: Fn() + Send + 'static,
+        F1: Fn() + Send + 'static,
+        F2: Fn() + Send + 'static,
     {
         #[cfg(target_os = "windows")]
-        let listener = ActivationListener::start(&self.data_dir, on_activate);
+        let activation_listener = NamedEventListener::start(
+            &activation_event_name(&self.data_dir),
+            "cooldog-instance-activate",
+            on_activate,
+        );
+        #[cfg(target_os = "windows")]
+        let external_write_listener = NamedEventListener::start(
+            &external_write_event_name(&self.data_dir),
+            "cooldog-external-write",
+            on_external_write,
+        );
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (&self.data_dir, on_activate);
+            let _ = (&self.data_dir, on_activate, on_external_write);
         }
 
         InstanceGuard {
             _lock_file: self._lock_file,
             #[cfg(target_os = "windows")]
-            listener,
+            activation_listener,
+            #[cfg(target_os = "windows")]
+            external_write_listener,
         }
+    }
+
+    /// Convenience wrapper listening only for activation signals (used in tests).
+    #[allow(dead_code)]
+    pub fn into_guard_with_activation<F>(self, on_activate: F) -> InstanceGuard
+    where
+        F: Fn() + Send + 'static,
+    {
+        self.into_guard_with_listeners(on_activate, || {})
     }
 }
 
@@ -131,7 +163,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn activation_event_name(data_dir: &Path) -> String {
+fn normalized_data_dir_hash(data_dir: &Path) -> u64 {
     let raw = data_dir.to_string_lossy();
     let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
@@ -142,8 +174,19 @@ fn activation_event_name(data_dir: &Path) -> String {
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase();
-    let hash = fnv1a_64(normalized.as_bytes());
+    fnv1a_64(normalized.as_bytes())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn activation_event_name(data_dir: &Path) -> String {
+    let hash = normalized_data_dir_hash(data_dir);
     format!("Local\\CoolDogFlomo.Activate.{hash:016x}")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn external_write_event_name(data_dir: &Path) -> String {
+    let hash = normalized_data_dir_hash(data_dir);
+    format!("Local\\CoolDogFlomo.ExternalWrite.{hash:016x}")
 }
 
 #[cfg(target_os = "windows")]
@@ -155,23 +198,23 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 #[cfg(target_os = "windows")]
-struct ActivationListener {
+struct NamedEventListener {
     stop: Arc<AtomicBool>,
     event: usize,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[cfg(target_os = "windows")]
-impl ActivationListener {
-    fn start<F>(data_dir: &Path, on_activate: F) -> Option<Self>
+impl NamedEventListener {
+    fn start<F>(event_name: &str, thread_name: &str, on_signal: F) -> Option<Self>
     where
         F: Fn() + Send + 'static,
     {
-        let wide = to_wide_null(&activation_event_name(data_dir));
+        let wide = to_wide_null(event_name);
         // Auto-reset, initially nonsignaled named event scoped to the current user session.
         let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
         if handle.is_null() {
-            eprintln!("warning: failed to create Windows single-instance activation event");
+            eprintln!("warning: failed to create Windows named event {event_name}");
             return None;
         }
         let event_raw = handle as usize;
@@ -179,21 +222,21 @@ impl ActivationListener {
         let stop_clone = Arc::clone(&stop);
 
         let jh = match std::thread::Builder::new()
-            .name("cooldog-instance-activate".to_string())
+            .name(thread_name.to_string())
             .spawn(move || loop {
                 let wait_res = unsafe { WaitForSingleObject(event_raw as *mut c_void, INFINITE) };
                 if stop_clone.load(Ordering::Acquire) {
                     break;
                 }
                 if wait_res == WAIT_OBJECT_0 {
-                    on_activate();
+                    on_signal();
                 } else {
                     break;
                 }
             }) {
             Ok(jh) => jh,
             Err(e) => {
-                eprintln!("warning: failed to spawn activation listener thread: {e}");
+                eprintln!("warning: failed to spawn listener thread {thread_name}: {e}");
                 unsafe {
                     CloseHandle(handle);
                 }
@@ -222,7 +265,7 @@ impl ActivationListener {
 }
 
 #[cfg(target_os = "windows")]
-impl Drop for ActivationListener {
+impl Drop for NamedEventListener {
     fn drop(&mut self) {
         self.shutdown();
         unsafe {

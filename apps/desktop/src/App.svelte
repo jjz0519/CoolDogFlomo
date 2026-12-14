@@ -601,6 +601,7 @@
     let active = true;
     let unlistenState: (() => void) | null = null;
     let unlistenData: (() => void) | null = null;
+    let unlistenExternal: (() => void) | null = null;
 
     void listen<SyncStatusSnapshot>("sync-state-changed", (event) => {
       syncStatus = event.payload;
@@ -626,10 +627,21 @@
       }
     });
 
+    void listen("cooldog://external-write", () => {
+      void loadAll(!settingsOpen);
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlistenExternal = fn;
+      }
+    });
+
     return () => {
       active = false;
       unlistenState?.();
       unlistenData?.();
+      unlistenExternal?.();
     };
   });
 

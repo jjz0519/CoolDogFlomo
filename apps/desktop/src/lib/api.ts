@@ -163,6 +163,36 @@ export interface DailyReviewResult {
   items: DailyReviewItem[];
 }
 
+export type HybridSearchMatchKind = "keyword" | "semantic" | "both";
+
+export interface HybridSearchHit {
+  memo: MemoDetail;
+  match_kind: HybridSearchMatchKind;
+  semantic_score?: number | null;
+  rrf_score: number;
+}
+
+export interface HybridSearchResponse {
+  hits: HybridSearchHit[];
+  semantic_used: boolean;
+  semantic_fallback_reason?: string | null;
+  embedded_memo_count: number;
+}
+
+export type WalkCandidateSource = "semantic" | "random";
+
+export interface WalkCandidate {
+  memo: MemoDetail;
+  source: WalkCandidateSource;
+  similarity?: number | null;
+}
+
+export interface RandomWalkCandidatesResult {
+  candidates: WalkCandidate[];
+  used_semantic: boolean;
+  exhausted: boolean;
+}
+
 export interface SettingsBundle {
   review_rule: ReviewRule;
   auto_launch: boolean;
@@ -242,6 +272,26 @@ export const api = {
       },
     }),
 
+  hybridSearch: (query: ListMemosQuery = {}, enableSemantic = false) =>
+    invoke<HybridSearchResponse>("hybrid_search", {
+      query: {
+        view: query.view ?? "all",
+        tags: query.tags ?? [],
+        date: query.date ?? null,
+        date_from: query.date_from ?? null,
+        date_to: query.date_to ?? null,
+        has_attachments: query.has_attachments ?? null,
+        is_starred: query.is_starred ?? null,
+        is_pinned: query.is_pinned ?? null,
+        source: query.source ?? null,
+        sort: query.sort ?? "created_desc",
+        search: query.search ?? null,
+        limit: query.limit ?? 40,
+        offset: query.offset ?? 0,
+      },
+      enableSemantic,
+    }),
+
   togglePin: (id: string) => invoke<MemoDetail>("toggle_pin", { id }),
   toggleStar: (id: string) => invoke<MemoDetail>("toggle_star", { id }),
   setReviewExcluded: (id: string, excluded: boolean) =>
@@ -292,6 +342,18 @@ export const api = {
     invoke<MemoDetail | null>("random_walk_next", {
       visitedIds,
       currentId: currentId ?? null,
+    }),
+  randomWalkCandidates: (
+    visitedIds: string[],
+    excludeIds: string[],
+    currentId?: string | null,
+    count = 3
+  ) =>
+    invoke<RandomWalkCandidatesResult>("random_walk_candidates", {
+      visitedIds,
+      excludeIds,
+      currentId: currentId ?? null,
+      count,
     }),
 
   getSettingsBundle: () => invoke<SettingsBundle>("get_settings_bundle"),
