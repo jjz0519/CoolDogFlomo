@@ -38,7 +38,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.cooldog.flomo.ui.theme.FlomoColorPalette
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.LightFlomoPalette
+import com.cooldog.flomo.ui.theme.LocalFlomoColors
 import com.cooldog.flomo.util.TimeFormat
 import uniffi.core_uniffi.FfiMemoSummary
 
@@ -260,6 +263,7 @@ fun buildMemoInlineText(
     onTagClick: (String) -> Unit,
     onMemoRefClick: (String) -> Unit,
     onUrlClick: (String) -> Unit,
+    palette: FlomoColorPalette = LightFlomoPalette,
 ): AnnotatedString = buildAnnotatedString {
     var cursor = 0
     val matches = INLINE_TOKEN_RE.findAll(text)
@@ -279,8 +283,8 @@ fun buildMemoInlineText(
             if (start > pos) append(segment.substring(pos, start))
             withStyle(
                 SpanStyle(
-                    background = FlomoColors.SearchHitBg,
-                    color = FlomoColors.SearchHitText,
+                    background = palette.searchHitBg,
+                    color = palette.searchHitText,
                     fontWeight = FontWeight.Medium,
                 )
             ) {
@@ -307,8 +311,8 @@ fun buildMemoInlineText(
                 withStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
-                        background = FlomoColors.CodeBg,
-                        color = FlomoColors.CodeText,
+                        background = palette.codeBg,
+                        color = palette.codeText,
                         fontSize = 13.sp,
                     )
                 ) {
@@ -326,7 +330,7 @@ fun buildMemoInlineText(
                             tag = "url",
                             styles = TextLinkStyles(
                                 style = SpanStyle(
-                                    color = FlomoColors.AccentDeep,
+                                    color = palette.accentDeep,
                                     textDecoration = TextDecoration.Underline,
                                 )
                             ),
@@ -347,7 +351,7 @@ fun buildMemoInlineText(
                         tag = "url",
                         styles = TextLinkStyles(
                             style = SpanStyle(
-                                color = FlomoColors.AccentDeep,
+                                color = palette.accentDeep,
                                 textDecoration = TextDecoration.Underline,
                             )
                         ),
@@ -373,8 +377,8 @@ fun buildMemoInlineText(
                 if (isDeleted) {
                     withStyle(
                         SpanStyle(
-                            background = FlomoColors.BgSubtle,
-                            color = FlomoColors.TextMuted,
+                            background = palette.bgSubtle,
+                            color = palette.textMuted,
                             textDecoration = TextDecoration.LineThrough,
                             fontSize = 13.sp,
                         )
@@ -387,8 +391,8 @@ fun buildMemoInlineText(
                             tag = "memo_ref",
                             styles = TextLinkStyles(
                                 style = SpanStyle(
-                                    background = FlomoColors.RefBg,
-                                    color = FlomoColors.RefText,
+                                    background = palette.refBg,
+                                    color = palette.refText,
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 13.sp,
                                 )
@@ -408,13 +412,13 @@ fun buildMemoInlineText(
             }
             // ~~strike~~
             m.groups[7] != null -> {
-                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = FlomoColors.TextMuted)) {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = palette.textMuted)) {
                     appendPlainWithHighlight(raw.substring(2, raw.length - 2))
                 }
             }
             // ==highlight==
             m.groups[8] != null -> {
-                withStyle(SpanStyle(background = FlomoColors.HighlightBg)) {
+                withStyle(SpanStyle(background = palette.highlightBg)) {
                     appendPlainWithHighlight(raw.substring(2, raw.length - 2))
                 }
             }
@@ -437,8 +441,8 @@ fun buildMemoInlineText(
                             tag = "tag",
                             styles = TextLinkStyles(
                                 style = SpanStyle(
-                                    color = FlomoColors.AccentDeep,
-                                    background = FlomoColors.AccentSoft,
+                                    color = palette.accentDeep,
+                                    background = palette.accentSoft,
                                     fontWeight = FontWeight.Medium,
                                 )
                             ),
@@ -478,6 +482,7 @@ fun MarkdownMemoContent(
 ) {
     val blocks = remember(content) { parseMarkdownBlocks(content) }
     val refMap = remember(references) { references.associateBy { it.id } }
+    val palette = LocalFlomoColors.current
     val bodySize: TextUnit = (15f * fontScale).sp
     val bodyLineHeight: TextUnit = (24f * fontScale).sp
 
@@ -494,9 +499,9 @@ fun MarkdownMemoContent(
                         3 -> 1.05f
                         else -> 1.0f
                     }
-                    val annotated = remember(block.text, refMap, highlightKeyword) {
+                    val annotated = remember(block.text, refMap, highlightKeyword, palette) {
                         buildMemoInlineText(
-                            block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                            block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
                         )
                     }
                     Text(
@@ -511,9 +516,9 @@ fun MarkdownMemoContent(
                 }
 
                 is MdBlock.Paragraph -> {
-                    val annotated = remember(block.text, refMap, highlightKeyword) {
+                    val annotated = remember(block.text, refMap, highlightKeyword, palette) {
                         buildMemoInlineText(
-                            block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                            block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
                         )
                     }
                     Text(
@@ -545,9 +550,9 @@ fun MarkdownMemoContent(
                                     lineHeight = bodyLineHeight,
                                     modifier = Modifier.padding(end = 8.dp, start = 4.dp),
                                 )
-                                val annotated = remember(item.text, refMap, highlightKeyword) {
+                                val annotated = remember(item.text, refMap, highlightKeyword, palette) {
                                     buildMemoInlineText(
-                                        item.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                                        item.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
                                     )
                                 }
                                 Text(
@@ -579,9 +584,9 @@ fun MarkdownMemoContent(
                                     lineHeight = bodyLineHeight,
                                     modifier = Modifier.padding(end = 6.dp, start = 2.dp),
                                 )
-                                val annotated = remember(text, refMap, highlightKeyword) {
+                                val annotated = remember(text, refMap, highlightKeyword, palette) {
                                     buildMemoInlineText(
-                                        text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                                        text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
                                     )
                                 }
                                 Text(
@@ -626,7 +631,7 @@ fun MarkdownMemoContent(
                             .fillMaxWidth()
                             .height(IntrinsicSize.Min)
                             .clip(RoundedCornerShape(topEnd = 6.dp, bottomEnd = 6.dp))
-                            .background(Color(0xFFF9FAFB)),
+                            .background(FlomoColors.BgQuote),
                     ) {
                         Box(
                             modifier = Modifier
@@ -641,9 +646,9 @@ fun MarkdownMemoContent(
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             block.lines.forEach { qLine ->
-                                val annotated = remember(qLine, refMap, highlightKeyword) {
+                                val annotated = remember(qLine, refMap, highlightKeyword, palette) {
                                     buildMemoInlineText(
-                                        qLine, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                                        qLine, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
                                     )
                                 }
                                 Text(
@@ -719,7 +724,8 @@ private fun MarkdownGfmTable(
     onMemoRefClick: (String) -> Unit,
     onUrlClick: (String) -> Unit,
 ) {
-    val borderColor = Color(0xFFE2E6EA)
+    val palette = LocalFlomoColors.current
+    val borderColor = FlomoColors.BorderTable
     val cellSize = (13.5f * fontScale).sp
     val cellLineHeight = (19f * fontScale).sp
     val colWidths = remember(headers, rows, fontScale) {
@@ -751,9 +757,9 @@ private fun MarkdownGfmTable(
                                 .background(borderColor),
                         )
                     }
-                    val annotated = remember(cell, references, highlightKeyword) {
+                    val annotated = remember(cell, references, highlightKeyword, palette) {
                         buildMemoInlineText(
-                            cell, references, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                            cell, references, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
                         )
                     }
                     Box(
@@ -790,9 +796,9 @@ private fun MarkdownGfmTable(
                                     .background(borderColor),
                             )
                         }
-                        val annotated = remember(cell, references, highlightKeyword) {
+                        val annotated = remember(cell, references, highlightKeyword, palette) {
                             buildMemoInlineText(
-                                cell, references, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick
+                                cell, references, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
                             )
                         }
                         Box(

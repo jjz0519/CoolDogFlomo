@@ -252,7 +252,7 @@ fun RandomWalkScreen(
                                 .fillMaxWidth()
                                 .background(
                                     Brush.verticalGradient(
-                                        colors = listOf(Color.White, Color(0xFFF5FDF8)),
+                                        colors = listOf(FlomoColors.BannerGradientStart, FlomoColors.BannerGradientEnd),
                                     )
                                 )
                                 .padding(18.dp),
@@ -338,8 +338,8 @@ fun RandomWalkScreen(
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = FlomoColors.Accent,
                                     unfocusedBorderColor = FlomoColors.BorderLight,
-                                    focusedContainerColor = Color.White,
-                                    unfocusedContainerColor = Color.White,
+                                    focusedContainerColor = FlomoColors.BgCard,
+                                    unfocusedContainerColor = FlomoColors.BgCard,
                                 ),
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.fillMaxWidth(),
@@ -535,7 +535,7 @@ fun RandomWalkScreen(
                                                     modifier = Modifier
                                                         .clip(RoundedCornerShape(99.dp))
                                                         .background(
-                                                            if (isSemantic) FlomoColors.AccentSoft else Color(0xFFF1F5F9)
+                                                            if (isSemantic) FlomoColors.AccentSoft else FlomoColors.NeutralBadgeBg
                                                         )
                                                         .padding(horizontal = 8.dp, vertical = 2.dp),
                                                 ) {
@@ -543,7 +543,7 @@ fun RandomWalkScreen(
                                                         text = badgeLabel,
                                                         fontSize = 10.5.sp,
                                                         fontWeight = FontWeight.Medium,
-                                                        color = if (isSemantic) FlomoColors.AccentDeep else Color(0xFF475569),
+                                                        color = if (isSemantic) FlomoColors.AccentDeep else FlomoColors.NeutralBadgeText,
                                                     )
                                                 }
                                             }

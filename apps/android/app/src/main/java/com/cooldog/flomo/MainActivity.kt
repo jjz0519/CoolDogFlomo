@@ -61,6 +61,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -97,6 +98,8 @@ import com.cooldog.flomo.ui.state.MainViewModel
 import com.cooldog.flomo.ui.state.NavView
 import com.cooldog.flomo.ui.theme.CoolDogFlomoTheme
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.ThemeMode
+import com.cooldog.flomo.ui.theme.isDarkThemeFor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiAttachment
@@ -115,8 +118,31 @@ class MainActivity : ComponentActivity() {
             ),
         )
         setContent {
-            CoolDogFlomoTheme {
-                CoolDogRootScreen()
+            val vm: MainViewModel = viewModel()
+            val state by vm.uiState.collectAsStateWithLifecycle()
+            val darkTheme = isDarkThemeFor(state.themeMode)
+
+            DisposableEffect(darkTheme) {
+                val barStyle = if (darkTheme) {
+                    SystemBarStyle.dark(Color.Transparent.toArgb())
+                } else {
+                    SystemBarStyle.light(
+                        Color.Transparent.toArgb(),
+                        Color.Transparent.toArgb(),
+                    )
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle,
+                )
+                onDispose {}
+            }
+
+            CoolDogFlomoTheme(darkTheme = darkTheme) {
+                CoolDogRootScreen(
+                    vm = vm,
+                    isDarkTheme = darkTheme,
+                )
             }
         }
     }
@@ -125,7 +151,8 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CoolDogRootScreen(
-    vm: MainViewModel = viewModel(),
+    vm: MainViewModel,
+    isDarkTheme: Boolean,
 ) {
     val context = LocalContext.current
     val state by vm.uiState.collectAsStateWithLifecycle()
@@ -219,6 +246,7 @@ private fun CoolDogRootScreen(
             drawerContent = {
                 DrawerContent(
                     state = state,
+                    isDarkTheme = isDarkTheme,
                     onSelectView = { view ->
                         vm.selectView(view)
                         scope.launch { drawerState.close() }
@@ -244,6 +272,9 @@ private fun CoolDogRootScreen(
                     onOpenSettings = {
                         settingsOpen = true
                         scope.launch { drawerState.close() }
+                    },
+                    onToggleDarkMode = {
+                        vm.setThemeMode(if (isDarkTheme) ThemeMode.LIGHT else ThemeMode.DARK)
                     },
                     onTriggerSync = { vm.triggerSyncNow() },
                 )
@@ -586,6 +617,7 @@ private fun CoolDogRootScreen(
                 reviewRule = state.reviewRule,
                 launchToCapture = state.launchToCapture,
                 memoFontScale = state.memoFontScale,
+                themeMode = state.themeMode,
                 onTestConnection = vm::testSyncConnection,
                 onSaveSyncSettings = vm::saveSyncSettings,
                 onClearSyncToken = vm::clearSyncToken,
@@ -595,6 +627,7 @@ private fun CoolDogRootScreen(
                 onSaveReviewRule = vm::saveReviewRule,
                 onSetLaunchToCapture = vm::setLaunchToCapture,
                 onSetMemoFontScale = vm::setMemoFontScale,
+                onSetThemeMode = vm::setThemeMode,
                 onToast = vm::showToast,
                 onDismiss = { settingsOpen = false },
             )
@@ -653,8 +686,40 @@ private fun CoolDogRootScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(bottom = 8.dp),
-        )
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) { data ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = FlomoColors.SnackbarBg,
+                contentColor = FlomoColors.SnackbarText,
+                border = BorderStroke(1.dp, FlomoColors.SnackbarBorder),
+                shadowElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = data.visuals.message,
+                        color = FlomoColors.SnackbarText,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    val actionLabel = data.visuals.actionLabel
+                    if (actionLabel != null) {
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = actionLabel,
+                            color = FlomoColors.AccentDeep,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { data.performAction() },
+                        )
+                    }
+                }
+            }
+        }
     }
 
     if (confirmEmptyTrash) {

@@ -91,7 +91,7 @@ fun DailyReviewScreen(
                         .fillMaxWidth()
                         .background(
                             Brush.linearGradient(
-                                colors = listOf(Color.White, Color(0xFFF0FDF5)),
+                                colors = listOf(FlomoColors.BannerGradientStart, FlomoColors.BannerGradientEnd),
                             )
                         )
                         .padding(horizontal = 16.dp, vertical = 14.dp),

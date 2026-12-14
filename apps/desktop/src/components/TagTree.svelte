@@ -54,9 +54,9 @@
           onclick={(e) => toggleExpand(node.full_path, e)}
         >
           {#if isOpen}
-            <ChevronDown size={13} />
+            <ChevronDown size={14} />
           {:else}
-            <ChevronRight size={13} />
+            <ChevronRight size={14} />
           {/if}
         </button>
       {:else}
@@ -69,10 +69,10 @@
         title="#{node.full_path}"
         onclick={(e) => onSelectTag(node.full_path, e.ctrlKey || e.metaKey || e.shiftKey)}
       >
-        <span class="tag-hash"><Hash size={13} /></span>
+        <span class="tag-hash"><Hash size={14} /></span>
         <span class="tag-name">{node.name}</span>
         {#if node.is_pinned}
-          <span class="pinned-dot" title="已置顶"><Pin size={11} /></span>
+          <span class="pinned-dot" title="已置顶"><Pin size={12} /></span>
         {/if}
       </button>
 
@@ -89,7 +89,7 @@
             onTogglePin(node.full_path);
           }}
         >
-          <Pin size={12} />
+          <Pin size={13} />
         </button>
         <button
           type="button"
@@ -101,7 +101,7 @@
             onRenameTag(node.full_path);
           }}
         >
-          <Pencil size={12} />
+          <Pencil size={13} />
         </button>
       </div>
     </div>
@@ -130,10 +130,10 @@
   .tag-row {
     display: flex;
     align-items: center;
-    gap: 4px;
-    min-height: calc(30px * var(--ui-scale));
-    padding-top: 3px;
-    padding-bottom: 3px;
+    gap: 5px;
+    min-height: calc(34px * var(--ui-scale));
+    padding-top: 4px;
+    padding-bottom: 4px;
     padding-right: 8px;
     border-radius: 7px;
     color: var(--text-secondary);
@@ -155,8 +155,8 @@
   }
 
   .expand-btn {
-    width: 16px;
-    height: 16px;
+    width: 18px;
+    height: 18px;
     border: none;
     background: transparent;
     display: inline-flex;
@@ -173,7 +173,7 @@
   }
 
   .expand-spacer {
-    width: 16px;
+    width: 18px;
     flex-shrink: 0;
   }
 
@@ -206,7 +206,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: calc(13px * var(--ui-scale));
+    font-size: calc(14.5px * var(--ui-scale));
   }
 
   .pinned-dot {
@@ -216,7 +216,7 @@
   }
 
   .tag-count {
-    font-size: calc(11.5px * var(--ui-scale));
+    font-size: calc(13px * var(--ui-scale));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
@@ -241,8 +241,8 @@
   .mini-action {
     border: none;
     background: transparent;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 5px;
     display: inline-flex;
     align-items: center;

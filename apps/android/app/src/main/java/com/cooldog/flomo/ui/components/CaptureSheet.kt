@@ -804,7 +804,7 @@ fun CaptureSheet(
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xFFFAFBFC))
+                            .background(FlomoColors.BgCanvas)
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {

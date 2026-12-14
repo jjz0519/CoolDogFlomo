@@ -67,6 +67,7 @@ import com.cooldog.flomo.data.SyncSettingsConfig
 import com.cooldog.flomo.data.SyncStatusKind
 import com.cooldog.flomo.data.SyncUiStatus
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.ThemeMode
 import com.cooldog.flomo.util.TimeFormat
 import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiReviewRule
@@ -93,6 +94,7 @@ fun SettingsSheet(
     reviewRule: FfiReviewRule,
     launchToCapture: Boolean,
     memoFontScale: Float,
+    themeMode: ThemeMode,
     onTestConnection: suspend (serverUrl: String, tokenInput: String, deviceName: String) -> Result<Unit>,
     onSaveSyncSettings: suspend (enabled: Boolean, serverUrl: String, tokenInput: String, deviceName: String) -> Result<Unit>,
     onClearSyncToken: () -> Unit,
@@ -102,6 +104,7 @@ fun SettingsSheet(
     onSaveReviewRule: (FfiReviewRule) -> Unit,
     onSetLaunchToCapture: (Boolean) -> Unit,
     onSetMemoFontScale: (Float) -> Unit,
+    onSetThemeMode: (ThemeMode) -> Unit,
     onToast: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -128,6 +131,7 @@ fun SettingsSheet(
 
     var quickLaunch by remember(launchToCapture) { mutableStateOf(launchToCapture) }
     var fontScale by remember(memoFontScale) { mutableFloatStateOf(memoFontScale) }
+    var selectedThemeMode by remember(themeMode) { mutableStateOf(themeMode) }
 
     BackHandler(enabled = !confirmFullResync && !confirmClearToken, onBack = onDismiss)
 
@@ -160,7 +164,7 @@ fun SettingsSheet(
                     color = FlomoColors.TextPrimary,
                 )
                 IconButton(onClick = onDismiss) {
-                    Icon(Icons.Outlined.Close, contentDescription = "关闭")
+                    Icon(Icons.Outlined.Close, contentDescription = "关闭", tint = FlomoColors.TextPrimary)
                 }
             }
         }
@@ -445,6 +449,37 @@ fun SettingsSheet(
 
                 HorizontalDivider(color = FlomoColors.BorderLight)
 
+                Text("外观主题", fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ThemeMode.entries.forEach { mode ->
+                        val active = selectedThemeMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) FlomoColors.AccentSoft else FlomoColors.BgCanvas)
+                                .clickable {
+                                    selectedThemeMode = mode
+                                    onSetThemeMode(mode)
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) FlomoColors.AccentDeep else FlomoColors.TextSecondary,
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = FlomoColors.BorderLight)
+
                 Text("卡片正文字号", fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -630,6 +665,7 @@ private fun SettingsCard(
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = FlomoColors.BgCard,
+        contentColor = FlomoColors.TextPrimary,
         border = BorderStroke(1.dp, FlomoColors.BorderCard),
         modifier = Modifier.fillMaxWidth(),
     ) {

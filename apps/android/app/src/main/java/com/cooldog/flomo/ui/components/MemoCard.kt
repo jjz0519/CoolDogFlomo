@@ -537,7 +537,7 @@ fun MemoCard(
                             .fillMaxWidth()
                             .padding(top = 8.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFFF9FAFB))
+                            .background(FlomoColors.BgQuote)
                             .border(1.dp, FlomoColors.BorderLight, RoundedCornerShape(8.dp))
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),

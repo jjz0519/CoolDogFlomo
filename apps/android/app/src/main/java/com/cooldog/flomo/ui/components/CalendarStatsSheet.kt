@@ -90,7 +90,7 @@ fun CalendarStatsSheet(
                     color = FlomoColors.TextPrimary,
                 )
                 IconButton(onClick = onDismiss) {
-                    Icon(Icons.Outlined.Close, contentDescription = "关闭")
+                    Icon(Icons.Outlined.Close, contentDescription = "关闭", tint = FlomoColors.TextPrimary)
                 }
             }
         }

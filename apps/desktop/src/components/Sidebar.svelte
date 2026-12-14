@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from "svelte";
+  import { tick } from "svelte";
   import {
     FileText,
     Star,
@@ -74,138 +74,12 @@
     onTriggerSync,
   }: Props = $props();
 
-  const TAGS_MIN_HEIGHT = 110;
-  const TAGS_RESIZER_HEIGHT = 12;
-  const TAGS_HEIGHT_STORAGE_KEY = "cooldog.sidebarTagsHeight";
-
-  function loadSavedTagsHeight(): number | null {
-    try {
-      const raw = localStorage.getItem(TAGS_HEIGHT_STORAGE_KEY);
-      if (raw !== null) {
-        const parsed = Number(raw);
-        if (Number.isFinite(parsed) && parsed >= TAGS_MIN_HEIGHT) {
-          return Math.round(parsed);
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  }
-
-  function saveTagsHeight(height: number | null) {
-    try {
-      if (height === null) {
-        localStorage.removeItem(TAGS_HEIGHT_STORAGE_KEY);
-      } else {
-        localStorage.setItem(TAGS_HEIGHT_STORAGE_KEY, String(Math.round(height)));
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  let splitContainerEl = $state<HTMLDivElement | null>(null);
-  let tagsSectionEl = $state<HTMLDivElement | null>(null);
-  let splitHeight = $state(0);
-  let tagsHeight = $state<number | null>(loadSavedTagsHeight());
-  let isResizingTags = $state(false);
-  let resizeStartY = 0;
-  let resizeStartHeight = 220;
-
-  let maxTagsHeight = $derived(
-    splitHeight > 0
-      ? Math.max(TAGS_MIN_HEIGHT, Math.floor(splitHeight - TAGS_RESIZER_HEIGHT))
-      : 600
-  );
-  let effectiveTagsHeight = $derived(
-    tagsHeight === null
-      ? null
-      : Math.round(Math.max(TAGS_MIN_HEIGHT, Math.min(maxTagsHeight, tagsHeight)))
-  );
-
   let tagSearchOpen = $state(false);
   let tagSearchQuery = $state("");
   let tagSearchInputEl = $state<HTMLInputElement | null>(null);
 
   let hasTagQuery = $derived(tagSearchQuery.trim().replace(/^#+/, "").length > 0);
   let filteredTagTree = $derived(filterTagTree(tagTree, tagSearchQuery));
-
-  function clampTagsHeight(height: number): number {
-    return Math.round(Math.max(TAGS_MIN_HEIGHT, Math.min(maxTagsHeight, height)));
-  }
-
-  function handleTagsResizeMove(e: PointerEvent) {
-    if (!isResizingTags) return;
-    const delta = resizeStartY - e.clientY;
-    tagsHeight = clampTagsHeight(resizeStartHeight + delta);
-  }
-
-  function stopTagsResize(persist = true) {
-    if (!isResizingTags) return;
-    isResizingTags = false;
-    window.removeEventListener("pointermove", handleTagsResizeMove);
-    window.removeEventListener("pointerup", handleTagsResizeEnd);
-    window.removeEventListener("pointercancel", handleTagsResizeEnd);
-    window.removeEventListener("blur", handleTagsResizeEnd);
-    document.body.style.cursor = "";
-    if (persist && effectiveTagsHeight !== null) {
-      saveTagsHeight(effectiveTagsHeight);
-    }
-  }
-
-  function handleTagsResizeEnd() {
-    stopTagsResize(true);
-  }
-
-  function handleTagsResizeStart(e: PointerEvent) {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    if (splitContainerEl) {
-      splitHeight = splitContainerEl.getBoundingClientRect().height;
-    }
-    resizeStartY = e.clientY;
-    resizeStartHeight =
-      tagsSectionEl?.getBoundingClientRect().height ?? effectiveTagsHeight ?? 220;
-    isResizingTags = true;
-    document.body.style.cursor = "row-resize";
-    window.addEventListener("pointermove", handleTagsResizeMove);
-    window.addEventListener("pointerup", handleTagsResizeEnd);
-    window.addEventListener("pointercancel", handleTagsResizeEnd);
-    window.addEventListener("blur", handleTagsResizeEnd);
-  }
-
-  function resetTagsHeight() {
-    tagsHeight = null;
-    saveTagsHeight(null);
-  }
-
-  function handleTagsResizerKeydown(e: KeyboardEvent) {
-    const step = e.shiftKey ? 32 : 16;
-    const current =
-      effectiveTagsHeight ??
-      Math.round(tagsSectionEl?.getBoundingClientRect().height ?? 220);
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      tagsHeight = clampTagsHeight(current + step);
-      saveTagsHeight(tagsHeight);
-    } else if (e.key === "ArrowDown") {
-      e.preventDefault();
-      tagsHeight = clampTagsHeight(current - step);
-      saveTagsHeight(tagsHeight);
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      tagsHeight = TAGS_MIN_HEIGHT;
-      saveTagsHeight(tagsHeight);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      tagsHeight = maxTagsHeight;
-      saveTagsHeight(tagsHeight);
-    } else if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      resetTagsHeight();
-    }
-  }
 
   async function toggleTagSearch() {
     if (tagSearchOpen) {
@@ -244,27 +118,6 @@
     }
   }
 
-  onMount(() => {
-    const el = splitContainerEl;
-    if (!el) return;
-    splitHeight = el.getBoundingClientRect().height;
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (entry) {
-        splitHeight = entry.contentRect.height;
-      }
-    });
-    observer.observe(el);
-    return () => {
-      observer.disconnect();
-    };
-  });
-
-  onDestroy(() => {
-    stopTagsResize(false);
-  });
-
   let syncTooltip = $derived.by(() => {
     if (syncStatus.status === "unconfigured") {
       return "仅本地存储（点击配置云端同步）";
@@ -295,7 +148,7 @@
   }
 </script>
 
-<aside class="sidebar" class:resizing-tags={isResizingTags} style="width: {width}px">
+<aside class="sidebar" style="width: {width}px">
   <!-- Brand Header -->
   <div class="brand-row">
     <div class="brand-left">
@@ -331,112 +184,84 @@
     </div>
   </div>
 
-  <!-- Vertically Resizable Upper / Tags Split -->
-  <div class="sidebar-split" bind:this={splitContainerEl}>
-    <div class="sidebar-upper" class:custom-split={effectiveTagsHeight !== null}>
-      <!-- 3-Item Overview Stats -->
-      <div class="stats-row">
-        <div class="stat-cell">
-          <div class="stat-num">{stats.total_memos}</div>
-          <div class="stat-label">笔记</div>
-        </div>
-        <div class="stat-cell">
-          <div class="stat-num">{stats.total_tags}</div>
-          <div class="stat-label">标签</div>
-        </div>
-        <button
-          type="button"
-          class="stat-cell stat-clickable"
-          title="点击查看所有月份与年度记录统计"
-          onclick={onOpenStatsModal}
-        >
-          <div class="stat-num">{stats.total_days}</div>
-          <div class="stat-label">天</div>
-        </button>
+  <!-- Unified Scrollable Body (matches mobile drawer) -->
+  <div class="sidebar-scroll">
+    <!-- 3-Item Overview Stats -->
+    <div class="stats-row">
+      <div class="stat-cell">
+        <div class="stat-num">{stats.total_memos}</div>
+        <div class="stat-label">笔记</div>
       </div>
-
-      <!-- Monthly Calendar Heatmap -->
-      <div class="heatmap-box">
-        <Heatmap
-          monthStats={monthHeatmap}
-          {selectedDate}
-          {isCurrentMonth}
-          {onSelectDate}
-          {onStepMonth}
-          onResetToCurrentMonth={onResetMonth}
-          onOpenAllStats={onOpenStatsModal}
-        />
+      <div class="stat-cell">
+        <div class="stat-num">{stats.total_tags}</div>
+        <div class="stat-label">标签</div>
       </div>
-
-      <!-- Core Views Navigation -->
-      <nav class="nav-list">
-        <button
-          type="button"
-          class="nav-item primary-nav"
-          class:active={activeView === "all" && selectedTags.length === 0 && !selectedDate}
-          onclick={() => onSelectView("all")}
-        >
-          <FileText size={18} strokeWidth={2.1} />
-          <span>全部笔记</span>
-        </button>
-        <button
-          type="button"
-          class="nav-item primary-nav"
-          class:active={activeView === "pinned_starred"}
-          onclick={() => onSelectView("pinned_starred")}
-        >
-          <Star size={18} strokeWidth={2.1} />
-          <span>置顶与星标</span>
-        </button>
-        <button
-          type="button"
-          class="nav-item primary-nav"
-          class:active={activeView === "daily_review"}
-          onclick={() => onSelectView("daily_review")}
-        >
-          <Sparkles size={18} strokeWidth={2.1} />
-          <span>每日回顾</span>
-        </button>
-        <button
-          type="button"
-          class="nav-item primary-nav"
-          class:active={activeView === "random_walk"}
-          onclick={() => onSelectView("random_walk")}
-        >
-          <Compass size={18} strokeWidth={2.1} />
-          <span>随机漫步</span>
-        </button>
-      </nav>
+      <button
+        type="button"
+        class="stat-cell stat-clickable"
+        title="点击查看所有月份与年度记录统计"
+        onclick={onOpenStatsModal}
+      >
+        <div class="stat-num">{stats.total_days}</div>
+        <div class="stat-label">天</div>
+      </button>
     </div>
 
-    <!-- Vertical Resize Handle for Tag Area -->
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div
-      class="tags-resizer"
-      class:active={isResizingTags}
-      role="separator"
-      aria-orientation="horizontal"
-      aria-label="调整标签区域高度"
-      aria-valuemin={TAGS_MIN_HEIGHT}
-      aria-valuemax={maxTagsHeight}
-      aria-valuenow={effectiveTagsHeight ?? undefined}
-      tabindex="0"
-      title="上下拖动调整标签区域高度（双击恢复默认）"
-      onpointerdown={handleTagsResizeStart}
-      ondblclick={resetTagsHeight}
-      onkeydown={handleTagsResizerKeydown}
-    >
-      <span class="tags-resizer-grip"></span>
+    <!-- Monthly Calendar Heatmap -->
+    <div class="heatmap-box">
+      <Heatmap
+        monthStats={monthHeatmap}
+        {selectedDate}
+        {isCurrentMonth}
+        {onSelectDate}
+        {onStepMonth}
+        onResetToCurrentMonth={onResetMonth}
+        onOpenAllStats={onOpenStatsModal}
+      />
     </div>
 
-    <!-- Scrollable Tag Tree -->
-    <div
-      class="tags-section"
-      class:custom-height={effectiveTagsHeight !== null}
-      style={effectiveTagsHeight !== null ? `height: ${effectiveTagsHeight}px` : undefined}
-      bind:this={tagsSectionEl}
-    >
+    <!-- Core Views Navigation -->
+    <nav class="nav-list">
+      <button
+        type="button"
+        class="nav-item primary-nav"
+        class:active={activeView === "all" && selectedTags.length === 0 && !selectedDate}
+        onclick={() => onSelectView("all")}
+      >
+        <FileText size={18} strokeWidth={2.1} />
+        <span>全部笔记</span>
+      </button>
+      <button
+        type="button"
+        class="nav-item primary-nav"
+        class:active={activeView === "pinned_starred"}
+        onclick={() => onSelectView("pinned_starred")}
+      >
+        <Star size={18} strokeWidth={2.1} />
+        <span>置顶与星标</span>
+      </button>
+      <button
+        type="button"
+        class="nav-item primary-nav"
+        class:active={activeView === "daily_review"}
+        onclick={() => onSelectView("daily_review")}
+      >
+        <Sparkles size={18} strokeWidth={2.1} />
+        <span>每日回顾</span>
+      </button>
+      <button
+        type="button"
+        class="nav-item primary-nav"
+        class:active={activeView === "random_walk"}
+        onclick={() => onSelectView("random_walk")}
+      >
+        <Compass size={18} strokeWidth={2.1} />
+        <span>随机漫步</span>
+      </button>
+    </nav>
+
+    <!-- Tag Tree -->
+    <div class="tags-section">
       <div class="tags-header">
         <span>全部标签</span>
         <div class="tags-header-actions">
@@ -449,7 +274,7 @@
             aria-expanded={tagSearchOpen}
             onclick={toggleTagSearch}
           >
-            <Search size={12} />
+            <Search size={13} />
           </button>
           <button
             type="button"
@@ -457,14 +282,14 @@
             title="清理无卡片的空标签"
             onclick={onCleanEmptyTags}
           >
-            <Eraser size={12} /> 清理空标签
+            <Eraser size={13} /> 清理空标签
           </button>
         </div>
       </div>
 
       {#if tagSearchOpen}
         <div class="tag-search-box">
-          <span class="tag-search-icon"><Search size={12} /></span>
+          <span class="tag-search-icon"><Search size={13} /></span>
           <input
             bind:this={tagSearchInputEl}
             type="text"
@@ -481,12 +306,12 @@
             aria-label={tagSearchQuery ? "清空搜索" : "关闭搜索"}
             onclick={handleClearOrCloseTagSearch}
           >
-            <X size={12} />
+            <X size={13} />
           </button>
         </div>
       {/if}
 
-      <div class="tags-scroll">
+      <div class="tags-list-wrap">
         {#if tagTree.length === 0}
           <div class="no-tags">输入 #标签 自动创建</div>
         {:else if filteredTagTree.length === 0}
@@ -537,75 +362,11 @@
     overflow: hidden;
   }
 
-  .sidebar.resizing-tags {
-    cursor: row-resize;
-  }
-
-  .sidebar-split {
+  .sidebar-scroll {
     flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-
-  .sidebar-upper {
-    flex: 0 1 auto;
     min-height: 0;
     overflow-y: auto;
     padding-right: 2px;
-  }
-
-  .sidebar-upper.custom-split {
-    flex: 1 1 0;
-  }
-
-  .tags-resizer {
-    position: relative;
-    height: 12px;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: row-resize;
-    touch-action: none;
-    outline: none;
-    margin: 0;
-  }
-
-  .tags-resizer::before {
-    content: "";
-    position: absolute;
-    left: 2px;
-    right: 2px;
-    top: 50%;
-    height: 1px;
-    background: var(--border-light);
-    transform: translateY(-50%);
-    transition: background-color 0.14s ease;
-  }
-
-  .tags-resizer-grip {
-    position: relative;
-    z-index: 1;
-    width: 32px;
-    height: 3px;
-    border-radius: 99px;
-    background: #d5dae0;
-    transition: width 0.14s ease, background-color 0.14s ease;
-  }
-
-  .tags-resizer:hover::before,
-  .tags-resizer:focus-visible::before,
-  .tags-resizer.active::before {
-    background: rgba(48, 207, 121, 0.35);
-  }
-
-  .tags-resizer:hover .tags-resizer-grip,
-  .tags-resizer:focus-visible .tags-resizer-grip,
-  .tags-resizer.active .tags-resizer-grip {
-    width: 48px;
-    background: var(--accent);
   }
 
   .brand-row {
@@ -761,7 +522,9 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    margin-bottom: 8px;
+    padding-bottom: 10px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border-light);
   }
 
   .nav-item {
@@ -835,15 +598,9 @@
   }
 
   .tags-section {
-    flex: 1 0 120px;
-    min-height: 110px;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
-  }
-
-  .tags-section.custom-height {
-    flex: 0 0 auto;
+    padding-bottom: 8px;
   }
 
   .tags-header {
@@ -851,12 +608,11 @@
     align-items: center;
     justify-content: space-between;
     gap: 4px;
-    padding: 4px 8px 6px;
-    font-size: calc(11.5px * var(--ui-scale));
+    padding: 2px 8px 6px;
+    font-size: calc(12.5px * var(--ui-scale));
     font-weight: 600;
     color: var(--text-muted);
     white-space: nowrap;
-    flex-shrink: 0;
   }
 
   .tags-header-actions {
@@ -919,7 +675,7 @@
     border: none;
     outline: none;
     background: transparent;
-    font-size: calc(12.5px * var(--ui-scale));
+    font-size: calc(13.5px * var(--ui-scale));
     color: var(--text-primary);
     line-height: 1.4;
     padding: 0;
@@ -952,7 +708,7 @@
     gap: 3px;
     border: none;
     background: transparent;
-    font-size: calc(11px * var(--ui-scale));
+    font-size: calc(12px * var(--ui-scale));
     color: var(--text-muted);
     padding: 2px 5px;
     border-radius: 5px;
@@ -964,16 +720,13 @@
     color: var(--text-secondary);
   }
 
-  .tags-scroll {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding-right: 2px;
+  .tags-list-wrap {
+    padding-bottom: 4px;
   }
 
   .no-tags {
     padding: 12px 10px;
-    font-size: calc(12px * var(--ui-scale));
+    font-size: calc(13px * var(--ui-scale));
     color: var(--text-muted);
   }
 
@@ -990,9 +743,9 @@
   .trash-count {
     margin-left: auto;
     flex-shrink: 0;
-    font-size: calc(11px * var(--ui-scale));
+    font-size: calc(12.5px * var(--ui-scale));
     background: rgba(0, 0, 0, 0.08);
-    padding: 1px 6px;
+    padding: 1px 7px;
     border-radius: 99px;
     font-variant-numeric: tabular-nums;
   }

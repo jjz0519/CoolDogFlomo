@@ -42,6 +42,11 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
         get() = prefs.getFloat(KEY_MEMO_FONT_SCALE, 1.0f).coerceIn(0.85f, 1.35f)
         set(value) = prefs.edit { putFloat(KEY_MEMO_FONT_SCALE, value.coerceIn(0.85f, 1.35f)) }
 
+    /** Theme mode key: "system" | "light" | "dark" */
+    var themeMode: String
+        get() = prefs.getString(KEY_THEME_MODE, "system") ?: "system"
+        set(value) = prefs.edit { putString(KEY_THEME_MODE, value.trim().lowercase().ifBlank { "system" }) }
+
     var lastSyncAt: String?
         get() = prefs.getString(KEY_LAST_SYNC_AT, null)
         set(value) = prefs.edit { putString(KEY_LAST_SYNC_AT, value) }
@@ -90,6 +95,7 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LAUNCH_TO_CAPTURE = "launch_to_capture"
         private const val KEY_MEMO_FONT_SCALE = "memo_font_scale"
+        private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_CAPTURE_DRAFT = "capture_draft"
         private const val KEY_CAPTURE_DRAFT_ATTACHMENTS = "capture_draft_attachments"

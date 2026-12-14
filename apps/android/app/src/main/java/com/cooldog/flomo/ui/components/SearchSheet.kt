@@ -245,7 +245,11 @@ fun SearchSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                        Icon(
+                            Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = "返回",
+                            tint = FlomoColors.TextPrimary,
+                        )
                     }
                     OutlinedTextField(
                         value = query,
@@ -438,7 +442,7 @@ fun SearchSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFFFAFBFC))
+                        .background(FlomoColors.BgCanvas)
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
@@ -488,9 +492,9 @@ fun SearchSheet(
                                     val pct = hit.semanticScore?.let {
                                         " ${(it.coerceIn(0f, 1f) * 100f).roundToInt()}%"
                                     }.orEmpty()
-                                    Triple("语义关联$pct", Color(0xFFEEF2FF), Color(0xFF4338CA))
+                                    Triple("语义关联$pct", FlomoColors.SemanticBadgeBg, FlomoColors.SemanticBadgeText)
                                 }
-                                else -> Triple("关键词", Color(0xFFF1F5F9), Color(0xFF475569))
+                                else -> Triple("关键词", FlomoColors.NeutralBadgeBg, FlomoColors.NeutralBadgeText)
                             }
                             Row(
                                 modifier = Modifier

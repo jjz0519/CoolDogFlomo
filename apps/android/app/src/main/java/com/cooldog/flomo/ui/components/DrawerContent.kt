@@ -23,10 +23,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Sync
@@ -56,6 +58,7 @@ import com.cooldog.flomo.ui.theme.FlomoColors
 @Composable
 fun DrawerContent(
     state: MainUiState,
+    isDarkTheme: Boolean,
     onSelectView: (NavView) -> Unit,
     onSelectDate: (String?) -> Unit,
     onStepMonth: (Int) -> Unit,
@@ -66,10 +69,12 @@ fun DrawerContent(
     onRenameTag: (String, String) -> Unit,
     onCleanEmptyTags: () -> Unit,
     onOpenSettings: () -> Unit,
+    onToggleDarkMode: () -> Unit,
     onTriggerSync: () -> Unit,
 ) {
     ModalDrawerSheet(
         drawerContainerColor = FlomoColors.BgCanvas,
+        drawerContentColor = FlomoColors.TextPrimary,
         modifier = Modifier.width(308.dp),
     ) {
         Column(
@@ -230,15 +235,37 @@ fun DrawerContent(
                 )
             }
 
-            // Footer: Trash
+            // Footer: Trash + Quick Dark Mode Toggle
             HorizontalDivider(color = FlomoColors.BorderLight, modifier = Modifier.padding(vertical = 6.dp))
-            DrawerNavItem(
-                icon = Icons.Outlined.DeleteOutline,
-                label = "回收站",
-                badge = if (state.stats.trashCount > 0u) state.stats.trashCount.toString() else null,
-                active = state.activeView == NavView.TRASH,
-                onClick = { onSelectView(NavView.TRASH) },
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                DrawerNavItem(
+                    icon = Icons.Outlined.DeleteOutline,
+                    label = "回收站",
+                    badge = if (state.stats.trashCount > 0u) state.stats.trashCount.toString() else null,
+                    active = state.activeView == NavView.TRASH,
+                    onClick = { onSelectView(NavView.TRASH) },
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(FlomoColors.BgSubtle)
+                        .clickable { onToggleDarkMode() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                        contentDescription = if (isDarkTheme) "切换浅色模式" else "切换夜间模式",
+                        tint = FlomoColors.TextSecondary,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -279,10 +306,11 @@ private fun DrawerNavItem(
     badge: String? = null,
     prominent: Boolean = false,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(if (prominent) 10.dp else 8.dp)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(vertical = if (prominent) 2.dp else 1.dp)
             .clip(shape)
@@ -299,7 +327,7 @@ private fun DrawerNavItem(
             contentDescription = null,
             tint = when {
                 active -> Color.White
-                prominent -> Color(0xFF2C323B)
+                prominent -> FlomoColors.IconProminent
                 else -> FlomoColors.TextSecondary
             },
             modifier = Modifier.size(if (prominent) 22.dp else 18.dp),

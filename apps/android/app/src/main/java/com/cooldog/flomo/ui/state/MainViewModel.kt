@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.cooldog.flomo.CoolDogApp
 import com.cooldog.flomo.data.SyncSettingsConfig
 import com.cooldog.flomo.data.SyncUiStatus
+import com.cooldog.flomo.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -81,6 +82,7 @@ data class MainUiState(
     val syncStatus: SyncUiStatus = SyncUiStatus(),
     val syncConfig: SyncSettingsConfig = SyncSettingsConfig(false, "", "Android", false),
     val memoFontScale: Float = 1.0f,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val launchToCapture: Boolean = false,
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
@@ -116,6 +118,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             syncStatus = syncCoordinator.status.value,
             syncConfig = prefs.getSyncConfig(),
             memoFontScale = prefs.memoFontScale,
+            themeMode = ThemeMode.fromKey(prefs.themeMode),
             launchToCapture = prefs.launchToCapture,
         )
     )
@@ -966,6 +969,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setMemoFontScale(scale: Float) {
         prefs.memoFontScale = scale
         _uiState.update { it.copy(memoFontScale = scale) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        prefs.themeMode = mode.key
+        _uiState.update { it.copy(themeMode = mode) }
     }
 
     suspend fun testSyncConnection(

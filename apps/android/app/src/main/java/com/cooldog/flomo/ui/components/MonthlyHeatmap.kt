@@ -196,7 +196,7 @@ fun MonthlyHeatmap(
                             val numColor = when {
                                 isToday || isSelected -> FlomoColors.AccentDeep
                                 hasNotes -> FlomoColors.TextPrimary
-                                else -> Color(0xFF848B96)
+                                else -> FlomoColors.TextMuted
                             }
                             val numWeight = when {
                                 isToday || isSelected -> FontWeight.Bold

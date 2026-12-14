@@ -156,7 +156,12 @@ fun TagTreeSection(
                         },
                         modifier = Modifier.size(24.dp),
                     ) {
-                        Icon(Icons.Outlined.Close, contentDescription = "清空", modifier = Modifier.size(15.dp))
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = "清空",
+                            tint = FlomoColors.TextMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
                     }
                 },
                 colors = OutlinedTextFieldDefaults.colors(
