@@ -177,30 +177,53 @@ async fn generate_inline_embeddings(
 ) -> Vec<InlineEmbeddingAck> {
     let today_nz = today_in_tz(BUCKET_TIMEZONE).format("%Y-%m-%d").to_string();
     let daily_limit = state.config.daily_embedding_limit;
+    // Reserve quota once upfront for this small batch to avoid concurrent Firestore contention on system_state/global.
+    let desired = candidates.len();
+    let allowed_count = match state
+        .repo
+        .try_consume_embedding_quota(&today_nz, desired as u64, daily_limit)
+        .await
+    {
+        Ok(true) => desired,
+        Ok(false) => {
+            let mut grabbed = 0usize;
+            for _ in 0..desired {
+                match state
+                    .repo
+                    .try_consume_embedding_quota(&today_nz, 1, daily_limit)
+                    .await
+                {
+                    Ok(true) => grabbed += 1,
+                    Ok(false) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "inline push quota check failed");
+                        break;
+                    }
+                }
+            }
+            if grabbed == 0 {
+                tracing::info!("inline push embedding skipped: daily quota reached");
+            }
+            grabbed
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "inline push quota check failed");
+            return Vec::new();
+        }
+    };
+    if allowed_count == 0 {
+        return Vec::new();
+    }
+
     let sem = Arc::new(Semaphore::new(INLINE_PUSH_EMBED_CONCURRENCY));
     let mut set: JoinSet<Option<InlineEmbeddingAck>> = JoinSet::new();
 
-    for cand in candidates {
+    for cand in candidates.into_iter().take(allowed_count) {
         let repo = Arc::clone(&state.repo);
         let embedding = Arc::clone(&state.embedding);
         let sem = Arc::clone(&sem);
-        let today = today_nz.clone();
         set.spawn(async move {
             let _permit = sem.acquire().await.ok()?;
-            match repo
-                .try_consume_embedding_quota(&today, 1, daily_limit)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::info!("inline push embedding skipped: daily quota reached");
-                    return None;
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "inline push quota check failed");
-                    return None;
-                }
-            }
 
             let vec_bytes = match embedding
                 .embed_one(&cand.content, EmbeddingTaskType::RetrievalDocument)
@@ -679,8 +702,22 @@ async fn internal_flush(
 
     // Return 500 when sub-tasks recorded errors so Cloud Monitoring / Scheduler raises an alert (Section 6.3).
     let status = if summary.errors.is_empty() {
+        tracing::info!(
+            purged_trash = summary.purged_trash,
+            deleted_drive_attachments = summary.deleted_drive_attachments,
+            rendered_months = summary.rendered_months.len(),
+            embeddings_generated = summary.embeddings_generated,
+            embedding_quota_reached = summary.embedding_quota_reached,
+            "internal flush completed"
+        );
         StatusCode::OK
     } else {
+        tracing::error!(
+            embeddings_generated = summary.embeddings_generated,
+            embedding_quota_reached = summary.embedding_quota_reached,
+            errors = ?summary.errors,
+            "internal flush completed with errors"
+        );
         StatusCode::INTERNAL_SERVER_ERROR
     };
     Ok((status, Json(summary)))

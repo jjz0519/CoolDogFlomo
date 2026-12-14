@@ -2134,7 +2134,7 @@ impl CloudRepository for FirestoreRepository {
             return Ok(false);
         }
 
-        for attempt in 0..3 {
+        for attempt in 0..5 {
             let tx = self.begin_transaction().await?;
             let existing = match self
                 .get_document("system_state", "global", Some(&tx))
@@ -2178,8 +2178,8 @@ impl CloudRepository for FirestoreRepository {
 
             match self.commit_writes(vec![write], Some(&tx)).await {
                 Ok(_) => return Ok(true),
-                Err(ServerError::Conflict(_)) if attempt < 2 => {
-                    tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                Err(ServerError::Conflict(_)) if attempt < 4 => {
+                    tokio::time::sleep(Duration::from_millis(50 * (attempt + 1) as u64)).await;
                     continue;
                 }
                 Err(e) => return Err(e),

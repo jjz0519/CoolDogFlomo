@@ -188,6 +188,7 @@ async fn backfill_embeddings(
     let errors = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
 
     // Process pending memos in concurrent chunks of 4, respecting the 35s budget & daily quota fuse.
+    // Reserve quota ONCE per chunk before fanning out to avoid Firestore contention on system_state/global.
     for chunk in pending.chunks(FLUSH_EMBED_CONCURRENCY) {
         if quota_reached.load(Ordering::SeqCst)
             || consecutive_errors.load(Ordering::SeqCst) >= 3
@@ -196,35 +197,57 @@ async fn backfill_embeddings(
             break;
         }
 
+        let desired = chunk.len();
+        let allowed_count = match repo
+            .try_consume_embedding_quota(&today_nz, desired as u64, config.daily_embedding_limit)
+            .await
+        {
+            Ok(true) => desired,
+            Ok(false) => {
+                // Near the exact daily boundary: grab whatever single slots remain, then mark quota reached.
+                let mut grabbed = 0usize;
+                for _ in 0..desired {
+                    match repo
+                        .try_consume_embedding_quota(&today_nz, 1, config.daily_embedding_limit)
+                        .await
+                    {
+                        Ok(true) => grabbed += 1,
+                        Ok(false) => break,
+                        Err(e) => {
+                            consecutive_errors.fetch_add(1, Ordering::SeqCst);
+                            errors
+                                .lock()
+                                .await
+                                .push(format!("try_consume_embedding_quota failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                quota_reached.store(true, Ordering::SeqCst);
+                grabbed
+            }
+            Err(e) => {
+                consecutive_errors.fetch_add(1, Ordering::SeqCst);
+                errors
+                    .lock()
+                    .await
+                    .push(format!("try_consume_embedding_quota failed: {e}"));
+                continue;
+            }
+        };
+
+        if allowed_count == 0 {
+            break;
+        }
+
         let make_fut = |memo: crate::repository::CloudMemo| {
-            let today = today_nz.clone();
-            let daily_limit = config.daily_embedding_limit;
-            let quota_flag = Arc::clone(&quota_reached);
             let err_streak = Arc::clone(&consecutive_errors);
             let gen_counter = Arc::clone(&generated);
             let err_list = Arc::clone(&errors);
             async move {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || quota_flag.load(Ordering::SeqCst) {
+                if remaining.is_zero() {
                     return;
-                }
-                match repo
-                    .try_consume_embedding_quota(&today, 1, daily_limit)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        quota_flag.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    Err(e) => {
-                        err_streak.fetch_add(1, Ordering::SeqCst);
-                        err_list
-                            .lock()
-                            .await
-                            .push(format!("try_consume_embedding_quota failed: {e}"));
-                        return;
-                    }
                 }
 
                 let embed_res = tokio::time::timeout(
@@ -271,7 +294,7 @@ async fn backfill_embeddings(
             }
         };
 
-        let mut iter = chunk.iter().cloned().map(make_fut);
+        let mut iter = chunk[..allowed_count].iter().cloned().map(make_fut);
         match (iter.next(), iter.next(), iter.next(), iter.next()) {
             (Some(a), Some(b), Some(c), Some(d)) => {
                 let _ = tokio::join!(a, b, c, d);
