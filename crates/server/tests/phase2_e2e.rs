@@ -3,9 +3,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use cooldog_server::auth::OidcVerifier;
-use cooldog_server::config::{SecretBundle, ServerConfig, StorageBackend};
+use cooldog_server::config::{EmbeddingBackend, SecretBundle, ServerConfig, StorageBackend};
 use cooldog_server::drive::memory::MemoryDriveStorage;
 use cooldog_server::drive::DriveStorage;
+use cooldog_server::embedding::mock::MockEmbeddingClient;
 use cooldog_server::repository::memory::MemoryRepository;
 use cooldog_server::repository::CloudRepository;
 use cooldog_server::routes::{build_router, AppState};
@@ -41,6 +42,10 @@ async fn spawn_test_server(allow_unauth_flush: bool) -> TestHarness {
         backup_retention_count: 2,
         trash_retention_days: 30,
         allow_unauthenticated_flush: allow_unauth_flush,
+        vertex_ai_location: "us-central1".into(),
+        vertex_ai_embedding_model: "gemini-embedding-001".into(),
+        daily_embedding_limit: 2000,
+        embedding_backend: EmbeddingBackend::Mock,
         secrets: SecretBundle {
             master_api_token: TEST_MASTER_TOKEN.into(),
             mcp_token: "test-mcp-token".into(),
@@ -54,6 +59,7 @@ async fn spawn_test_server(allow_unauth_flush: bool) -> TestHarness {
         config,
         repo: repo.clone(),
         drive: drive.clone(),
+        embedding: Arc::new(MockEmbeddingClient::new()),
         oidc: OidcVerifier::new(),
     };
     let app = build_router(state);

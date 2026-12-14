@@ -1,6 +1,10 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Duration, Utc};
+use core_rs::embedding::encode_embedding_b64;
 use core_rs::time::{
     format_utc_iso, local_month_utc_bounds, now_utc_iso, today_in_tz, BUCKET_TIMEZONE,
 };
@@ -8,6 +12,7 @@ use core_rs::{render_monthly_markdown, FlushSummary};
 
 use crate::config::ServerConfig;
 use crate::drive::DriveStorage;
+use crate::embedding::{EmbeddingClient, EmbeddingTaskType};
 use crate::error::ServerResult;
 use crate::repository::CloudRepository;
 use crate::service::backup::{export_backup_jsonl_gz, is_backup_due};
@@ -15,6 +20,10 @@ use crate::service::backup::{export_backup_jsonl_gz, is_backup_due};
 /// Maximum dirty months rendered in a single `/internal/flush` tick so bulk restores
 /// complete smoothly across ticks without hitting Cloud Run's 120s timeout.
 const MAX_DIRTY_MONTHS_PER_FLUSH: usize = 15;
+/// Maximum pending memos embedded in a single `/internal/flush` tick.
+const MAX_EMBEDDINGS_PER_FLUSH: u32 = 40;
+const FLUSH_EMBED_CONCURRENCY: usize = 4;
+const FLUSH_EMBED_BUDGET: StdDuration = StdDuration::from_secs(35);
 
 /// Execute all idempotent scheduled background jobs for `/internal/flush` (Section 3.3.1, 3.3.3, 5):
 /// 1. Convert expired trash memos (`deleted_at <= now - 30d`) to permanent tombstones.
@@ -26,6 +35,7 @@ const MAX_DIRTY_MONTHS_PER_FLUSH: usize = 15;
 pub async fn run_flush(
     repo: &dyn CloudRepository,
     drive: &dyn DriveStorage,
+    embedding: &dyn EmbeddingClient,
     config: &ServerConfig,
     force_backup: bool,
 ) -> ServerResult<FlushSummary> {
@@ -139,7 +149,150 @@ pub async fn run_flush(
             .push(format!("cleanup_expired_idempotency_keys failed: {e}")),
     }
 
+    // 6. Backfill 256-byte quantized embeddings for pending active memos (max 40, concurrency 4,
+    //    35s budget, protected by daily quota fuse). Quota exhaustion is NOT an error.
+    if embedding.is_enabled() {
+        backfill_embeddings(repo, embedding, config, &mut summary).await;
+    }
+
     Ok(summary)
+}
+
+async fn backfill_embeddings(
+    repo: &dyn CloudRepository,
+    embedding: &dyn EmbeddingClient,
+    config: &ServerConfig,
+    summary: &mut FlushSummary,
+) {
+    let pending = match repo
+        .list_embedding_pending_memos(MAX_EMBEDDINGS_PER_FLUSH)
+        .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            summary
+                .errors
+                .push(format!("list_embedding_pending_memos failed: {e}"));
+            return;
+        }
+    };
+    if pending.is_empty() {
+        return;
+    }
+
+    let today_nz = today_in_tz(BUCKET_TIMEZONE).format("%Y-%m-%d").to_string();
+    let deadline = Instant::now() + FLUSH_EMBED_BUDGET;
+    let quota_reached = Arc::new(AtomicBool::new(false));
+    let consecutive_errors = Arc::new(AtomicUsize::new(0));
+    let generated = Arc::new(AtomicUsize::new(0));
+    let errors = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+    // Process pending memos in concurrent chunks of 4, respecting the 35s budget & daily quota fuse.
+    for chunk in pending.chunks(FLUSH_EMBED_CONCURRENCY) {
+        if quota_reached.load(Ordering::SeqCst)
+            || consecutive_errors.load(Ordering::SeqCst) >= 3
+            || Instant::now() >= deadline
+        {
+            break;
+        }
+
+        let make_fut = |memo: crate::repository::CloudMemo| {
+            let today = today_nz.clone();
+            let daily_limit = config.daily_embedding_limit;
+            let quota_flag = Arc::clone(&quota_reached);
+            let err_streak = Arc::clone(&consecutive_errors);
+            let gen_counter = Arc::clone(&generated);
+            let err_list = Arc::clone(&errors);
+            async move {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || quota_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                match repo
+                    .try_consume_embedding_quota(&today, 1, daily_limit)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        quota_flag.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    Err(e) => {
+                        err_streak.fetch_add(1, Ordering::SeqCst);
+                        err_list
+                            .lock()
+                            .await
+                            .push(format!("try_consume_embedding_quota failed: {e}"));
+                        return;
+                    }
+                }
+
+                let embed_res = tokio::time::timeout(
+                    remaining,
+                    embedding.embed_one(&memo.remote.content, EmbeddingTaskType::RetrievalDocument),
+                )
+                .await;
+
+                match embed_res {
+                    Ok(Ok(vec_bytes)) => {
+                        err_streak.store(0, Ordering::SeqCst);
+                        let b64 = encode_embedding_b64(&vec_bytes);
+                        match repo
+                            .save_memo_embedding_if_hash_matches(
+                                &memo.remote.id,
+                                &memo.remote.content_hash,
+                                &b64,
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                gen_counter.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                err_list.lock().await.push(format!(
+                                    "save_memo_embedding({}) failed: {e}",
+                                    memo.remote.id
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        err_streak.fetch_add(1, Ordering::SeqCst);
+                        err_list.lock().await.push(format!(
+                            "embed_one({}) failed: {e}",
+                            memo.remote.id
+                        ));
+                    }
+                    Err(_) => {
+                        // Hit flush time budget; remaining memos will be picked up next tick.
+                    }
+                }
+            }
+        };
+
+        let mut iter = chunk.iter().cloned().map(make_fut);
+        match (iter.next(), iter.next(), iter.next(), iter.next()) {
+            (Some(a), Some(b), Some(c), Some(d)) => {
+                let _ = tokio::join!(a, b, c, d);
+            }
+            (Some(a), Some(b), Some(c), None) => {
+                let _ = tokio::join!(a, b, c);
+            }
+            (Some(a), Some(b), None, None) => {
+                let _ = tokio::join!(a, b);
+            }
+            (Some(a), None, None, None) => {
+                a.await;
+            }
+            _ => {}
+        }
+    }
+
+    summary.embeddings_generated = generated.load(Ordering::SeqCst) as u32;
+    summary.embedding_quota_reached = quota_reached.load(Ordering::SeqCst);
+    let mut errs = errors.lock().await;
+    summary.errors.append(&mut errs);
 }
 
 async fn rewrite_monthly_mirror(

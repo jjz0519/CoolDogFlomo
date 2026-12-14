@@ -15,13 +15,13 @@ use serde_json::{json, Map, Value};
 use crate::error::{ServerError, ServerResult};
 use crate::gcp_auth::GcpAccessTokenProvider;
 use crate::repository::firestore_value::{
-    fs_document_to_json, fs_opt_timestamp, fs_timestamp, json_to_fs_value, normalize_fs_timestamp,
-    object_to_fs_fields,
+    fs_bytes, fs_document_to_json, fs_opt_bytes, fs_opt_timestamp, fs_timestamp, json_to_fs_value,
+    normalize_fs_timestamp, object_to_fs_fields,
 };
 use crate::repository::{
     build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, CloudAttachment,
-    CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome, MemoPushOutcome, PullPage,
-    SystemState,
+    CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome, InlineEmbeddingCandidate,
+    MemoPushOutcome, PullPage, SystemState,
 };
 
 const FIRESTORE_API_BASE: &str = "https://firestore.googleapis.com/v1";
@@ -33,6 +33,7 @@ const MEMO_TIMESTAMP_FIELDS: &[&str] = &[
     "deleted_at",
     "purged_at",
     "last_reviewed_at",
+    "prev_reviewed_at",
 ];
 
 const ATTACHMENT_TIMESTAMP_FIELDS: &[&str] = &[
@@ -42,7 +43,7 @@ const ATTACHMENT_TIMESTAMP_FIELDS: &[&str] = &[
     "drive_deleted_at",
 ];
 
-/// Explicit field mask for pulling memos (strictly excludes `embedding` per Section 3.3.2 & 5).
+/// Explicit field mask for pulling memos (includes 256-byte `embedding_i8`, excludes legacy `embedding`).
 const MEMO_PULL_FIELDS: &[&str] = &[
     "id",
     "content",
@@ -56,15 +57,18 @@ const MEMO_PULL_FIELDS: &[&str] = &[
     "review_excluded",
     "flag_updated_at",
     "last_reviewed_at",
+    "prev_reviewed_at",
     "created_at",
     "updated_at",
     "server_updated_at",
     "deleted_at",
     "purged_at",
     "source",
+    "embedding_i8",
+    "embedding_content_hash",
 ];
 
-/// Field mask for reading a full `CloudMemo` document without transferring `embedding`.
+/// Field mask for reading a full `CloudMemo` document without transferring legacy `embedding`.
 const MEMO_DOC_READ_FIELDS: &[&str] = &[
     "id",
     "content",
@@ -78,12 +82,15 @@ const MEMO_DOC_READ_FIELDS: &[&str] = &[
     "review_excluded",
     "flag_updated_at",
     "last_reviewed_at",
+    "prev_reviewed_at",
     "created_at",
     "updated_at",
     "server_updated_at",
     "deleted_at",
     "purged_at",
     "source",
+    "embedding_i8",
+    "embedding_content_hash",
     "is_active",
     "embedding_pending",
 ];
@@ -101,11 +108,14 @@ const MEMO_WRITE_MASK_FIELDS: &[&str] = &[
     "review_excluded",
     "flag_updated_at",
     "last_reviewed_at",
+    "prev_reviewed_at",
     "created_at",
     "updated_at",
     "deleted_at",
     "purged_at",
     "source",
+    "embedding_i8",
+    "embedding_content_hash",
     "is_active",
     "embedding_pending",
 ];
@@ -429,8 +439,26 @@ impl FirestoreRepository {
             .ok_or_else(|| ServerError::Internal("memo serialization must be object".into()))?;
         obj.remove("server_updated_at");
         let mut fields = object_to_fs_fields(&obj, MEMO_TIMESTAMP_FIELDS);
+        let should_clear_vec = clear_embedding
+            || memo.remote.purged_at.is_some()
+            || memo.remote.content.trim().is_empty();
+        if should_clear_vec {
+            fields.insert("embedding_i8".into(), json!({ "nullValue": Value::Null }));
+            fields.insert(
+                "embedding_content_hash".into(),
+                json!({ "nullValue": Value::Null }),
+            );
+            fields.insert("embedding_pending".into(), json!({ "booleanValue": false }));
+        } else {
+            // Store 256-byte quantized vector natively as Firestore `bytesValue`.
+            fields.insert(
+                "embedding_i8".into(),
+                fs_opt_bytes(memo.remote.embedding_i8.as_deref()),
+            );
+        }
         let mut mask_paths: Vec<&str> = MEMO_WRITE_MASK_FIELDS.to_vec();
         if clear_embedding {
+            // Also clear legacy `embedding` field if present from earlier deployments.
             fields.insert("embedding".into(), json!({ "nullValue": Value::Null }));
             mask_paths.push("embedding");
         }
@@ -854,6 +882,7 @@ impl CloudRepository for FirestoreRepository {
                     },
                     conflict_copy: None,
                     server_memo,
+                    embedding_candidates: Vec::new(),
                 });
             }
 
@@ -884,8 +913,29 @@ impl CloudRepository for FirestoreRepository {
                         }
                     }
 
+                    let mut embedding_candidates = Vec::new();
+                    if let Some(ref updated) = transition.updated_memo {
+                        if updated.is_active
+                            && updated.embedding_pending
+                            && !updated.remote.content.trim().is_empty()
+                        {
+                            embedding_candidates.push(InlineEmbeddingCandidate {
+                                memo_id: updated.remote.id.clone(),
+                                content_hash: updated.remote.content_hash.clone(),
+                                content: updated.remote.content.clone(),
+                            });
+                        }
+                    }
                     let conflict_copy = transition.conflict_copy.map(|mut c| {
                         c.remote.server_updated_at = commit_time.clone();
+                        if c.is_active && c.embedding_pending && !c.remote.content.trim().is_empty()
+                        {
+                            embedding_candidates.push(InlineEmbeddingCandidate {
+                                memo_id: c.remote.id.clone(),
+                                content_hash: c.remote.content_hash.clone(),
+                                content: c.remote.content.clone(),
+                            });
+                        }
                         c.remote
                     });
                     let conflict_copy_id = conflict_copy.as_ref().map(|c| c.id.clone());
@@ -900,6 +950,7 @@ impl CloudRepository for FirestoreRepository {
                         },
                         conflict_copy,
                         server_memo,
+                        embedding_candidates,
                     });
                 }
                 Err(ServerError::Conflict(_)) if attempt < 2 => {
@@ -1948,6 +1999,196 @@ impl CloudRepository for FirestoreRepository {
         self.commit_writes(writes, None).await?;
         Ok(count)
     }
+
+    async fn list_embedding_pending_memos(&self, limit: u32) -> ServerResult<Vec<CloudMemo>> {
+        let proj: Vec<Value> = MEMO_DOC_READ_FIELDS
+            .iter()
+            .map(|f| json!({ "fieldPath": f }))
+            .collect();
+        let q = json!({
+            "from": [{ "collectionId": "memos" }],
+            "select": { "fields": proj },
+            "where": {
+                "compositeFilter": {
+                    "op": "AND",
+                    "filters": [
+                        {
+                            "fieldFilter": {
+                                "field": { "fieldPath": "is_active" },
+                                "op": "EQUAL",
+                                "value": { "booleanValue": true }
+                            }
+                        },
+                        {
+                            "fieldFilter": {
+                                "field": { "fieldPath": "embedding_pending" },
+                                "op": "EQUAL",
+                                "value": { "booleanValue": true }
+                            }
+                        }
+                    ]
+                }
+            },
+            "limit": limit.max(1) as i64
+        });
+        let rows = self.run_query(q).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (doc_id, mut map) in rows {
+            map.entry("id".to_string()).or_insert(Value::String(doc_id));
+            let memo = map_to_cloud_memo(map)?;
+            if memo.is_active && memo.embedding_pending && !memo.remote.content.trim().is_empty() {
+                out.push(memo);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn save_memo_embedding_if_hash_matches(
+        &self,
+        memo_id: &str,
+        expected_hash: &str,
+        embedding_i8_b64: &str,
+    ) -> ServerResult<bool> {
+        validate_safe_id(memo_id, "memo_id")?;
+        for attempt in 0..3 {
+            let tx = self.begin_transaction().await?;
+            let doc = match self
+                .get_document_masked(
+                    "memos",
+                    memo_id,
+                    Some(&tx),
+                    Some(&["is_active", "purged_at", "deleted_at", "content_hash"]),
+                )
+                .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(e);
+                }
+            };
+
+            let Some((_id, map)) = doc else {
+                self.rollback_transaction(&tx).await;
+                return Ok(false);
+            };
+
+            let is_active = map
+                .get("is_active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_deleted = map.get("deleted_at").and_then(|v| v.as_str()).is_some()
+                || map.get("purged_at").and_then(|v| v.as_str()).is_some();
+            let current_hash = map
+                .get("content_hash")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            if !is_active || is_deleted || current_hash != expected_hash {
+                self.rollback_transaction(&tx).await;
+                return Ok(false);
+            }
+
+            let write = json!({
+                "update": {
+                    "name": self.doc_name("memos", memo_id),
+                    "fields": {
+                        "embedding_i8": fs_bytes(embedding_i8_b64),
+                        "embedding_content_hash": { "stringValue": expected_hash },
+                        "embedding_pending": { "booleanValue": false },
+                    }
+                },
+                "updateMask": {
+                    "fieldPaths": ["embedding_i8", "embedding_content_hash", "embedding_pending"]
+                },
+                "updateTransforms": [
+                    {
+                        "fieldPath": "server_updated_at",
+                        "setToServerValue": "REQUEST_TIME"
+                    }
+                ]
+            });
+
+            match self.commit_writes(vec![write], Some(&tx)).await {
+                Ok(_) => return Ok(true),
+                Err(ServerError::Conflict(_)) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
+
+    async fn try_consume_embedding_quota(
+        &self,
+        today_nz: &str,
+        count: u64,
+        daily_limit: u64,
+    ) -> ServerResult<bool> {
+        if count == 0 {
+            return Ok(true);
+        }
+        if daily_limit == 0 {
+            return Ok(false);
+        }
+
+        for attempt in 0..3 {
+            let tx = self.begin_transaction().await?;
+            let existing = match self
+                .get_document("system_state", "global", Some(&tx))
+                .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(e);
+                }
+            };
+
+            let state: SystemState = existing
+                .map(|(_, map)| serde_json::from_value(Value::Object(map)).unwrap_or_default())
+                .unwrap_or_default();
+
+            let current = if state.daily_embedding_date.as_deref() == Some(today_nz) {
+                state.daily_embedding_count
+            } else {
+                0
+            };
+
+            if current.saturating_add(count) > daily_limit {
+                self.rollback_transaction(&tx).await;
+                return Ok(false);
+            }
+
+            let next_count = current + count;
+            let write = json!({
+                "update": {
+                    "name": self.doc_name("system_state", "global"),
+                    "fields": {
+                        "daily_embedding_date": { "stringValue": today_nz },
+                        "daily_embedding_count": { "integerValue": next_count.to_string() },
+                    }
+                },
+                "updateMask": {
+                    "fieldPaths": ["daily_embedding_date", "daily_embedding_count"]
+                }
+            });
+
+            match self.commit_writes(vec![write], Some(&tx)).await {
+                Ok(_) => return Ok(true),
+                Err(ServerError::Conflict(_)) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ServerError::Conflict(
+            "Firestore daily embedding quota transaction aborted after retries".into(),
+        ))
+    }
 }
 
 fn map_to_remote_memo(mut map: Map<String, Value>) -> ServerResult<RemoteMemo> {
@@ -2107,18 +2348,25 @@ mod tests {
                 review_excluded: false,
                 flag_updated_at: FlagUpdatedAt::default(),
                 last_reviewed_at: None,
+                prev_reviewed_at: None,
                 created_at: "2026-12-12T10:00:00.000Z".into(),
                 updated_at: "2026-12-12T10:00:00.000Z".into(),
                 server_updated_at: "2026-12-12T10:00:00.000Z".into(),
                 deleted_at: None,
                 purged_at: None,
                 source: MemoSource::Manual,
+                embedding_i8: Some("AQID".into()),
+                embedding_content_hash: Some(core_rs::content_hash("hello #tag")),
             },
             is_active: true,
-            embedding_pending: true,
+            embedding_pending: false,
         };
 
         let w = repo.build_memo_write(&memo, false).unwrap();
+        assert_eq!(
+            w["update"]["fields"]["embedding_i8"],
+            json!({ "bytesValue": "AQID" })
+        );
         assert_eq!(
             w["updateTransforms"][0]["fieldPath"],
             json!("server_updated_at")

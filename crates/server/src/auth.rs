@@ -303,7 +303,7 @@ impl OidcVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{SecretBundle, StorageBackend};
+    use crate::config::{EmbeddingBackend, SecretBundle, StorageBackend};
 
     fn config(
         backend: StorageBackend,
@@ -319,6 +319,10 @@ mod tests {
             backup_retention_count: 1,
             trash_retention_days: 30,
             allow_unauthenticated_flush: false,
+            vertex_ai_location: "us-central1".into(),
+            vertex_ai_embedding_model: "gemini-embedding-001".into(),
+            daily_embedding_limit: 2000,
+            embedding_backend: EmbeddingBackend::Mock,
             secrets: SecretBundle {
                 scheduler_service_account: scheduler_sa.map(String::from),
                 scheduler_audience: scheduler_aud.map(String::from),

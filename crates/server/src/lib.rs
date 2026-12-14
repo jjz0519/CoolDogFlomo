@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod drive;
+pub mod embedding;
 pub mod error;
 pub mod gcp_auth;
 pub mod repository;
@@ -10,10 +11,13 @@ pub mod service;
 use std::sync::Arc;
 
 use crate::auth::OidcVerifier;
-use crate::config::{ServerConfig, StorageBackend};
+use crate::config::{EmbeddingBackend, ServerConfig, StorageBackend};
 use crate::drive::google::GoogleDriveStorage;
 use crate::drive::memory::MemoryDriveStorage;
 use crate::drive::DriveStorage;
+use crate::embedding::mock::MockEmbeddingClient;
+use crate::embedding::vertex::VertexAiEmbeddingClient;
+use crate::embedding::{DisabledEmbeddingClient, EmbeddingClient};
 use crate::error::{ServerError, ServerResult};
 use crate::gcp_auth::GcpAccessTokenProvider;
 use crate::repository::firestore::FirestoreRepository;
@@ -21,10 +25,12 @@ use crate::repository::memory::MemoryRepository;
 use crate::repository::CloudRepository;
 use crate::routes::AppState;
 
-/// Construct `AppState` from `ServerConfig` (wiring Firestore + Google Drive in production,
-/// or in-memory backends when `STORAGE_BACKEND=memory`).
+/// Construct `AppState` from `ServerConfig` (wiring Firestore + Google Drive + Vertex AI in production,
+/// or in-memory backends + deterministic mock embeddings when `STORAGE_BACKEND=memory`).
 pub fn build_app_state(config: ServerConfig) -> ServerResult<AppState> {
     let config = Arc::new(config);
+    let token_provider = GcpAccessTokenProvider::new();
+
     let (repo, drive): (Arc<dyn CloudRepository>, Arc<dyn DriveStorage>) =
         match config.storage_backend {
             StorageBackend::Memory => (
@@ -37,11 +43,10 @@ pub fn build_app_state(config: ServerConfig) -> ServerResult<AppState> {
                         "ALLOW_UNAUTHENTICATED_FLUSH=true is forbidden when STORAGE_BACKEND=firestore".into(),
                     ));
                 }
-                let token_provider = GcpAccessTokenProvider::new();
                 let fs = FirestoreRepository::new(
                     &config.gcp_project_id,
                     &config.firestore_database,
-                    token_provider,
+                    token_provider.clone(),
                 )?;
                 // No silent in-memory fallback here: uploads would "succeed" and vanish when the
                 // instance is recycled.
@@ -59,10 +64,22 @@ pub fn build_app_state(config: ServerConfig) -> ServerResult<AppState> {
             }
         };
 
+    let embedding: Arc<dyn EmbeddingClient> = match config.embedding_backend {
+        EmbeddingBackend::Vertex => Arc::new(VertexAiEmbeddingClient::new(
+            &config.gcp_project_id,
+            &config.vertex_ai_location,
+            &config.vertex_ai_embedding_model,
+            token_provider,
+        )?),
+        EmbeddingBackend::Mock => Arc::new(MockEmbeddingClient::new()),
+        EmbeddingBackend::Disabled => Arc::new(DisabledEmbeddingClient),
+    };
+
     Ok(AppState {
         config,
         repo,
         drive,
+        embedding,
         oidc: OidcVerifier::new(),
     })
 }

@@ -27,7 +27,7 @@ path = "src/bin/drive_oauth.rs"
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }
-base64 = "0.22"
+base64.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 core-rs = { path = "../core-rs" }

@@ -12,6 +12,14 @@
       "collectionGroup": "memos",
       "queryScope": "COLLECTION",
       "fields": [
+        { "fieldPath": "is_active", "order": "ASCENDING" },
+        { "fieldPath": "embedding_pending", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "memos",
+      "queryScope": "COLLECTION",
+      "fields": [
         { "fieldPath": "purged_at", "order": "ASCENDING" },
         { "fieldPath": "deleted_at", "order": "ASCENDING" }
       ]
@@ -25,5 +33,21 @@
       ]
     }
   ],
-  "fieldOverrides": []
+  "fieldOverrides": [
+    {
+      "collectionGroup": "memos",
+      "fieldPath": "content",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "memos",
+      "fieldPath": "embedding_i8",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "memos",
+      "fieldPath": "flag_updated_at",
+      "indexes": []
+    }
+  ]
 }

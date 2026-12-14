@@ -16,8 +16,8 @@ use tokio::sync::RwLock;
 use crate::error::ServerResult;
 use crate::repository::{
     build_webhook_memo, compute_memo_transition, is_newer_ts, memo_year_month, CloudAttachment,
-    CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome, MemoPushOutcome, PullPage,
-    SystemState,
+    CloudMemo, CloudRepository, DriveMonthState, EntityPushOutcome, InlineEmbeddingCandidate,
+    MemoPushOutcome, PullPage, SystemState,
 };
 pub use crate::service::backup::is_backup_due;
 
@@ -129,12 +129,23 @@ impl CloudRepository for MemoryRepository {
             None
         };
 
+        let mut embedding_candidates = Vec::new();
         if let Some(mut updated) = transition.updated_memo {
             updated.remote.server_updated_at = server_ts.clone();
             if transition.mark_primary_month_dirty {
                 if let Some(ym) = memo_year_month(&updated.remote.created_at, tz) {
                     guard.mark_month_dirty_inner(&ym, &server_ts);
                 }
+            }
+            if updated.is_active
+                && updated.embedding_pending
+                && !updated.remote.content.trim().is_empty()
+            {
+                embedding_candidates.push(InlineEmbeddingCandidate {
+                    memo_id: updated.remote.id.clone(),
+                    content_hash: updated.remote.content_hash.clone(),
+                    content: updated.remote.content.clone(),
+                });
             }
             guard.memos.insert(updated.remote.id.clone(), updated);
         }
@@ -144,6 +155,13 @@ impl CloudRepository for MemoryRepository {
             copy.remote.server_updated_at = server_ts.clone();
             if let Some(ym) = memo_year_month(&copy.remote.created_at, tz) {
                 guard.mark_month_dirty_inner(&ym, &server_ts);
+            }
+            if copy.is_active && copy.embedding_pending && !copy.remote.content.trim().is_empty() {
+                embedding_candidates.push(InlineEmbeddingCandidate {
+                    memo_id: copy.remote.id.clone(),
+                    content_hash: copy.remote.content_hash.clone(),
+                    content: copy.remote.content.clone(),
+                });
             }
             conflict_copy_remote = Some(copy.remote.clone());
             guard.memos.insert(copy.remote.id.clone(), copy);
@@ -176,6 +194,7 @@ impl CloudRepository for MemoryRepository {
             },
             conflict_copy: conflict_copy_remote,
             server_memo,
+            embedding_candidates,
         })
     }
 
@@ -727,6 +746,73 @@ impl CloudRepository for MemoryRepository {
             .idempotency_keys
             .retain(|_, (_, created_at)| created_at.as_str() > cutoff_iso);
         Ok((before - guard.idempotency_keys.len()) as u32)
+    }
+
+    async fn list_embedding_pending_memos(&self, limit: u32) -> ServerResult<Vec<CloudMemo>> {
+        let guard = self.state.read().await;
+        let mut out: Vec<CloudMemo> = guard
+            .memos
+            .values()
+            .filter(|m| m.is_active && m.embedding_pending && !m.remote.content.trim().is_empty())
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.remote.id.cmp(&b.remote.id));
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
+    async fn save_memo_embedding_if_hash_matches(
+        &self,
+        memo_id: &str,
+        expected_hash: &str,
+        embedding_i8_b64: &str,
+    ) -> ServerResult<bool> {
+        let mut guard = self.state.write().await;
+        let matches = guard.memos.get(memo_id).is_some_and(|m| {
+            m.is_active
+                && m.remote.purged_at.is_none()
+                && m.remote.deleted_at.is_none()
+                && m.remote.content_hash == expected_hash
+        });
+        if !matches {
+            return Ok(false);
+        }
+        let server_ts = guard.next_server_ts();
+        if let Some(m) = guard.memos.get_mut(memo_id) {
+            m.remote.embedding_i8 = Some(embedding_i8_b64.to_string());
+            m.remote.embedding_content_hash = Some(expected_hash.to_string());
+            m.remote.server_updated_at = server_ts;
+            m.embedding_pending = false;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn try_consume_embedding_quota(
+        &self,
+        today_nz: &str,
+        count: u64,
+        daily_limit: u64,
+    ) -> ServerResult<bool> {
+        if count == 0 {
+            return Ok(true);
+        }
+        if daily_limit == 0 {
+            return Ok(false);
+        }
+        let mut guard = self.state.write().await;
+        let current = if guard.system_state.daily_embedding_date.as_deref() == Some(today_nz) {
+            guard.system_state.daily_embedding_count
+        } else {
+            0
+        };
+        if current.saturating_add(count) > daily_limit {
+            return Ok(false);
+        }
+        guard.system_state.daily_embedding_date = Some(today_nz.to_string());
+        guard.system_state.daily_embedding_count = current + count;
+        Ok(true)
     }
 }
 

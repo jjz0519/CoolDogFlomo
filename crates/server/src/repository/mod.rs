@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono_tz::Tz;
 use core_rs::time::{
     compare_utc_iso, deterministic_ulid, format_local_datetime, next_ulid, normalize_utc_iso,
-    now_utc_iso, parse_utc_iso, utc_to_local_year_month_str, validate_safe_id,
+    now_utc_iso, parse_utc_iso, utc_to_local_date, utc_to_local_year_month_str, validate_safe_id,
 };
 use core_rs::{
     content_hash, parse_content, FlagUpdatedAt, MemoSource, PushItemResult, PushItemStatus,
@@ -72,12 +72,21 @@ pub struct PullPage<T> {
 }
 
 #[derive(Debug, Clone)]
+pub struct InlineEmbeddingCandidate {
+    pub memo_id: String,
+    pub content_hash: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct MemoPushOutcome {
     pub result: PushItemResult,
     pub conflict_copy: Option<RemoteMemo>,
     /// The server's current record when the mutation left the memo untouched
     /// (tombstone protection), so the client can converge even if its pull skipped it.
     pub server_memo: Option<RemoteMemo>,
+    /// Active non-empty memos created/updated by this mutation that now need an embedding.
+    pub embedding_candidates: Vec<InlineEmbeddingCandidate>,
 }
 
 /// Result of a tag/setting push; `server_record` is set when the server kept its newer value.
@@ -220,6 +229,28 @@ pub trait CloudRepository: Send + Sync {
     }
 
     async fn cleanup_expired_idempotency_keys(&self, cutoff_iso: &str) -> ServerResult<u32>;
+
+    /// List active memos waiting for embedding generation (`is_active == true && embedding_pending == true`).
+    async fn list_embedding_pending_memos(&self, limit: u32) -> ServerResult<Vec<CloudMemo>>;
+
+    /// Atomically persist a 256-byte quantized embedding (`embedding_i8`, Base64) ONLY IF the memo
+    /// is still active and its `content_hash` still equals `expected_hash`. Updates `server_updated_at`
+    /// so clients automatically pull the new embedding on their next incremental sync.
+    async fn save_memo_embedding_if_hash_matches(
+        &self,
+        memo_id: &str,
+        expected_hash: &str,
+        embedding_i8_b64: &str,
+    ) -> ServerResult<bool>;
+
+    /// Atomically check and consume `count` units from the daily Vertex AI embedding quota
+    /// bucketed by `today_nz` (`YYYY-MM-DD` in `Pacific/Auckland`). Resets automatically on a new day.
+    async fn try_consume_embedding_quota(
+        &self,
+        today_nz: &str,
+        count: u64,
+        daily_limit: u64,
+    ) -> ServerResult<bool>;
 }
 
 // =============================================================================
@@ -334,12 +365,15 @@ pub fn compute_memo_transition(
                 review_excluded: false,
                 flag_updated_at: flags,
                 last_reviewed_at: existing.and_then(|s| s.remote.last_reviewed_at.clone()),
+                prev_reviewed_at: existing.and_then(|s| s.remote.prev_reviewed_at.clone()),
                 created_at,
                 updated_at: purged_at.clone(),
                 server_updated_at: now_iso.to_string(),
                 deleted_at,
                 purged_at: Some(purged_at),
                 source,
+                embedding_i8: None,
+                embedding_content_hash: None,
             },
             is_active: false,
             embedding_pending: false,
@@ -412,6 +446,10 @@ pub fn compute_memo_transition(
             Some(ts) => Some(normalize_utc_iso(ts)?),
             None => None,
         };
+        let prev_reviewed_at = match payload.get("prev_reviewed_at").and_then(|v| v.as_str()) {
+            Some(ts) => Some(normalize_utc_iso(ts)?),
+            None => None,
+        };
         let source = payload
             .get("source")
             .and_then(|v| v.as_str())
@@ -452,12 +490,15 @@ pub fn compute_memo_transition(
                 review_excluded,
                 flag_updated_at: flags,
                 last_reviewed_at,
+                prev_reviewed_at,
                 created_at,
                 updated_at,
                 server_updated_at: now_iso.to_string(),
                 deleted_at,
                 purged_at: None,
                 source,
+                embedding_i8: None,
+                embedding_content_hash: None,
             },
             is_active,
             embedding_pending,
@@ -495,6 +536,8 @@ pub fn compute_memo_transition(
             next.remote.content_hash = new_hash;
             next.remote.tags = parsed.tags;
             next.remote.referenced_ids = parsed.referenced_ids;
+            next.remote.embedding_i8 = None;
+            next.remote.embedding_content_hash = None;
             next.embedding_pending = !new_content.trim().is_empty();
             mark_dirty = true;
         } else {
@@ -608,16 +651,49 @@ pub fn compute_memo_transition(
         }
     }
 
-    // 4d. `last_reviewed_at`: take maximum timestamp (chronological comparison)
-    if let Some(raw_rev_ts) = payload.get("last_reviewed_at").and_then(|v| v.as_str()) {
-        let rev_ts = normalize_utc_iso(raw_rev_ts)?;
-        let should_update = match next.remote.last_reviewed_at.as_deref() {
-            None => true,
-            Some(existing_rev) => compare_utc_iso(&rev_ts, existing_rev).is_gt(),
+    // 4d. `last_reviewed_at` & `prev_reviewed_at`:
+    // `last_reviewed_at` takes the maximum timestamp; `prev_reviewed_at` takes the maximum timestamp
+    // whose local calendar day in `tz` (Pacific/Auckland) is strictly earlier than `last_reviewed_at`'s day.
+    let inc_last_rev = match payload.get("last_reviewed_at").and_then(|v| v.as_str()) {
+        Some(raw) => Some(normalize_utc_iso(raw)?),
+        None => None,
+    };
+    let inc_prev_rev = match payload.get("prev_reviewed_at").and_then(|v| v.as_str()) {
+        Some(raw) => Some(normalize_utc_iso(raw)?),
+        None => None,
+    };
+    if inc_last_rev.is_some() || inc_prev_rev.is_some() {
+        let old_last = next.remote.last_reviewed_at.clone();
+        let old_prev = next.remote.prev_reviewed_at.clone();
+
+        let new_last = [old_last.as_ref(), inc_last_rev.as_ref()]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| compare_utc_iso(a, b))
+            .cloned();
+
+        let new_prev = if let Some(ref latest) = new_last {
+            if let Ok(latest_day) = utc_to_local_date(latest, tz) {
+                [
+                    old_last.as_ref(),
+                    old_prev.as_ref(),
+                    inc_last_rev.as_ref(),
+                    inc_prev_rev.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|ts| utc_to_local_date(ts, tz).is_ok_and(|d| d < latest_day))
+                .max_by(|a, b| compare_utc_iso(a, b))
+                .cloned()
+            } else {
+                old_prev.or(inc_prev_rev)
+            }
+        } else {
+            None
         };
-        if should_update {
-            next.remote.last_reviewed_at = Some(rev_ts);
-        }
+
+        next.remote.last_reviewed_at = new_last;
+        next.remote.prev_reviewed_at = new_prev;
     }
 
     if let Some(raw_updated_at) = payload.get("updated_at").and_then(|v| v.as_str()) {
@@ -691,12 +767,15 @@ pub fn build_conflict_copy(
             review_excluded: false,
             flag_updated_at: FlagUpdatedAt::default(),
             last_reviewed_at: None,
+            prev_reviewed_at: None,
             created_at: edited_iso.clone(),
             updated_at: edited_iso,
             server_updated_at: now_iso.to_string(),
             deleted_at: None,
             purged_at: None,
             source: MemoSource::Manual,
+            embedding_i8: None,
+            embedding_content_hash: None,
         },
         is_active: true,
         embedding_pending: true,
@@ -744,12 +823,15 @@ pub fn build_webhook_memo(req: &WebhookMemoRequest) -> ServerResult<CloudMemo> {
             review_excluded: false,
             flag_updated_at: flags,
             last_reviewed_at: None,
+            prev_reviewed_at: None,
             created_at,
             updated_at: now.clone(),
             server_updated_at: now,
             deleted_at: None,
             purged_at: None,
             source: req.source.unwrap_or(MemoSource::Api),
+            embedding_i8: None,
+            embedding_content_hash: None,
         },
         is_active: true,
         embedding_pending: true,

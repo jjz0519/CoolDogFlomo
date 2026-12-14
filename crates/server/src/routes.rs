@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
@@ -6,31 +8,42 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use core_rs::embedding::{encode_embedding_b64, EMBEDDING_DIM};
 use core_rs::time::{
-    now_utc_iso, utc_to_local_year_month, validate_safe_id, validate_safe_setting_key,
-    BUCKET_TIMEZONE,
+    now_utc_iso, today_in_tz, utc_to_local_year_month, validate_safe_id,
+    validate_safe_setting_key, BUCKET_TIMEZONE,
 };
 use core_rs::{
     extension_for_mime, is_allowed_image_mime, sanitize_image_mime, sha256_hex,
-    AttachmentUploadMetadata, RemoteAttachment, SyncCursors, SyncPullRequest, SyncPullResponse,
-    SyncPushRequest, SyncPushResponse, WebhookMemoRequest, SYNC_PULL_PAGE_LIMIT,
+    AttachmentUploadMetadata, EmbedQueryRequest, EmbedQueryResponse, InlineEmbeddingAck,
+    RemoteAttachment, SyncCursors, SyncPullRequest, SyncPullResponse, SyncPushRequest,
+    SyncPushResponse, WebhookMemoRequest, SYNC_PULL_PAGE_LIMIT,
 };
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::{MasterAuth, OidcVerifier, WebhookAuth};
 use crate::config::ServerConfig;
 use crate::drive::DriveStorage;
+use crate::embedding::{EmbeddingClient, EmbeddingTaskType};
 use crate::error::{ServerError, ServerResult};
-use crate::repository::{CloudAttachment, CloudRepository};
+use crate::repository::{CloudAttachment, CloudRepository, InlineEmbeddingCandidate};
 use crate::service::flush::run_flush;
+
+const INLINE_PUSH_EMBED_MAX_ITEMS: usize = 5;
+const INLINE_PUSH_EMBED_CONCURRENCY: usize = 3;
+const INLINE_PUSH_EMBED_BUDGET: Duration = Duration::from_secs(4);
+const INLINE_WEBHOOK_EMBED_BUDGET: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub repo: Arc<dyn CloudRepository>,
     pub drive: Arc<dyn DriveStorage>,
+    pub embedding: Arc<dyn EmbeddingClient>,
     pub oidc: OidcVerifier,
 }
 
@@ -40,6 +53,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/health", get(healthz))
         .route("/api/v1/sync/push", post(sync_push))
         .route("/api/v1/sync/pull", post(sync_pull))
+        .route("/api/v1/embed/query", post(embed_query))
         .route(
             "/api/v1/sync/attachments/upload",
             post(upload_attachment).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
@@ -107,6 +121,11 @@ async fn sync_push(
         ..Default::default()
     };
 
+    // Deduplicate inline embedding candidates by memo_id (keeping the latest mutation's content)
+    // and preserve insertion order for the first 5 candidates.
+    let mut cand_order: Vec<String> = Vec::new();
+    let mut cand_map: HashMap<String, InlineEmbeddingCandidate> = HashMap::new();
+
     for mutation in &req.mutations {
         match mutation.entity_type.as_str() {
             "memos" => {
@@ -117,6 +136,12 @@ async fn sync_push(
                 resp.results.push(outcome.result);
                 resp.conflict_copies.extend(outcome.conflict_copy);
                 resp.server_memos.extend(outcome.server_memo);
+                for cand in outcome.embedding_candidates {
+                    if !cand_map.contains_key(&cand.memo_id) {
+                        cand_order.push(cand.memo_id.clone());
+                    }
+                    cand_map.insert(cand.memo_id.clone(), cand);
+                }
             }
             "tags" => {
                 let outcome = state.repo.upsert_tag(mutation).await?;
@@ -132,7 +157,138 @@ async fn sync_push(
         }
     }
 
+    // Best-effort inline embedding generation for up to 5 active memos (budget 4s, concurrency 3).
+    // Any timeout, quota cap, or upstream error leaves `embedding_pending = true` for `/internal/flush`.
+    if state.embedding.is_enabled() && !cand_order.is_empty() {
+        let candidates: Vec<InlineEmbeddingCandidate> = cand_order
+            .into_iter()
+            .filter_map(|id| cand_map.remove(&id))
+            .take(INLINE_PUSH_EMBED_MAX_ITEMS)
+            .collect();
+        resp.inline_embeddings = generate_inline_embeddings(&state, candidates).await;
+    }
+
     Ok(Json(resp))
+}
+
+async fn generate_inline_embeddings(
+    state: &AppState,
+    candidates: Vec<InlineEmbeddingCandidate>,
+) -> Vec<InlineEmbeddingAck> {
+    let today_nz = today_in_tz(BUCKET_TIMEZONE).format("%Y-%m-%d").to_string();
+    let daily_limit = state.config.daily_embedding_limit;
+    let sem = Arc::new(Semaphore::new(INLINE_PUSH_EMBED_CONCURRENCY));
+    let mut set: JoinSet<Option<InlineEmbeddingAck>> = JoinSet::new();
+
+    for cand in candidates {
+        let repo = Arc::clone(&state.repo);
+        let embedding = Arc::clone(&state.embedding);
+        let sem = Arc::clone(&sem);
+        let today = today_nz.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire().await.ok()?;
+            match repo
+                .try_consume_embedding_quota(&today, 1, daily_limit)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::info!("inline push embedding skipped: daily quota reached");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "inline push quota check failed");
+                    return None;
+                }
+            }
+
+            let vec_bytes = match embedding
+                .embed_one(&cand.content, EmbeddingTaskType::RetrievalDocument)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(memo_id = %cand.memo_id, error = %e, "inline push embedding failed");
+                    return None;
+                }
+            };
+            let b64 = encode_embedding_b64(&vec_bytes);
+            match repo
+                .save_memo_embedding_if_hash_matches(&cand.memo_id, &cand.content_hash, &b64)
+                .await
+            {
+                Ok(true) => Some(InlineEmbeddingAck {
+                    memo_id: cand.memo_id,
+                    content_hash: cand.content_hash,
+                    embedding_i8: b64,
+                }),
+                Ok(false) => None,
+                Err(e) => {
+                    tracing::warn!(memo_id = %cand.memo_id, error = %e, "inline push save embedding failed");
+                    None
+                }
+            }
+        });
+    }
+
+    let mut out = Vec::new();
+    let collect = async {
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(ack)) = res {
+                out.push(ack);
+            }
+        }
+    };
+    if tokio::time::timeout(INLINE_PUSH_EMBED_BUDGET, collect)
+        .await
+        .is_err()
+    {
+        tracing::info!(
+            completed = out.len(),
+            "inline push embedding hit 4s time budget; remaining memos deferred to flush"
+        );
+        set.abort_all();
+    }
+    out
+}
+
+async fn embed_query(
+    _auth: MasterAuth,
+    State(state): State<AppState>,
+    Json(req): Json<EmbedQueryRequest>,
+) -> ServerResult<Json<EmbedQueryResponse>> {
+    let trimmed = req.query.trim();
+    let char_len = trimmed.chars().count();
+    if char_len == 0 || char_len > 500 {
+        return Err(ServerError::BadRequest(
+            "query length must be between 1 and 500 characters".into(),
+        ));
+    }
+    if !state.embedding.is_enabled() {
+        return Err(ServerError::ServiceUnavailable(
+            "embedding backend is disabled".into(),
+        ));
+    }
+
+    let today_nz = today_in_tz(BUCKET_TIMEZONE).format("%Y-%m-%d").to_string();
+    let allowed = state
+        .repo
+        .try_consume_embedding_quota(&today_nz, 1, state.config.daily_embedding_limit)
+        .await?;
+    if !allowed {
+        return Err(ServerError::TooManyRequests(
+            "daily embedding quota limit reached".into(),
+        ));
+    }
+
+    let vec_bytes = state
+        .embedding
+        .embed_one(trimmed, EmbeddingTaskType::RetrievalQuery)
+        .await?;
+    Ok(Json(EmbedQueryResponse {
+        dim: EMBEDDING_DIM,
+        embedding_i8: encode_embedding_b64(&vec_bytes),
+    }))
 }
 
 async fn sync_pull(
@@ -440,7 +596,46 @@ async fn webhook_create_memo(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let resp = state.repo.create_webhook_memo(idem_key, &req).await?;
+    let mut resp = state.repo.create_webhook_memo(idem_key, &req).await?;
+    if !resp.idempotent_replay
+        && state.embedding.is_enabled()
+        && !resp.memo.content.trim().is_empty()
+    {
+        let today_nz = today_in_tz(BUCKET_TIMEZONE).format("%Y-%m-%d").to_string();
+        let memo_id = resp.memo.id.clone();
+        let hash = resp.memo.content_hash.clone();
+        let content = resp.memo.content.clone();
+        let inline_fut = async {
+            if state
+                .repo
+                .try_consume_embedding_quota(&today_nz, 1, state.config.daily_embedding_limit)
+                .await
+                .unwrap_or(false)
+            {
+                if let Ok(vec_bytes) = state
+                    .embedding
+                    .embed_one(&content, EmbeddingTaskType::RetrievalDocument)
+                    .await
+                {
+                    let b64 = encode_embedding_b64(&vec_bytes);
+                    if state
+                        .repo
+                        .save_memo_embedding_if_hash_matches(&memo_id, &hash, &b64)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        return Some(b64);
+                    }
+                }
+            }
+            None
+        };
+        if let Ok(Some(b64)) = tokio::time::timeout(INLINE_WEBHOOK_EMBED_BUDGET, inline_fut).await {
+            resp.memo.embedding_i8 = Some(b64);
+            resp.memo.embedding_content_hash = Some(hash);
+        }
+    }
+
     let status = if resp.idempotent_replay {
         StatusCode::OK
     } else {
@@ -476,6 +671,7 @@ async fn internal_flush(
     let summary = run_flush(
         state.repo.as_ref(),
         state.drive.as_ref(),
+        state.embedding.as_ref(),
         &state.config,
         force_backup,
     )

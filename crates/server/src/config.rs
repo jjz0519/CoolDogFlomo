@@ -51,6 +51,13 @@ pub enum StorageBackend {
     Memory,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingBackend {
+    Vertex,
+    Mock,
+    Disabled,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub port: u16,
@@ -61,6 +68,10 @@ pub struct ServerConfig {
     pub backup_retention_count: usize,
     pub trash_retention_days: i64,
     pub allow_unauthenticated_flush: bool,
+    pub vertex_ai_location: String,
+    pub vertex_ai_embedding_model: String,
+    pub daily_embedding_limit: u64,
+    pub embedding_backend: EmbeddingBackend,
     pub secrets: SecretBundle,
 }
 
@@ -164,6 +175,40 @@ impl ServerConfig {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        let vertex_ai_location = std::env::var("VERTEX_AI_LOCATION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "us-central1".to_string());
+
+        let vertex_ai_embedding_model = std::env::var("VERTEX_AI_EMBEDDING_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gemini-embedding-001".to_string());
+
+        let daily_embedding_limit = std::env::var("DAILY_EMBEDDING_LIMIT")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(2000);
+
+        let embedding_backend = match std::env::var("EMBEDDING_BACKEND")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("vertex") => EmbeddingBackend::Vertex,
+            Some("mock") => EmbeddingBackend::Mock,
+            Some("disabled") | Some("none") | Some("off") => EmbeddingBackend::Disabled,
+            None | Some("") => match storage_backend {
+                StorageBackend::Firestore => EmbeddingBackend::Vertex,
+                StorageBackend::Memory => EmbeddingBackend::Mock,
+            },
+            Some(other) => {
+                return Err(ServerError::Internal(format!(
+                    "unsupported EMBEDDING_BACKEND '{other}'; expected 'vertex', 'mock', or 'disabled'"
+                )));
+            }
+        };
+
         Ok(Self {
             port,
             storage_backend,
@@ -173,6 +218,10 @@ impl ServerConfig {
             backup_retention_count,
             trash_retention_days,
             allow_unauthenticated_flush,
+            vertex_ai_location,
+            vertex_ai_embedding_model,
+            daily_embedding_limit,
+            embedding_backend,
             secrets,
         })
     }

@@ -46,6 +46,19 @@ pub fn fs_opt_timestamp(iso: Option<&str>) -> Value {
     }
 }
 
+/// Encode a Base64-encoded byte sequence as a Firestore `bytesValue`.
+pub fn fs_bytes(b64: &str) -> Value {
+    json!({ "bytesValue": b64 })
+}
+
+/// Encode an optional Base64-encoded byte sequence as either `bytesValue` or `nullValue`.
+pub fn fs_opt_bytes(b64: Option<&str>) -> Value {
+    match b64 {
+        Some(s) if !s.is_empty() => fs_bytes(s),
+        _ => json!({ "nullValue": Value::Null }),
+    }
+}
+
 /// Encode a Firestore `fields` map from a serde_json Object, promoting specified field names
 /// to Firestore `timestampValue` (for proper range queries and `serverTimestamp` ordering).
 pub fn object_to_fs_fields(obj: &Map<String, Value>, timestamp_fields: &[&str]) -> Map<String, Value> {
@@ -80,6 +93,9 @@ pub fn fs_value_to_json(fs_val: &Value) -> Value {
     }
     if let Some(s) = obj.get("stringValue").and_then(|v| v.as_str()) {
         return Value::String(s.to_string());
+    }
+    if let Some(b64) = obj.get("bytesValue").and_then(|v| v.as_str()) {
+        return Value::String(b64.to_string());
     }
     if let Some(ts) = obj.get("timestampValue").and_then(|v| v.as_str()) {
         return Value::String(normalize_fs_timestamp(ts));
@@ -209,5 +225,9 @@ mod tests {
             normalize_fs_timestamp("2026-12-12T10:00:00.123456789Z"),
             "2026-12-12T10:00:00.123456789Z"
         );
+        let b_val = fs_bytes("AQIDBA==");
+        assert_eq!(b_val, json!({ "bytesValue": "AQIDBA==" }));
+        assert_eq!(fs_value_to_json(&b_val), json!("AQIDBA=="));
+        assert_eq!(fs_opt_bytes(None), json!({ "nullValue": null }));
     }
 }

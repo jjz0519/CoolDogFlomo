@@ -53,11 +53,13 @@ pub async fn export_backup_jsonl_gz(repo: &dyn CloudRepository) -> ServerResult<
         },
     )?;
 
-    // Stream memos in pages of 500 (Firestore pull already projects out `embedding`)
+    // Stream memos in pages of 500 (strictly strip embeddings from backup archive)
     let mut cursor = SyncCursor::default();
     loop {
         let page = repo.pull_memos(&cursor, 500).await?;
-        for memo in page.items {
+        for mut memo in page.items {
+            memo.embedding_i8 = None;
+            memo.embedding_content_hash = None;
             write_line(&mut encoder, &BackupLine::Memo(memo))?;
         }
         if !page.has_more {

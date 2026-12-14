@@ -21,6 +21,12 @@ pub enum ServerError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
+
     #[error("upstream error: {0}")]
     Upstream(String),
 
@@ -62,6 +68,22 @@ impl IntoResponse for ServerError {
             ServerError::Conflict(_) => {
                 tracing::warn!(error = %self, "conflict (409)");
                 (StatusCode::CONFLICT, "conflict", self.to_string())
+            }
+            ServerError::TooManyRequests(_) => {
+                tracing::warn!(error = %self, "rate/quota limit reached (429)");
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_requests",
+                    self.to_string(),
+                )
+            }
+            ServerError::ServiceUnavailable(_) => {
+                tracing::warn!(error = %self, "service unavailable (503)");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    self.to_string(),
+                )
             }
             ServerError::Upstream(_) => {
                 tracing::error!(error = %self, "upstream service error (502)");
