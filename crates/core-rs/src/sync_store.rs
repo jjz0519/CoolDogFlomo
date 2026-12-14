@@ -6,6 +6,7 @@ use chrono::Duration;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
+use crate::embedding::{decode_embedding_b64, EMBEDDING_DIM};
 use crate::error::{CoreError, CoreResult};
 use crate::media::{extension_for_mime, sanitize_image_mime};
 use crate::models::{Attachment, Memo, MemoSource};
@@ -181,6 +182,26 @@ impl CoolDogStore {
             }
         }
 
+        // Persist inline embeddings returned immediately by /api/v1/sync/push.
+        let now = now_utc_iso();
+        for emb in &resp.inline_embeddings {
+            if has_pending_outbox_tx(&tx, "memos", &emb.memo_id)? {
+                continue;
+            }
+            let local_hash: Option<String> = tx
+                .query_row(
+                    "SELECT content_hash FROM memos WHERE id = ?1 AND purged_at IS NULL",
+                    [&emb.memo_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if local_hash.as_deref() == Some(emb.content_hash.as_str()) {
+                if let Ok(vec_bytes) = decode_embedding_b64(&emb.embedding_i8) {
+                    upsert_memo_embedding_tx(&tx, &emb.memo_id, &emb.content_hash, &vec_bytes, &now)?;
+                }
+            }
+        }
+
         tx.commit()?;
         for p in files_to_delete {
             let _ = fs::remove_file(p);
@@ -233,6 +254,7 @@ impl CoolDogStore {
                         "flag_updated_at": memo.flag_updated_at,
                         "deleted_at": memo.deleted_at,
                         "last_reviewed_at": memo.last_reviewed_at,
+                        "prev_reviewed_at": memo.prev_reviewed_at,
                         "source": memo.source,
                         "created_at": memo.created_at,
                         "updated_at": memo.updated_at,
@@ -281,6 +303,10 @@ impl CoolDogStore {
         tx.execute("UPDATE memos SET server_updated_at = NULL", [])?;
         tx.execute("UPDATE tags SET server_updated_at = NULL", [])?;
         tx.execute("UPDATE settings SET server_updated_at = NULL", [])?;
+        tx.execute(
+            "DELETE FROM memo_embeddings WHERE memo_id NOT IN (SELECT id FROM memos WHERE purged_at IS NULL)",
+            [],
+        )?;
 
         tx.commit()?;
         Ok(enqueued)
@@ -694,9 +720,9 @@ fn upsert_remote_memo_tx(
             "INSERT INTO memos (
                 id, content, content_hash, annotation_of,
                 is_pinned, is_starred, review_excluded, flag_updated_at,
-                last_reviewed_at, created_at, updated_at, server_updated_at,
+                last_reviewed_at, prev_reviewed_at, created_at, updated_at, server_updated_at,
                 deleted_at, purged_at, source
-             ) VALUES (?1, '', '', NULL, 0, 0, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ) VALUES (?1, '', '', NULL, 0, 0, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 content = '',
                 content_hash = '',
@@ -706,6 +732,7 @@ fn upsert_remote_memo_tx(
                 review_excluded = 0,
                 flag_updated_at = excluded.flag_updated_at,
                 last_reviewed_at = excluded.last_reviewed_at,
+                prev_reviewed_at = excluded.prev_reviewed_at,
                 updated_at = excluded.updated_at,
                 server_updated_at = excluded.server_updated_at,
                 deleted_at = COALESCE(excluded.deleted_at, excluded.purged_at),
@@ -714,6 +741,7 @@ fn upsert_remote_memo_tx(
                 memo.id,
                 flags_json,
                 memo.last_reviewed_at,
+                memo.prev_reviewed_at,
                 memo.created_at,
                 memo.updated_at,
                 memo.server_updated_at,
@@ -725,6 +753,7 @@ fn upsert_remote_memo_tx(
         tx.execute("DELETE FROM memo_tags WHERE memo_id = ?1", [&memo.id])?;
         tx.execute("DELETE FROM memo_references WHERE memo_id = ?1", [&memo.id])?;
         tx.execute("DELETE FROM memo_attachments WHERE memo_id = ?1", [&memo.id])?;
+        tx.execute("DELETE FROM memo_embeddings WHERE memo_id = ?1", [&memo.id])?;
         tx.execute(
             "UPDATE attachments SET deleted_at = COALESCE(deleted_at, ?1), local_path = NULL, local_thumb_path = NULL WHERE memo_id = ?2",
             params![memo.purged_at, memo.id],
@@ -749,9 +778,9 @@ fn upsert_remote_memo_tx(
         "INSERT INTO memos (
             id, content, content_hash, annotation_of,
             is_pinned, is_starred, review_excluded, flag_updated_at,
-            last_reviewed_at, created_at, updated_at, server_updated_at,
+            last_reviewed_at, prev_reviewed_at, created_at, updated_at, server_updated_at,
             deleted_at, purged_at, source
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15)
          ON CONFLICT(id) DO UPDATE SET
             content = excluded.content,
             content_hash = excluded.content_hash,
@@ -761,6 +790,7 @@ fn upsert_remote_memo_tx(
             review_excluded = excluded.review_excluded,
             flag_updated_at = excluded.flag_updated_at,
             last_reviewed_at = excluded.last_reviewed_at,
+            prev_reviewed_at = excluded.prev_reviewed_at,
             created_at = excluded.created_at,
             updated_at = excluded.updated_at,
             server_updated_at = excluded.server_updated_at,
@@ -778,6 +808,7 @@ fn upsert_remote_memo_tx(
             bool_to_i32(memo.review_excluded),
             flags_json,
             memo.last_reviewed_at,
+            memo.prev_reviewed_at,
             memo.created_at,
             memo.updated_at,
             memo.server_updated_at,
@@ -824,6 +855,56 @@ fn upsert_remote_memo_tx(
         delete_fts_tx(tx, &memo.id)?;
     }
 
+    // Sync local 256-byte embedding vector if provided and matching content_hash; otherwise clear stale vector.
+    match (&memo.embedding_i8, &memo.embedding_content_hash) {
+        (Some(b64), Some(emb_hash)) if emb_hash == &memo.content_hash => {
+            if let Ok(vec_bytes) = decode_embedding_b64(b64) {
+                upsert_memo_embedding_tx(tx, &memo.id, emb_hash, &vec_bytes, &memo.server_updated_at)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM memo_embeddings WHERE memo_id = ?1 AND content_hash != ?2",
+                    params![memo.id, memo.content_hash],
+                )?;
+            }
+        }
+        _ => {
+            if memo.content.trim().is_empty() {
+                tx.execute("DELETE FROM memo_embeddings WHERE memo_id = ?1", [&memo.id])?;
+            } else {
+                tx.execute(
+                    "DELETE FROM memo_embeddings WHERE memo_id = ?1 AND content_hash != ?2",
+                    params![memo.id, memo.content_hash],
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn upsert_memo_embedding_tx(
+    tx: &rusqlite::Transaction<'_>,
+    memo_id: &str,
+    content_hash: &str,
+    vec_bytes: &[u8],
+    updated_at: &str,
+) -> CoreResult<()> {
+    if vec_bytes.len() != EMBEDDING_DIM {
+        return Err(CoreError::InvalidArgument(format!(
+            "embedding vector length mismatch: expected {EMBEDDING_DIM}, got {}",
+            vec_bytes.len()
+        )));
+    }
+    tx.execute(
+        "INSERT INTO memo_embeddings (memo_id, content_hash, dim, vec, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(memo_id) DO UPDATE SET
+            content_hash = excluded.content_hash,
+            dim = excluded.dim,
+            vec = excluded.vec,
+            updated_at = excluded.updated_at",
+        params![memo_id, content_hash, EMBEDDING_DIM as i64, vec_bytes, updated_at],
+    )?;
     Ok(())
 }
 

@@ -9,6 +9,7 @@ default = []
 sync-http = ["dep:reqwest"]
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 hex.workspace = true

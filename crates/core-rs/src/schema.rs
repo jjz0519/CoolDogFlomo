@@ -2,7 +2,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{CoreError, CoreResult};
 
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 pub fn init_schema(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
@@ -47,6 +47,7 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
             review_excluded INTEGER NOT NULL DEFAULT 0,
             flag_updated_at TEXT NOT NULL DEFAULT '{}',
             last_reviewed_at TEXT,
+            prev_reviewed_at TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             server_updated_at TEXT,
@@ -59,6 +60,17 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
         CREATE INDEX IF NOT EXISTS idx_memos_updated_at ON memos(updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_memos_annotation_of ON memos(annotation_of);
         CREATE INDEX IF NOT EXISTS idx_memos_deleted_purged ON memos(deleted_at, purged_at);
+        CREATE INDEX IF NOT EXISTS idx_memos_active_feed
+            ON memos(is_pinned DESC, created_at DESC, id DESC)
+            WHERE deleted_at IS NULL AND purged_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS memo_embeddings (
+            memo_id TEXT PRIMARY KEY REFERENCES memos(id) ON DELETE CASCADE,
+            content_hash TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            vec BLOB NOT NULL,
+            updated_at TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS memo_tags (
             memo_id TEXT NOT NULL,
@@ -163,18 +175,20 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
 }
 
 fn migrate_schema_tx(tx: &rusqlite::Transaction<'_>, existing_version: i32) -> CoreResult<()> {
-    let has_source_col = {
+    let (has_source_col, has_prev_reviewed_col) = {
         let mut stmt = tx.prepare("PRAGMA table_info(memos)")?;
         let mut rows = stmt.query([])?;
-        let mut found = false;
+        let mut found_source = false;
+        let mut found_prev_reviewed = false;
         while let Some(row) = rows.next()? {
             let name: String = row.get(1)?;
             if name == "source" {
-                found = true;
-                break;
+                found_source = true;
+            } else if name == "prev_reviewed_at" {
+                found_prev_reviewed = true;
             }
         }
-        found
+        (found_source, found_prev_reviewed)
     };
 
     if !has_source_col {
@@ -184,8 +198,18 @@ fn migrate_schema_tx(tx: &rusqlite::Transaction<'_>, existing_version: i32) -> C
         )?;
     }
 
+    if !has_prev_reviewed_col {
+        tx.execute("ALTER TABLE memos ADD COLUMN prev_reviewed_at TEXT", [])?;
+    }
+
     tx.execute(
         "CREATE INDEX IF NOT EXISTS idx_memos_source ON memos(source)",
+        [],
+    )?;
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memos_active_feed
+         ON memos(is_pinned DESC, created_at DESC, id DESC)
+         WHERE deleted_at IS NULL AND purged_at IS NULL",
         [],
     )?;
 

@@ -76,6 +76,13 @@ pub struct PushItemResult {
     pub conflict_copy_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineEmbeddingAck {
+    pub memo_id: String,
+    pub content_hash: String,
+    pub embedding_i8: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncPushResponse {
     pub results: Vec<PushItemResult>,
@@ -90,6 +97,20 @@ pub struct SyncPushResponse {
     pub server_tags: Vec<RemoteTag>,
     #[serde(default)]
     pub server_settings: Vec<RemoteSetting>,
+    /// Quantized 256-byte embeddings generated inline during push so clients persist them immediately.
+    #[serde(default)]
+    pub inline_embeddings: Vec<InlineEmbeddingAck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbedQueryRequest {
+    pub query: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbedQueryResponse {
+    pub dim: usize,
+    pub embedding_i8: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -124,6 +145,8 @@ pub struct RemoteMemo {
     pub flag_updated_at: FlagUpdatedAt,
     #[serde(default)]
     pub last_reviewed_at: Option<String>,
+    #[serde(default)]
+    pub prev_reviewed_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub server_updated_at: String,
@@ -133,6 +156,10 @@ pub struct RemoteMemo {
     pub purged_at: Option<String>,
     #[serde(default)]
     pub source: MemoSource,
+    #[serde(default)]
+    pub embedding_i8: Option<String>,
+    #[serde(default)]
+    pub embedding_content_hash: Option<String>,
 }
 
 /// Wire representation of an Attachment metadata record (excludes local paths and server-only `drive_deleted_at`).
@@ -232,6 +259,10 @@ pub struct FlushSummary {
     pub backup_created: Option<String>,
     pub pruned_backups: u32,
     pub cleaned_idempotency_keys: u32,
+    #[serde(default)]
+    pub embeddings_generated: u32,
+    #[serde(default)]
+    pub embedding_quota_reached: bool,
     #[serde(default)]
     pub errors: Vec<String>,
 }

@@ -8,13 +8,14 @@ use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
 
+use crate::embedding::{decode_embedding_b64, EMBEDDING_DIM};
 use crate::error::{CoreError, CoreResult};
 use crate::media::{extension_for_mime, sanitize_image_mime};
 use crate::store::CoolDogStore;
 use crate::sync::{
-    AttachmentUploadMetadata, RemoteAttachment, SyncCursor, SyncCursors, SyncPullRequest,
-    SyncPullResponse, SyncPushResponse, SyncReport, SYNC_CURSOR_REWIND_SECS, SYNC_PULL_PAGE_LIMIT,
-    SYNC_PUSH_BATCH_SIZE,
+    AttachmentUploadMetadata, EmbedQueryRequest, EmbedQueryResponse, RemoteAttachment, SyncCursor,
+    SyncCursors, SyncPullRequest, SyncPullResponse, SyncPushResponse, SyncReport,
+    SYNC_CURSOR_REWIND_SECS, SYNC_PULL_PAGE_LIMIT, SYNC_PUSH_BATCH_SIZE,
 };
 use crate::time::validate_safe_id;
 
@@ -536,6 +537,46 @@ impl SyncClient {
             let _ = guard.cache_downloaded_attachment(attachment_id, thumb, &bytes);
         }
         Ok((mime, bytes))
+    }
+
+    /// Fetch a 256-byte quantized `i8` query vector from `POST /api/v1/embed/query`
+    /// with a short 3.5-second timeout so search gracefully falls back to FTS5 on latency spikes.
+    pub async fn embed_query(&self, query: &str) -> CoreResult<Vec<u8>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidArgument("search query cannot be empty".into()));
+        }
+        let capped: String = trimmed.chars().take(500).collect();
+        let url = format!("{}/api/v1/embed/query", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.master_token)
+            .timeout(Duration::from_millis(3500))
+            .json(&EmbedQueryRequest { query: capped })
+            .send()
+            .await
+            .map_err(|e| CoreError::Sync(format!("请求查询向量失败: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = read_bounded_error_body(resp).await;
+            return Err(CoreError::Sync(format!(
+                "获取查询向量失败 (HTTP {status}): {body}"
+            )));
+        }
+
+        let body: EmbedQueryResponse = resp
+            .json()
+            .await
+            .map_err(|e| CoreError::Sync(format!("解析查询向量响应失败: {e}")))?;
+        if body.dim != EMBEDDING_DIM {
+            return Err(CoreError::Sync(format!(
+                "查询向量维度不匹配: expected {EMBEDDING_DIM}, got {}",
+                body.dim
+            )));
+        }
+        decode_embedding_b64(&body.embedding_i8)
     }
 }
 

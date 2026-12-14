@@ -1,3 +1,4 @@
+pub mod embedding;
 pub mod error;
 pub mod media;
 pub mod mirror;
@@ -11,6 +12,10 @@ pub mod sync_client;
 pub mod sync_store;
 pub mod time;
 
+pub use embedding::{
+    cosine_similarity_f32_i8, cosine_similarity_i8, decode_embedding_b64, encode_embedding_b64,
+    quantize_f32_to_i8, EMBEDDING_DIM,
+};
 pub use error::{CoreError, CoreResult};
 pub use media::{
     extension_for_mime, is_allowed_image_mime, process_and_save_image, sanitize_image_mime,

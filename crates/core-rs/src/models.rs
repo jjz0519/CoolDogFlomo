@@ -99,6 +99,8 @@ pub struct Memo {
     pub review_excluded: bool,
     pub flag_updated_at: FlagUpdatedAt,
     pub last_reviewed_at: Option<String>,
+    #[serde(default)]
+    pub prev_reviewed_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub server_updated_at: Option<String>,
@@ -263,6 +265,51 @@ pub struct DailyReviewItem {
 pub struct DailyReviewResult {
     pub date: String,
     pub items: Vec<DailyReviewItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridSearchMatchKind {
+    Keyword,
+    Semantic,
+    Both,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridSearchHit {
+    pub memo: MemoDetail,
+    pub match_kind: HybridSearchMatchKind,
+    pub semantic_score: Option<f32>,
+    pub rrf_score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridSearchResponse {
+    pub hits: Vec<HybridSearchHit>,
+    pub semantic_used: bool,
+    pub semantic_fallback_reason: Option<String>,
+    pub embedded_memo_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalkCandidateSource {
+    Semantic,
+    Random,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalkCandidate {
+    pub memo: MemoDetail,
+    pub source: WalkCandidateSource,
+    pub similarity: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RandomWalkCandidatesResult {
+    pub candidates: Vec<WalkCandidate>,
+    pub used_semantic: bool,
+    pub exhausted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

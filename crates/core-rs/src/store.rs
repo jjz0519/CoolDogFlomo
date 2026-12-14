@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,20 +7,23 @@ use chrono::{Datelike, Duration, Utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 
+use crate::embedding::{cosine_similarity_i8, EMBEDDING_DIM};
 use crate::error::{CoreError, CoreResult};
 use crate::media::{process_and_save_image, ProcessedImage};
 use crate::models::{
     content_hash, make_preview, Attachment, CalendarStatsBundle, CreateMemoInput, DailyReviewItem,
-    DailyReviewResult, FlagUpdatedAt, HeatmapDay, ListMemosQuery, Memo, MemoDetail, MemoSortOrder,
-    MemoSource, MemoSummary, MemoViewFilter, MonthStats, OverviewStats, ReviewRule,
-    SyncOutboxEntry, TagTreeNode, UpdateMemoInput, YearStats,
+    DailyReviewResult, FlagUpdatedAt, HeatmapDay, HybridSearchHit, HybridSearchMatchKind,
+    HybridSearchResponse, ListMemosQuery, Memo, MemoDetail, MemoSortOrder, MemoSource, MemoSummary,
+    MemoViewFilter, MonthStats, OverviewStats, RandomWalkCandidatesResult, ReviewRule,
+    SyncOutboxEntry, TagTreeNode, UpdateMemoInput, WalkCandidate, WalkCandidateSource, YearStats,
 };
 use crate::parser::{normalize_tag, parse_content, rewrite_tag_in_content};
 use crate::schema::init_schema;
+use crate::sync_store::upsert_memo_embedding_tx;
 use crate::time::{
-    days_in_month, format_utc_iso, local_day_utc_bounds, next_ulid, normalize_utc_iso,
-    now_utc_iso, today_in_tz, today_start_utc, utc_to_local_date, validate_safe_id,
-    validate_safe_setting_key, BUCKET_TIMEZONE,
+    compare_utc_iso, days_in_month, format_utc_iso, local_day_utc_bounds, next_ulid,
+    normalize_utc_iso, now_utc_iso, today_in_tz, today_start_utc, utc_to_local_date,
+    validate_safe_id, validate_safe_setting_key, BUCKET_TIMEZONE,
 };
 
 pub struct CoolDogStore {
@@ -330,6 +334,9 @@ impl CoolDogStore {
                 "UPDATE memos SET content = ?1, content_hash = ?2, updated_at = ?3 WHERE id = ?4",
                 params![new_content, new_hash, now, id],
             )?;
+            if new_hash != existing.content_hash {
+                tx.execute("DELETE FROM memo_embeddings WHERE memo_id = ?1", [id])?;
+            }
             sync_memo_tags_tx(&tx, id, &parsed.tags)?;
             sync_memo_refs_tx(&tx, id, &parsed.referenced_ids)?;
 
@@ -535,17 +542,28 @@ impl CoolDogStore {
             ));
         }
         let now = now_utc_iso();
+        let today_start = format_utc_iso(today_start_utc(BUCKET_TIMEZONE));
+        let next_prev_reviewed_at = match existing.last_reviewed_at.as_deref() {
+            Some(old_ts) if compare_utc_iso(old_ts, &today_start) == Ordering::Less => {
+                Some(old_ts.to_string())
+            }
+            _ => existing.prev_reviewed_at.clone(),
+        };
+
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "UPDATE memos SET last_reviewed_at = ?1 WHERE id = ?2",
-            params![now, id],
+            "UPDATE memos SET last_reviewed_at = ?1, prev_reviewed_at = ?2 WHERE id = ?3",
+            params![now, next_prev_reviewed_at, id],
         )?;
         enqueue_outbox_tx(
             &tx,
             "memos",
             id,
             "reviewed",
-            &json!({ "last_reviewed_at": now }),
+            &json!({
+                "last_reviewed_at": now,
+                "prev_reviewed_at": next_prev_reviewed_at,
+            }),
             None,
             &now,
         )?;
@@ -684,100 +702,9 @@ impl CoolDogStore {
     /// Lightweight list query returning `Memo` with tags/refs/attachment IDs populated in bulk,
     /// without hydrating attachments/annotations/references/backlinks (ideal for FFI list views).
     pub fn list_memos_light(&self, query: &ListMemosQuery) -> CoreResult<Vec<Memo>> {
-        let tz = BUCKET_TIMEZONE;
-        let mut where_clauses: Vec<String> = Vec::new();
-        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
-
-        match query.view {
-            MemoViewFilter::All => {
-                where_clauses.push("m.deleted_at IS NULL AND m.purged_at IS NULL".into());
-            }
-            MemoViewFilter::PinnedStarred => {
-                where_clauses.push(
-                    "m.deleted_at IS NULL AND m.purged_at IS NULL AND (m.is_pinned = 1 OR m.is_starred = 1)".into(),
-                );
-            }
-            MemoViewFilter::Trash => {
-                where_clauses.push("m.deleted_at IS NOT NULL AND m.purged_at IS NULL".into());
-            }
-        }
-
-        // Multi-tag AND filter (an invalid tag matches zero memos rather than returning everything)
-        for tag in &query.tags {
-            let Some(norm) = normalize_tag(tag) else {
-                return Ok(Vec::new());
-            };
-            where_clauses.push(
-                "EXISTS (SELECT 1 FROM memo_tags mt WHERE mt.memo_id = m.id AND mt.tag = ?)".into(),
-            );
-            sql_params.push(rusqlite::types::Value::Text(norm));
-        }
-
-        // Date filter in the bucket timezone (Pacific/Auckland)
-        if let Some(ref date) = query.date {
-            let (start_utc, end_utc) = local_day_utc_bounds(date, tz)?;
-            where_clauses.push("m.created_at >= ? AND m.created_at < ?".into());
-            sql_params.push(rusqlite::types::Value::Text(start_utc));
-            sql_params.push(rusqlite::types::Value::Text(end_utc));
-        } else {
-            if let Some(ref date_from) = query.date_from {
-                let (start_utc, _) = local_day_utc_bounds(date_from, tz)?;
-                where_clauses.push("m.created_at >= ?".into());
-                sql_params.push(rusqlite::types::Value::Text(start_utc));
-            }
-            if let Some(ref date_to) = query.date_to {
-                let (_, end_utc) = local_day_utc_bounds(date_to, tz)?;
-                where_clauses.push("m.created_at < ?".into());
-                sql_params.push(rusqlite::types::Value::Text(end_utc));
-            }
-        }
-
-        if let Some(has_att) = query.has_attachments {
-            if has_att {
-                where_clauses.push(
-                    "EXISTS (SELECT 1 FROM memo_attachments ma WHERE ma.memo_id = m.id)".into(),
-                );
-            } else {
-                where_clauses.push(
-                    "NOT EXISTS (SELECT 1 FROM memo_attachments ma WHERE ma.memo_id = m.id)".into(),
-                );
-            }
-        }
-
-        if let Some(starred) = query.is_starred {
-            where_clauses.push("m.is_starred = ?".into());
-            sql_params.push(rusqlite::types::Value::Integer(bool_to_i32(starred) as i64));
-        }
-
-        if let Some(pinned) = query.is_pinned {
-            where_clauses.push("m.is_pinned = ?".into());
-            sql_params.push(rusqlite::types::Value::Integer(bool_to_i32(pinned) as i64));
-        }
-
-        if let Some(source) = query.source {
-            where_clauses.push("m.source = ?".into());
-            sql_params.push(rusqlite::types::Value::Text(source.as_str().to_string()));
-        }
-
-        // Hybrid local search: combine >= 3-char terms into one FTS5 MATCH, < 3-char terms use LIKE.
-        if let Some(ref raw_search) = query.search {
-            let mut fts_phrases = Vec::new();
-            for term in raw_search.split_whitespace() {
-                if term.chars().count() >= 3 && !matches!(query.view, MemoViewFilter::Trash) {
-                    fts_phrases.push(escape_fts5_phrase(term));
-                } else {
-                    let escaped = escape_like(term);
-                    where_clauses.push("LOWER(m.content) LIKE LOWER(?) ESCAPE '\\'".into());
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
-                }
-            }
-            if !fts_phrases.is_empty() {
-                where_clauses.push(
-                    "m.rowid IN (SELECT rowid FROM memos_fts WHERE memos_fts MATCH ?)".into(),
-                );
-                sql_params.push(rusqlite::types::Value::Text(fts_phrases.join(" ")));
-            }
-        }
+        let Some((where_clauses, mut sql_params)) = build_list_where_clauses(query, true)? else {
+            return Ok(Vec::new());
+        };
 
         let order_by = match query.view {
             MemoViewFilter::Trash => "m.deleted_at DESC, m.id DESC",
@@ -796,7 +723,7 @@ impl CoolDogStore {
             "SELECT m.id, m.content, m.content_hash, m.annotation_of,
                     m.is_pinned, m.is_starred, m.review_excluded, m.flag_updated_at,
                     m.last_reviewed_at, m.created_at, m.updated_at, m.server_updated_at,
-                    m.deleted_at, m.purged_at, m.source
+                    m.deleted_at, m.purged_at, m.source, m.prev_reviewed_at
              FROM memos m
              WHERE {}
              ORDER BY {}
@@ -827,6 +754,291 @@ impl CoolDogStore {
         }
 
         Ok(memos)
+    }
+
+    // -------------------------------------------------------------------------
+    // Local Embeddings & Hybrid Semantic Search (FTS5 + 256B int8 Cosine + RRF)
+    // -------------------------------------------------------------------------
+
+    /// Count active memos that currently have an up-to-date local embedding vector.
+    pub fn count_embedded_active_memos(&self) -> CoreResult<u32> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM memo_embeddings e
+             JOIN memos m ON m.id = e.memo_id
+             WHERE m.deleted_at IS NULL
+               AND m.purged_at IS NULL
+               AND e.content_hash = m.content_hash
+               AND e.dim = ?1",
+            [EMBEDDING_DIM as i64],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u32)
+    }
+
+    /// Directly store a 256-byte quantized embedding for an existing memo (used by sync & tests).
+    pub fn upsert_memo_embedding(
+        &self,
+        memo_id: &str,
+        content_hash_val: &str,
+        vec_bytes: &[u8],
+    ) -> CoreResult<()> {
+        let now = now_utc_iso();
+        let tx = self.conn.unchecked_transaction()?;
+        upsert_memo_embedding_tx(&tx, memo_id, content_hash_val, vec_bytes, &now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retrieve the valid 256-byte embedding for a memo (returns `None` if absent or stale).
+    pub fn get_memo_embedding(&self, memo_id: &str) -> CoreResult<Option<Vec<u8>>> {
+        let row: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT e.vec
+                 FROM memo_embeddings e
+                 JOIN memos m ON m.id = e.memo_id
+                 WHERE e.memo_id = ?1
+                   AND m.purged_at IS NULL
+                   AND e.content_hash = m.content_hash
+                   AND e.dim = ?2",
+                params![memo_id, EMBEDDING_DIM as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.filter(|v| v.len() == EMBEDDING_DIM))
+    }
+
+    /// Local hybrid search combining FTS5/LIKE keyword results with local 256-byte int8 cosine
+    /// similarity via Reciprocal Rank Fusion (RRF). Falls back cleanly to keyword-only when
+    /// `query_embedding` is `None`, search text is blank, view is Trash, or no local embeddings exist.
+    pub fn hybrid_search(
+        &self,
+        query: &ListMemosQuery,
+        query_embedding: Option<&[u8]>,
+    ) -> CoreResult<HybridSearchResponse> {
+        const HYBRID_TRACK_CANDIDATES: usize = 60;
+        const SEMANTIC_MIN_SIMILARITY: f32 = 0.42;
+        const RRF_K: f32 = 60.0;
+        const RRF_KW_WEIGHT: f32 = 1.15;
+        const RRF_SEM_WEIGHT: f32 = 1.0;
+
+        let embedded_memo_count = self.count_embedded_active_memos()?;
+        let has_search_text = query
+            .search
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let is_trash = matches!(query.view, MemoViewFilter::Trash);
+
+        let valid_qvec = query_embedding.filter(|v| v.len() == EMBEDDING_DIM);
+
+        // Pure keyword fallback when no query vector, empty search, trash view, or zero local embeddings.
+        if valid_qvec.is_none() || !has_search_text || is_trash || embedded_memo_count == 0 {
+            let mut fallback_query = query.clone();
+            if fallback_query.limit.is_none() {
+                fallback_query.limit = Some(40);
+            }
+            let memos = self.list_memos_light(&fallback_query)?;
+            let details = self.hydrate_memo_details(memos)?;
+            let hits = details
+                .into_iter()
+                .enumerate()
+                .map(|(idx, memo)| HybridSearchHit {
+                    memo,
+                    match_kind: HybridSearchMatchKind::Keyword,
+                    semantic_score: None,
+                    rrf_score: RRF_KW_WEIGHT / (RRF_K + (idx + 1) as f32),
+                })
+                .collect();
+            let fallback_reason = if valid_qvec.is_some() && has_search_text && !is_trash && embedded_memo_count == 0 {
+                Some("本地暂无卡片向量，等待同步回填".to_string())
+            } else {
+                None
+            };
+            return Ok(HybridSearchResponse {
+                hits,
+                semantic_used: false,
+                semantic_fallback_reason: fallback_reason,
+                embedded_memo_count,
+            });
+        }
+
+        let qvec = valid_qvec.unwrap();
+        let limit = query.limit.unwrap_or(40).min(1000) as usize;
+        let offset = query.offset.unwrap_or(0) as usize;
+        let track_limit = HYBRID_TRACK_CANDIDATES.max(offset.saturating_add(limit)).min(1000);
+
+        // 1. Keyword track
+        let mut kw_query = query.clone();
+        kw_query.limit = Some(track_limit as u32);
+        kw_query.offset = Some(0);
+        let kw_memos = self.list_memos_light(&kw_query)?;
+
+        let mut kw_rank_map: HashMap<String, usize> = HashMap::with_capacity(kw_memos.len());
+        let mut memo_cache: HashMap<String, Memo> = HashMap::with_capacity(kw_memos.len());
+        for (idx, memo) in kw_memos.into_iter().enumerate() {
+            kw_rank_map.insert(memo.id.clone(), idx + 1);
+            memo_cache.insert(memo.id.clone(), memo);
+        }
+
+        // 2. Semantic track (streaming SQL over memo_embeddings with identical structural filters)
+        let mut sem_top: Vec<(String, f32)> = Vec::new();
+        if let Some((where_clauses, sql_params)) = build_list_where_clauses(query, false)? {
+            let sql = format!(
+                "SELECT m.id, e.vec
+                 FROM memos m
+                 JOIN memo_embeddings e ON e.memo_id = m.id
+                 WHERE {}
+                   AND e.content_hash = m.content_hash
+                   AND e.dim = ?",
+                where_clauses.join(" AND ")
+            );
+            let mut params = sql_params;
+            params.push(rusqlite::types::Value::Integer(EMBEDDING_DIM as i64));
+
+            let mut heap: BinaryHeap<Reverse<ScoredId>> =
+                BinaryHeap::with_capacity(track_limit + 1);
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (id, vec_blob) = row?;
+                if vec_blob.len() != EMBEDDING_DIM {
+                    continue;
+                }
+                let sim = cosine_similarity_i8(qvec, &vec_blob);
+                if sim < SEMANTIC_MIN_SIMILARITY {
+                    continue;
+                }
+                let item = ScoredId { score: sim, id };
+                if heap.len() < track_limit {
+                    heap.push(Reverse(item));
+                } else if let Some(min_entry) = heap.peek() {
+                    if item > min_entry.0 {
+                        heap.pop();
+                        heap.push(Reverse(item));
+                    }
+                }
+            }
+
+            let mut extracted: Vec<ScoredId> = heap.into_iter().map(|r| r.0).collect();
+            extracted.sort_by(|a, b| b.cmp(a));
+            sem_top = extracted.into_iter().map(|s| (s.id, s.score)).collect();
+        }
+
+        let mut sem_rank_map: HashMap<String, (usize, f32)> = HashMap::with_capacity(sem_top.len());
+        for (idx, (id, score)) in sem_top.into_iter().enumerate() {
+            sem_rank_map.insert(id, (idx + 1, score));
+        }
+
+        // 3. RRF Fusion
+        let mut all_ids: HashSet<String> =
+            HashSet::with_capacity(kw_rank_map.len() + sem_rank_map.len());
+        all_ids.extend(kw_rank_map.keys().cloned());
+        all_ids.extend(sem_rank_map.keys().cloned());
+
+        struct FusedEntry {
+            id: String,
+            match_kind: HybridSearchMatchKind,
+            semantic_score: Option<f32>,
+            rrf_score: f32,
+            kw_rank: usize,
+        }
+
+        let mut fused: Vec<FusedEntry> = Vec::with_capacity(all_ids.len());
+        for id in all_ids {
+            let kw = kw_rank_map.get(&id).copied();
+            let sem = sem_rank_map.get(&id).copied();
+            let (match_kind, semantic_score, rrf_score) = match (kw, sem) {
+                (Some(kr), Some((sr, score))) => (
+                    HybridSearchMatchKind::Both,
+                    Some(score),
+                    RRF_KW_WEIGHT / (RRF_K + kr as f32) + RRF_SEM_WEIGHT / (RRF_K + sr as f32),
+                ),
+                (Some(kr), None) => (
+                    HybridSearchMatchKind::Keyword,
+                    None,
+                    RRF_KW_WEIGHT / (RRF_K + kr as f32),
+                ),
+                (None, Some((sr, score))) => (
+                    HybridSearchMatchKind::Semantic,
+                    Some(score),
+                    RRF_SEM_WEIGHT / (RRF_K + sr as f32),
+                ),
+                (None, None) => continue,
+            };
+            fused.push(FusedEntry {
+                id,
+                match_kind,
+                semantic_score,
+                rrf_score,
+                kw_rank: kw.unwrap_or(usize::MAX),
+            });
+        }
+
+        fused.sort_by(|a, b| {
+            b.rrf_score
+                .total_cmp(&a.rrf_score)
+                .then_with(|| {
+                    b.semantic_score
+                        .unwrap_or(-2.0)
+                        .total_cmp(&a.semantic_score.unwrap_or(-2.0))
+                })
+                .then_with(|| a.kw_rank.cmp(&b.kw_rank))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let page: Vec<FusedEntry> = fused.into_iter().skip(offset).take(limit).collect();
+        if page.is_empty() {
+            return Ok(HybridSearchResponse {
+                hits: Vec::new(),
+                semantic_used: true,
+                semantic_fallback_reason: None,
+                embedded_memo_count,
+            });
+        }
+
+        // Load Memo structs for semantic-only winners that weren't in kw_memos
+        let missing_ids: Vec<String> = page
+            .iter()
+            .filter(|e| !memo_cache.contains_key(&e.id))
+            .map(|e| e.id.clone())
+            .collect();
+        if !missing_ids.is_empty() {
+            for m in self.load_memos_by_ids(&missing_ids)? {
+                memo_cache.insert(m.id.clone(), m);
+            }
+        }
+
+        let mut ordered_memos = Vec::with_capacity(page.len());
+        let mut ordered_meta = Vec::with_capacity(page.len());
+        for entry in page {
+            if let Some(memo) = memo_cache.remove(&entry.id) {
+                ordered_memos.push(memo);
+                ordered_meta.push((entry.match_kind, entry.semantic_score, entry.rrf_score));
+            }
+        }
+
+        let details = self.hydrate_memo_details(ordered_memos)?;
+        let hits = details
+            .into_iter()
+            .zip(ordered_meta)
+            .map(|(memo, (match_kind, semantic_score, rrf_score))| HybridSearchHit {
+                memo,
+                match_kind,
+                semantic_score,
+                rrf_score,
+            })
+            .collect();
+
+        Ok(HybridSearchResponse {
+            hits,
+            semantic_used: true,
+            semantic_fallback_reason: None,
+            embedded_memo_count,
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -1062,6 +1274,9 @@ impl CoolDogStore {
                 "UPDATE memos SET content = ?1, content_hash = ?2, updated_at = ?3 WHERE id = ?4",
                 params![new_content, new_hash, now, memo_id],
             )?;
+            if new_hash != old_hash {
+                tx.execute("DELETE FROM memo_embeddings WHERE memo_id = ?1", [&memo_id])?;
+            }
             sync_memo_tags_tx(&tx, &memo_id, &parsed.tags)?;
             sync_memo_refs_tx(&tx, &memo_id, &parsed.referenced_ids)?;
             upsert_fts_tx(&tx, &memo_id, &new_content)?;
@@ -1530,17 +1745,21 @@ impl CoolDogStore {
             .filter_map(|t| normalize_tag(t))
             .collect();
 
-        let all_candidates = self.load_active_review_candidates()?;
-        let mut eligible_by_id: HashMap<String, Memo> = HashMap::new();
-        let mut on_this_day: Vec<Memo> = Vec::new();
-        let mut spaced: Vec<Memo> = Vec::new();
-        let mut dormant: Vec<Memo> = Vec::new();
+        let light_candidates = self.load_light_review_candidates()?;
+        let need_tags = !whitelist.is_empty() || !blacklist.is_empty();
+        let tags_by_id: HashMap<String, Vec<String>> = if need_tags {
+            load_active_tags_map(&self.conn)?
+        } else {
+            HashMap::new()
+        };
 
-        for memo in all_candidates {
-            if memo.review_excluded {
-                continue;
-            }
-            let local_date = match utc_to_local_date(&memo.created_at, tz) {
+        let mut eligible_ids: HashSet<String> = HashSet::new();
+        let mut on_this_day: Vec<LightReviewCandidate> = Vec::new();
+        let mut spaced: Vec<LightReviewCandidate> = Vec::new();
+        let mut dormant: Vec<LightReviewCandidate> = Vec::new();
+
+        for cand in light_candidates {
+            let local_date = match utc_to_local_date(&cand.created_at, tz) {
                 Ok(d) => d,
                 Err(_) => continue,
             };
@@ -1554,25 +1773,32 @@ impl CoolDogStore {
                 }
             }
             // Normalized tag whitelist / blacklist
-            if !whitelist.is_empty() && !memo.tags.iter().any(|t| whitelist.contains(t)) {
-                continue;
-            }
-            if !blacklist.is_empty() && memo.tags.iter().any(|t| blacklist.contains(t)) {
-                continue;
+            if need_tags {
+                let empty_tags: &[String] = &[];
+                let memo_tags = tags_by_id
+                    .get(&cand.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(empty_tags);
+                if !whitelist.is_empty() && !memo_tags.iter().any(|t| whitelist.contains(t)) {
+                    continue;
+                }
+                if !blacklist.is_empty() && memo_tags.iter().any(|t| blacklist.contains(t)) {
+                    continue;
+                }
             }
 
-            eligible_by_id.insert(memo.id.clone(), memo.clone());
+            eligible_ids.insert(cand.id.clone());
 
             let age_days = (today - local_date).num_days();
             if local_date.month() == today.month()
                 && local_date.day() == today.day()
                 && local_date.year() < today.year()
             {
-                on_this_day.push(memo);
+                on_this_day.push(cand);
             } else if matches!(age_days, 7 | 30 | 90 | 180) {
-                spaced.push(memo);
+                spaced.push(cand);
             } else {
-                dormant.push(memo);
+                dormant.push(cand);
             }
         }
 
@@ -1596,7 +1822,7 @@ impl CoolDogStore {
             .optional()?
             .and_then(|s| serde_json::from_str::<Vec<(String, String)>>(&s).ok());
 
-        let mut chosen: Vec<(Memo, String)> = Vec::with_capacity(target);
+        let mut chosen: Vec<(String, String)> = Vec::with_capacity(target);
         let mut chosen_ids: HashSet<String> = HashSet::new();
 
         if let Some(cached) = cached_pairs {
@@ -1604,10 +1830,8 @@ impl CoolDogStore {
                 if chosen.len() >= target {
                     break;
                 }
-                if let Some(memo) = eligible_by_id.get(&memo_id) {
-                    if chosen_ids.insert(memo_id) {
-                        chosen.push((memo.clone(), reason));
-                    }
+                if eligible_ids.contains(&memo_id) && chosen_ids.insert(memo_id.clone()) {
+                    chosen.push((memo_id, reason));
                 }
             }
         }
@@ -1619,56 +1843,60 @@ impl CoolDogStore {
             rng.shuffle(&mut spaced);
 
             dormant.sort_by(|a, b| {
-                let eff_a = effective_review_ts(a.last_reviewed_at.as_deref(), &today_start);
-                let eff_b = effective_review_ts(b.last_reviewed_at.as_deref(), &today_start);
-                eff_a.cmp(eff_b).then_with(|| a.id.cmp(&b.id))
+                let eff_a = effective_review_ts(
+                    a.last_reviewed_at.as_deref(),
+                    a.prev_reviewed_at.as_deref(),
+                    &today_start,
+                );
+                let eff_b = effective_review_ts(
+                    b.last_reviewed_at.as_deref(),
+                    b.prev_reviewed_at.as_deref(),
+                    &today_start,
+                );
+                compare_utc_iso(eff_a, eff_b).then_with(|| a.id.cmp(&b.id))
             });
             let top_window = dormant.len().min((rule.daily_count as usize) * 4);
             rng.shuffle(&mut dormant[..top_window]);
 
             let otd_take = (target / 3).max(1).min(on_this_day.len());
-            for m in on_this_day.drain(..otd_take) {
-                if chosen.len() < target && chosen_ids.insert(m.id.clone()) {
-                    chosen.push((m, "on_this_day".to_string()));
+            for c in on_this_day.drain(..otd_take) {
+                if chosen.len() < target && chosen_ids.insert(c.id.clone()) {
+                    chosen.push((c.id, "on_this_day".to_string()));
                 }
             }
             let spaced_take = (target / 3).max(1).min(spaced.len());
-            for m in spaced.drain(..spaced_take) {
-                if chosen.len() < target && chosen_ids.insert(m.id.clone()) {
-                    chosen.push((m, "spaced_interval".to_string()));
+            for c in spaced.drain(..spaced_take) {
+                if chosen.len() < target && chosen_ids.insert(c.id.clone()) {
+                    chosen.push((c.id, "spaced_interval".to_string()));
                 }
             }
-            for m in dormant.into_iter() {
+            for c in dormant.into_iter() {
                 if chosen.len() >= target {
                     break;
                 }
-                if chosen_ids.insert(m.id.clone()) {
-                    chosen.push((m, "long_unreviewed".to_string()));
+                if chosen_ids.insert(c.id.clone()) {
+                    chosen.push((c.id, "long_unreviewed".to_string()));
                 }
             }
-            for m in on_this_day.into_iter() {
+            for c in on_this_day.into_iter() {
                 if chosen.len() >= target {
                     break;
                 }
-                if chosen_ids.insert(m.id.clone()) {
-                    chosen.push((m, "on_this_day".to_string()));
+                if chosen_ids.insert(c.id.clone()) {
+                    chosen.push((c.id, "on_this_day".to_string()));
                 }
             }
-            for m in spaced.into_iter() {
+            for c in spaced.into_iter() {
                 if chosen.len() >= target {
                     break;
                 }
-                if chosen_ids.insert(m.id.clone()) {
-                    chosen.push((m, "spaced_interval".to_string()));
+                if chosen_ids.insert(c.id.clone()) {
+                    chosen.push((c.id, "spaced_interval".to_string()));
                 }
             }
 
             // Persist today's stable selection locally (not synced).
-            let cache_entries: Vec<(String, String)> = chosen
-                .iter()
-                .map(|(m, r)| (m.id.clone(), r.clone()))
-                .collect();
-            let cache_json = serde_json::to_string(&cache_entries)?;
+            let cache_json = serde_json::to_string(&chosen)?;
             let tx = self.conn.unchecked_transaction()?;
             tx.execute("DELETE FROM daily_review_cache WHERE date != ?1", [&today_str])?;
             tx.execute(
@@ -1678,7 +1906,8 @@ impl CoolDogStore {
             tx.commit()?;
         }
 
-        let (chosen_memos, reasons): (Vec<Memo>, Vec<String>) = chosen.into_iter().unzip();
+        let (selected_ids, reasons): (Vec<String>, Vec<String>) = chosen.into_iter().unzip();
+        let chosen_memos = self.load_memos_by_ids(&selected_ids)?;
         let details = self.hydrate_memo_details(chosen_memos)?;
         let items: Vec<DailyReviewItem> = details
             .into_iter()
@@ -1688,7 +1917,7 @@ impl CoolDogStore {
                     .memo
                     .last_reviewed_at
                     .as_deref()
-                    .map(|ts| ts >= today_start.as_str())
+                    .map(|ts| compare_utc_iso(ts, &today_start) != Ordering::Less)
                     .unwrap_or(false);
                 DailyReviewItem {
                     memo: detail,
@@ -1704,31 +1933,379 @@ impl CoolDogStore {
         })
     }
 
-    /// Offline Random Walk next-hop selection (2.6): picks a card not in `visited_ids`,
-    /// preferring different day and different tag set from `current_id`.
+    /// Completely offline semantic Random Walk candidate recommendation.
+    ///
+    /// Streams 256-byte `i8` vectors from `memo_embeddings` (never loading full `content` for
+    /// non-selected cards) and recommends `count` (1..=5, default 3) cross-day, cross-tag
+    /// semantically related next-hop cards, smoothly falling back to lightweight cross-day/cross-tag
+    /// random candidates when vectors are absent or insufficient.
+    pub fn random_walk_candidates(
+        &self,
+        visited_ids: &[String],
+        exclude_ids: &[String],
+        current_id: Option<&str>,
+        count: u32,
+    ) -> CoreResult<RandomWalkCandidatesResult> {
+        let tz = BUCKET_TIMEZONE;
+        let target = count.clamp(1, 5) as usize;
+
+        let mut visited: HashSet<&str> = visited_ids.iter().map(String::as_str).collect();
+        if let Some(cid) = current_id {
+            visited.insert(cid);
+        }
+        let excluded: HashSet<&str> = exclude_ids.iter().map(String::as_str).collect();
+
+        // Lightweight active list: ONLY (id, created_at), never content.
+        let unvisited: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, created_at FROM memos
+                 WHERE deleted_at IS NULL AND purged_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for row in rows {
+                let (id, created_at) = row?;
+                if !visited.contains(id.as_str()) {
+                    list.push((id, created_at));
+                }
+            }
+            list
+        };
+
+        if unvisited.is_empty() {
+            return Ok(RandomWalkCandidatesResult {
+                candidates: Vec::new(),
+                used_semantic: false,
+                exhausted: true,
+            });
+        }
+
+        let seed = format!(
+            "walk-cand-{}-{}-{}-{}",
+            now_utc_iso(),
+            visited_ids.len(),
+            exclude_ids.len(),
+            current_id.unwrap_or("")
+        );
+        let mut rng = DeterministicRng::from_seed_str(&seed);
+
+        let mut picked: Vec<(String, WalkCandidateSource, Option<f32>)> =
+            Vec::with_capacity(target);
+        let mut picked_ids: HashSet<String> = HashSet::with_capacity(target);
+
+        // Current card metadata (lightweight: created_at, tags, embedding only)
+        let (cur_day, cur_tags, cur_vec): (Option<String>, HashSet<String>, Option<Vec<u8>>) =
+            if let Some(cid) = current_id {
+                let meta: Option<(String, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT created_at, content_hash FROM memos WHERE id = ?1",
+                        [cid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((created_at, hash)) = meta {
+                    let day = utc_to_local_date(&created_at, tz)
+                        .ok()
+                        .map(|d| d.format("%Y-%m-%d").to_string());
+                    let tags: HashSet<String> = {
+                        let mut stmt = self
+                            .conn
+                            .prepare("SELECT tag FROM memo_tags WHERE memo_id = ?1")?;
+                        let rows = stmt.query_map([cid], |r| r.get::<_, String>(0))?;
+                        rows.collect::<Result<HashSet<_>, _>>()?
+                    };
+                    let vec_opt: Option<Vec<u8>> = self
+                        .conn
+                        .query_row(
+                            "SELECT vec FROM memo_embeddings
+                             WHERE memo_id = ?1 AND content_hash = ?2 AND dim = ?3",
+                            params![cid, hash, EMBEDDING_DIM as i64],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .filter(|v: &Vec<u8>| v.len() == EMBEDDING_DIM);
+                    (day, tags, vec_opt)
+                } else {
+                    (None, HashSet::new(), None)
+                }
+            } else {
+                (None, HashSet::new(), None)
+            };
+
+        // 1. Semantic path when current card has a valid 256B embedding
+        if let Some(ref cvec) = cur_vec {
+            const DIFF_DAY_HEAP_CAP: usize = 40;
+            const RELAXED_HEAP_CAP: usize = 30;
+            const EXCL_HEAP_CAP: usize = 10;
+
+            let mut diff_day_heap: BinaryHeap<Reverse<ScoredId>> =
+                BinaryHeap::with_capacity(DIFF_DAY_HEAP_CAP + 1);
+            let mut relaxed_heap: BinaryHeap<Reverse<ScoredId>> =
+                BinaryHeap::with_capacity(RELAXED_HEAP_CAP + 1);
+            let mut excl_heap: BinaryHeap<Reverse<ScoredId>> =
+                BinaryHeap::with_capacity(EXCL_HEAP_CAP + 1);
+
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.created_at, e.vec
+                 FROM memo_embeddings e
+                 JOIN memos m ON m.id = e.memo_id
+                 WHERE m.deleted_at IS NULL
+                   AND m.purged_at IS NULL
+                   AND e.content_hash = m.content_hash
+                   AND e.dim = ?1",
+            )?;
+            let rows = stmt.query_map([EMBEDDING_DIM as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (id, created_at, vec_blob) = row?;
+                if visited.contains(id.as_str()) || vec_blob.len() != EMBEDDING_DIM {
+                    continue;
+                }
+                let sim = cosine_similarity_i8(cvec, &vec_blob);
+                let is_excl = excluded.contains(id.as_str());
+
+                if is_excl {
+                    push_top_k(&mut excl_heap, ScoredId { score: sim, id }, EXCL_HEAP_CAP);
+                    continue;
+                }
+
+                let same_day = cur_day.as_ref().is_some_and(|cd| {
+                    utc_to_local_date(&created_at, tz)
+                        .ok()
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .as_deref()
+                        == Some(cd.as_str())
+                });
+
+                if !same_day {
+                    push_top_k(
+                        &mut diff_day_heap,
+                        ScoredId {
+                            score: sim,
+                            id: id.clone(),
+                        },
+                        DIFF_DAY_HEAP_CAP,
+                    );
+                }
+                push_top_k(
+                    &mut relaxed_heap,
+                    ScoredId { score: sim, id },
+                    RELAXED_HEAP_CAP,
+                );
+            }
+
+            let mut diff_day_list: Vec<ScoredId> =
+                diff_day_heap.into_iter().map(|r| r.0).collect();
+            diff_day_list.sort_by(|a, b| b.cmp(a));
+
+            let top_ids: Vec<String> = diff_day_list.iter().map(|s| s.id.clone()).collect();
+            let top_tags = load_tags_for_ids(&self.conn, &top_ids)?;
+
+            let mut strict: Vec<ScoredId> = Vec::new();
+            let mut diff_day_same_tags: Vec<ScoredId> = Vec::new();
+            for item in diff_day_list {
+                let m_tags = top_tags.get(&item.id);
+                let same_tags = !cur_tags.is_empty()
+                    && m_tags.is_some_and(|ts| ts.len() == cur_tags.len() && ts.iter().all(|t| cur_tags.contains(t)));
+                if same_tags {
+                    diff_day_same_tags.push(item);
+                } else {
+                    strict.push(item);
+                }
+            }
+
+            // Mild jitter inside top 6 of strict pool so repeated walks stay fresh while honoring relevance.
+            let jitter_window = strict.len().min(6);
+            if jitter_window > target {
+                rng.shuffle(&mut strict[..jitter_window]);
+                strict[..target].sort_by(|a, b| b.cmp(a));
+            }
+
+            let take_semantic = |pool: Vec<ScoredId>,
+                                 picked: &mut Vec<(String, WalkCandidateSource, Option<f32>)>,
+                                 picked_ids: &mut HashSet<String>| {
+                for item in pool {
+                    if picked.len() >= target {
+                        break;
+                    }
+                    if picked_ids.insert(item.id.clone()) {
+                        picked.push((item.id, WalkCandidateSource::Semantic, Some(item.score)));
+                    }
+                }
+            };
+
+            take_semantic(strict, &mut picked, &mut picked_ids);
+            if picked.len() < target {
+                take_semantic(diff_day_same_tags, &mut picked, &mut picked_ids);
+            }
+            if picked.len() < target {
+                let mut relaxed_list: Vec<ScoredId> =
+                    relaxed_heap.into_iter().map(|r| r.0).collect();
+                relaxed_list.sort_by(|a, b| b.cmp(a));
+                take_semantic(relaxed_list, &mut picked, &mut picked_ids);
+            }
+            if picked.len() < target {
+                let mut excl_list: Vec<ScoredId> = excl_heap.into_iter().map(|r| r.0).collect();
+                excl_list.sort_by(|a, b| b.cmp(a));
+                take_semantic(excl_list, &mut picked, &mut picked_ids);
+            }
+        }
+
+        // 2. Lightweight random fallback (cross-day & cross-tag preferred) to fill remaining slots
+        if picked.len() < target {
+            let mut diff_day_non_excl: Vec<String> = Vec::new();
+            let mut same_day_non_excl: Vec<String> = Vec::new();
+            let mut fallback_excl: Vec<String> = Vec::new();
+
+            for (id, created_at) in &unvisited {
+                if picked_ids.contains(id) {
+                    continue;
+                }
+                if excluded.contains(id.as_str()) {
+                    fallback_excl.push(id.clone());
+                    continue;
+                }
+                let same_day = cur_day.as_ref().is_some_and(|cd| {
+                    utc_to_local_date(created_at, tz)
+                        .ok()
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .as_deref()
+                        == Some(cd.as_str())
+                });
+                if same_day {
+                    same_day_non_excl.push(id.clone());
+                } else {
+                    diff_day_non_excl.push(id.clone());
+                }
+            }
+
+            rng.shuffle(&mut diff_day_non_excl);
+            rng.shuffle(&mut same_day_non_excl);
+            rng.shuffle(&mut fallback_excl);
+
+            // Check tags only on a bounded sample (<= 30) to prefer cross-tag cards cheaply.
+            if !cur_tags.is_empty() && !diff_day_non_excl.is_empty() {
+                let sample_len = diff_day_non_excl.len().min(30);
+                let sample_tags = load_tags_for_ids(&self.conn, &diff_day_non_excl[..sample_len])?;
+                let mut diff_tags = Vec::new();
+                let mut same_tags = Vec::new();
+                for id in diff_day_non_excl.drain(..sample_len) {
+                    let is_same = sample_tags.get(&id).is_some_and(|ts| {
+                        ts.len() == cur_tags.len() && ts.iter().all(|t| cur_tags.contains(t))
+                    });
+                    if is_same {
+                        same_tags.push(id);
+                    } else {
+                        diff_tags.push(id);
+                    }
+                }
+                let rest = diff_day_non_excl;
+                diff_day_non_excl = diff_tags;
+                diff_day_non_excl.extend(rest);
+                diff_day_non_excl.extend(same_tags);
+            }
+
+            for id in diff_day_non_excl
+                .into_iter()
+                .chain(same_day_non_excl.into_iter())
+                .chain(fallback_excl.into_iter())
+            {
+                if picked.len() >= target {
+                    break;
+                }
+                if picked_ids.insert(id.clone()) {
+                    picked.push((id, WalkCandidateSource::Random, None));
+                }
+            }
+        }
+
+        let final_ids: Vec<String> = picked.iter().map(|(id, _, _)| id.clone()).collect();
+        let memos = self.load_memos_by_ids(&final_ids)?;
+        let details = self.hydrate_memo_details(memos)?;
+
+        let candidates: Vec<WalkCandidate> = details
+            .into_iter()
+            .zip(picked)
+            .map(|(memo, (_, source, similarity))| WalkCandidate {
+                memo,
+                source,
+                similarity,
+            })
+            .collect();
+        let used_semantic = candidates
+            .iter()
+            .any(|c| c.source == WalkCandidateSource::Semantic);
+        let exhausted = candidates.is_empty();
+
+        Ok(RandomWalkCandidatesResult {
+            candidates,
+            used_semantic,
+            exhausted,
+        })
+    }
+
+    /// Lightweight offline Random Walk single-hop selection (compatibility wrapper & "随机跳一张"):
+    /// picks 1 random unvisited card preferring different day and different tag set from `current_id`,
+    /// without loading full `content` for the whole database.
     pub fn random_walk_next(
         &self,
         visited_ids: &[String],
         current_id: Option<&str>,
     ) -> CoreResult<Option<MemoDetail>> {
         let tz = BUCKET_TIMEZONE;
-        let visited: HashSet<&str> = visited_ids.iter().map(String::as_str).collect();
-        let all = self.load_active_review_candidates()?;
-        let unvisited: Vec<Memo> = all
-            .into_iter()
-            .filter(|m| !visited.contains(m.id.as_str()))
-            .collect();
+        let mut visited: HashSet<&str> = visited_ids.iter().map(String::as_str).collect();
+        if let Some(cid) = current_id {
+            visited.insert(cid);
+        }
+
+        let unvisited: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, created_at FROM memos
+                 WHERE deleted_at IS NULL AND purged_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for row in rows {
+                let (id, created_at) = row?;
+                if !visited.contains(id.as_str()) {
+                    list.push((id, created_at));
+                }
+            }
+            list
+        };
 
         if unvisited.is_empty() {
             return Ok(None);
         }
 
         let (cur_day, cur_tags): (Option<String>, HashSet<String>) = if let Some(cid) = current_id {
-            if let Ok(cur) = self.get_memo_raw(cid) {
-                let day = utc_to_local_date(&cur.created_at, tz)
+            let created_opt: Option<String> = self
+                .conn
+                .query_row("SELECT created_at FROM memos WHERE id = ?1", [cid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(created_at) = created_opt {
+                let day = utc_to_local_date(&created_at, tz)
                     .ok()
                     .map(|d| d.format("%Y-%m-%d").to_string());
-                let tags = cur.tags.into_iter().collect();
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT tag FROM memo_tags WHERE memo_id = ?1")?;
+                let tags = stmt
+                    .query_map([cid], |r| r.get::<_, String>(0))?
+                    .collect::<Result<HashSet<_>, _>>()?;
                 (day, tags)
             } else {
                 (None, HashSet::new())
@@ -1737,34 +2314,49 @@ impl CoolDogStore {
             (None, HashSet::new())
         };
 
-        // Preferred pool: different local day AND not identical tag set (when tags exist)
-        let preferred: Vec<&Memo> = unvisited
-            .iter()
-            .filter(|m| {
-                let same_day = cur_day.as_ref().is_some_and(|cd| {
-                    utc_to_local_date(&m.created_at, tz)
-                        .ok()
-                        .map(|d| d.format("%Y-%m-%d").to_string())
-                        .as_deref()
-                        == Some(cd.as_str())
-                });
-                let m_tags: HashSet<String> = m.tags.iter().cloned().collect();
-                let same_tags = !cur_tags.is_empty() && m_tags == cur_tags;
-                !same_day && !same_tags
-            })
-            .collect();
-
-        let pool: Vec<&Memo> = if !preferred.is_empty() {
-            preferred
-        } else {
-            unvisited.iter().collect()
-        };
+        let mut diff_day: Vec<String> = Vec::new();
+        let mut same_day: Vec<String> = Vec::new();
+        for (id, created_at) in unvisited {
+            let is_same_day = cur_day.as_ref().is_some_and(|cd| {
+                utc_to_local_date(&created_at, tz)
+                    .ok()
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .as_deref()
+                    == Some(cd.as_str())
+            });
+            if is_same_day {
+                same_day.push(id);
+            } else {
+                diff_day.push(id);
+            }
+        }
 
         let seed = format!("walk-{}-{}", now_utc_iso(), visited_ids.len());
         let mut rng = DeterministicRng::from_seed_str(&seed);
-        let idx = (rng.next_u64() as usize) % pool.len();
-        let picked = pool[idx].clone();
-        Ok(Some(self.hydrate_memo_detail(picked)?))
+        rng.shuffle(&mut diff_day);
+        rng.shuffle(&mut same_day);
+
+        let picked_id = if !cur_tags.is_empty() && !diff_day.is_empty() {
+            let sample_len = diff_day.len().min(30);
+            let sample_tags = load_tags_for_ids(&self.conn, &diff_day[..sample_len])?;
+            diff_day[..sample_len]
+                .iter()
+                .find(|id| {
+                    !sample_tags.get(*id).is_some_and(|ts| {
+                        ts.len() == cur_tags.len() && ts.iter().all(|t| cur_tags.contains(t))
+                    })
+                })
+                .cloned()
+                .or_else(|| diff_day.first().cloned())
+        } else {
+            diff_day.first().cloned()
+        }
+        .or_else(|| same_day.first().cloned());
+
+        match picked_id {
+            Some(id) => Ok(Some(self.get_memo(&id)?)),
+            None => Ok(None),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1800,11 +2392,7 @@ impl CoolDogStore {
         let mut memo = self
             .conn
             .query_row(
-                "SELECT id, content, content_hash, annotation_of,
-                        is_pinned, is_starred, review_excluded, flag_updated_at,
-                        last_reviewed_at, created_at, updated_at, server_updated_at,
-                        deleted_at, purged_at, source
-                 FROM memos WHERE id = ?1",
+                &format!("SELECT {MEMO_COLUMNS} FROM memos WHERE id = ?1"),
                 [id],
                 row_to_memo_base,
             )
@@ -1812,6 +2400,37 @@ impl CoolDogStore {
             .ok_or_else(|| CoreError::NotFound(format!("memo {id}")))?;
         self.populate_memo_relations(&mut memo)?;
         Ok(memo)
+    }
+
+    /// Batch-load `Memo` rows with relations in the exact order of `ids`.
+    fn load_memos_by_ids(&self, ids: &[String]) -> CoreResult<Vec<Memo>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_id: HashMap<String, Memo> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!("SELECT {MEMO_COLUMNS} FROM memos WHERE id IN ({placeholders})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), row_to_memo_base)?;
+            for row in rows {
+                let m = row?;
+                by_id.insert(m.id.clone(), m);
+            }
+        }
+        let mut relations = load_memo_relations_for_ids(&self.conn, ids)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(mut m) = by_id.remove(id) {
+                if let Some(rel) = relations.remove(&m.id) {
+                    m.tags = rel.tags;
+                    m.referenced_ids = rel.referenced_ids;
+                    m.attachment_ids = rel.attachment_ids;
+                }
+                out.push(m);
+            }
+        }
+        Ok(out)
     }
 
     fn populate_memo_relations(&self, memo: &mut Memo) -> CoreResult<()> {
@@ -2032,34 +2651,213 @@ impl CoolDogStore {
         Ok(details)
     }
 
-    /// Load every active memo with its relations using a fixed number of queries
-    /// (instead of three per memo), so review and random walk stay fast on large libraries.
-    fn load_active_review_candidates(&self) -> CoreResult<Vec<Memo>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MEMO_COLUMNS} FROM memos
-             WHERE deleted_at IS NULL AND purged_at IS NULL
-             ORDER BY created_at DESC"
-        ))?;
-        let rows = stmt.query_map([], row_to_memo_base)?;
-        let mut relations = load_memo_relations(&self.conn, true)?;
-        let mut memos = Vec::new();
-        for r in rows {
-            let mut m = r?;
-            if let Some(rel) = relations.remove(&m.id) {
-                m.tags = rel.tags;
-                m.referenced_ids = rel.referenced_ids;
-                m.attachment_ids = rel.attachment_ids;
-            }
-            memos.push(m);
-        }
-        Ok(memos)
+    /// Lightweight scan of active non-excluded memos for daily review (never loads `content`).
+    fn load_light_review_candidates(&self) -> CoreResult<Vec<LightReviewCandidate>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at, last_reviewed_at, prev_reviewed_at
+             FROM memos
+             WHERE deleted_at IS NULL AND purged_at IS NULL AND review_excluded = 0
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LightReviewCandidate {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                last_reviewed_at: r.get(2)?,
+                prev_reviewed_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
+}
+
+struct LightReviewCandidate {
+    id: String,
+    created_at: String,
+    last_reviewed_at: Option<String>,
+    prev_reviewed_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ScoredId {
+    score: f32,
+    id: String,
+}
+
+impl PartialEq for ScoredId {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.id == other.id
+    }
+}
+
+impl Eq for ScoredId {}
+
+impl PartialOrd for ScoredId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScoredId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+fn push_top_k(heap: &mut BinaryHeap<Reverse<ScoredId>>, item: ScoredId, cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    if heap.len() < cap {
+        heap.push(Reverse(item));
+    } else if let Some(min_entry) = heap.peek() {
+        if item > min_entry.0 {
+            heap.pop();
+            heap.push(Reverse(item));
+        }
+    }
+}
+
+fn build_list_where_clauses(
+    query: &ListMemosQuery,
+    include_search: bool,
+) -> CoreResult<Option<(Vec<String>, Vec<rusqlite::types::Value>)>> {
+    let tz = BUCKET_TIMEZONE;
+    let mut where_clauses: Vec<String> = Vec::new();
+    let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+
+    match query.view {
+        MemoViewFilter::All => {
+            where_clauses.push("m.deleted_at IS NULL AND m.purged_at IS NULL".into());
+        }
+        MemoViewFilter::PinnedStarred => {
+            where_clauses.push(
+                "m.deleted_at IS NULL AND m.purged_at IS NULL AND (m.is_pinned = 1 OR m.is_starred = 1)".into(),
+            );
+        }
+        MemoViewFilter::Trash => {
+            where_clauses.push("m.deleted_at IS NOT NULL AND m.purged_at IS NULL".into());
+        }
+    }
+
+    for tag in &query.tags {
+        let Some(norm) = normalize_tag(tag) else {
+            return Ok(None);
+        };
+        where_clauses.push(
+            "EXISTS (SELECT 1 FROM memo_tags mt WHERE mt.memo_id = m.id AND mt.tag = ?)".into(),
+        );
+        sql_params.push(rusqlite::types::Value::Text(norm));
+    }
+
+    if let Some(ref date) = query.date {
+        let (start_utc, end_utc) = local_day_utc_bounds(date, tz)?;
+        where_clauses.push("m.created_at >= ? AND m.created_at < ?".into());
+        sql_params.push(rusqlite::types::Value::Text(start_utc));
+        sql_params.push(rusqlite::types::Value::Text(end_utc));
+    } else {
+        if let Some(ref date_from) = query.date_from {
+            let (start_utc, _) = local_day_utc_bounds(date_from, tz)?;
+            where_clauses.push("m.created_at >= ?".into());
+            sql_params.push(rusqlite::types::Value::Text(start_utc));
+        }
+        if let Some(ref date_to) = query.date_to {
+            let (_, end_utc) = local_day_utc_bounds(date_to, tz)?;
+            where_clauses.push("m.created_at < ?".into());
+            sql_params.push(rusqlite::types::Value::Text(end_utc));
+        }
+    }
+
+    if let Some(has_att) = query.has_attachments {
+        if has_att {
+            where_clauses.push(
+                "EXISTS (SELECT 1 FROM memo_attachments ma WHERE ma.memo_id = m.id)".into(),
+            );
+        } else {
+            where_clauses.push(
+                "NOT EXISTS (SELECT 1 FROM memo_attachments ma WHERE ma.memo_id = m.id)".into(),
+            );
+        }
+    }
+
+    if let Some(starred) = query.is_starred {
+        where_clauses.push("m.is_starred = ?".into());
+        sql_params.push(rusqlite::types::Value::Integer(bool_to_i32(starred) as i64));
+    }
+
+    if let Some(pinned) = query.is_pinned {
+        where_clauses.push("m.is_pinned = ?".into());
+        sql_params.push(rusqlite::types::Value::Integer(bool_to_i32(pinned) as i64));
+    }
+
+    if let Some(source) = query.source {
+        where_clauses.push("m.source = ?".into());
+        sql_params.push(rusqlite::types::Value::Text(source.as_str().to_string()));
+    }
+
+    if include_search {
+        if let Some(ref raw_search) = query.search {
+            let mut fts_phrases = Vec::new();
+            for term in raw_search.split_whitespace() {
+                if term.chars().count() >= 3 && !matches!(query.view, MemoViewFilter::Trash) {
+                    fts_phrases.push(escape_fts5_phrase(term));
+                } else {
+                    let escaped = escape_like(term);
+                    where_clauses.push("LOWER(m.content) LIKE LOWER(?) ESCAPE '\\'".into());
+                    sql_params.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
+                }
+            }
+            if !fts_phrases.is_empty() {
+                where_clauses.push(
+                    "m.rowid IN (SELECT rowid FROM memos_fts WHERE memos_fts MATCH ?)".into(),
+                );
+                sql_params.push(rusqlite::types::Value::Text(fts_phrases.join(" ")));
+            }
+        }
+    }
+
+    Ok(Some((where_clauses, sql_params)))
+}
+
+fn load_active_tags_map(conn: &Connection) -> CoreResult<HashMap<String, Vec<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT mt.memo_id, mt.tag
+         FROM memo_tags mt
+         JOIN memos m ON m.id = mt.memo_id
+         WHERE m.deleted_at IS NULL AND m.purged_at IS NULL AND m.review_excluded = 0",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (memo_id, tag) = row?;
+        map.entry(memo_id).or_default().push(tag);
+    }
+    Ok(map)
+}
+
+fn load_tags_for_ids(conn: &Connection, ids: &[String]) -> CoreResult<HashMap<String, Vec<String>>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = sql_placeholders(chunk.len());
+        let sql = format!("SELECT memo_id, tag FROM memo_tags WHERE memo_id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (memo_id, tag) = row?;
+            map.entry(memo_id).or_default().push(tag);
+        }
+    }
+    Ok(map)
 }
 
 pub(crate) const MEMO_COLUMNS: &str = "id, content, content_hash, annotation_of,
     is_pinned, is_starred, review_excluded, flag_updated_at,
     last_reviewed_at, created_at, updated_at, server_updated_at,
-    deleted_at, purged_at, source";
+    deleted_at, purged_at, source, prev_reviewed_at";
 
 #[derive(Default)]
 pub(crate) struct MemoRelations {
@@ -2173,6 +2971,7 @@ fn purge_memo_tx(tx: &rusqlite::Transaction<'_>, id: &str, now: &str) -> CoreRes
     tx.execute("DELETE FROM memo_tags WHERE memo_id = ?1", [id])?;
     tx.execute("DELETE FROM memo_references WHERE memo_id = ?1", [id])?;
     tx.execute("DELETE FROM memo_attachments WHERE memo_id = ?1", [id])?;
+    tx.execute("DELETE FROM memo_embeddings WHERE memo_id = ?1", [id])?;
     tx.execute(
         "UPDATE attachments
          SET deleted_at = COALESCE(deleted_at, ?1),
@@ -2267,6 +3066,7 @@ pub(crate) fn row_to_memo_base(row: &Row<'_>) -> rusqlite::Result<Memo> {
         review_excluded: row.get::<_, i32>(6)? != 0,
         flag_updated_at,
         last_reviewed_at: row.get(8)?,
+        prev_reviewed_at: row.get(15)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
         server_updated_at: row.get(11)?,
@@ -2387,10 +3187,17 @@ fn escape_like(term: &str) -> String {
         .replace('_', "\\_")
 }
 
-fn effective_review_ts<'a>(last_reviewed_at: Option<&'a str>, today_start: &str) -> &'a str {
+fn effective_review_ts<'a>(
+    last_reviewed_at: Option<&'a str>,
+    prev_reviewed_at: Option<&'a str>,
+    today_start: &str,
+) -> &'a str {
     match last_reviewed_at {
-        Some(ts) if ts < today_start => ts,
-        _ => "1970-01-01T00:00:00.000Z",
+        Some(ts) if compare_utc_iso(ts, today_start) == Ordering::Less => ts,
+        Some(_) => prev_reviewed_at
+            .filter(|p| compare_utc_iso(p, today_start) == Ordering::Less)
+            .unwrap_or("1970-01-01T00:00:00.000Z"),
+        None => "1970-01-01T00:00:00.000Z",
     }
 }
 

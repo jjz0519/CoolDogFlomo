@@ -82,12 +82,15 @@ fn pull_cursor_rewind_and_attachment_placeholder_fk_safety() {
             review_excluded: false,
             flag_updated_at: FlagUpdatedAt::default(),
             last_reviewed_at: None,
+            prev_reviewed_at: None,
             created_at: "2026-12-12T08:00:00.000Z".into(),
             updated_at: "2026-12-12T08:00:00.000Z".into(),
             server_updated_at: "2026-12-12T08:00:10.000Z".into(),
             deleted_at: None,
             purged_at: None,
             source: MemoSource::Manual,
+            embedding_i8: None,
+            embedding_content_hash: None,
         }],
         attachments: vec![],
         tags: vec![],
@@ -134,6 +137,7 @@ fn monthly_markdown_mirror_format_and_cross_month_attachment_path() {
         review_excluded: false,
         flag_updated_at: FlagUpdatedAt::default(),
         last_reviewed_at: None,
+        prev_reviewed_at: None,
         // 2026-12-12 11:09:00 Pacific/Auckland (NZDT UTC+13) == 2026-12-11T22:09:00Z
         created_at: "2026-12-11T22:09:00.000Z".into(),
         updated_at: "2026-12-11T22:09:00.000Z".into(),
@@ -141,6 +145,8 @@ fn monthly_markdown_mirror_format_and_cross_month_attachment_path() {
         deleted_at: None,
         purged_at: None,
         source: MemoSource::Manual,
+        embedding_i8: None,
+        embedding_content_hash: None,
     };
     let memo2 = RemoteMemo {
         id: "01JFMEMO000000000000000001".into(),
@@ -155,6 +161,7 @@ fn monthly_markdown_mirror_format_and_cross_month_attachment_path() {
         review_excluded: false,
         flag_updated_at: FlagUpdatedAt::default(),
         last_reviewed_at: None,
+        prev_reviewed_at: None,
         // 2026-12-12 10:57:00 Pacific/Auckland (NZDT UTC+13) == 2026-12-11T21:57:00Z
         created_at: "2026-12-11T21:57:00.000Z".into(),
         updated_at: "2026-12-11T21:57:00.000Z".into(),
@@ -162,6 +169,8 @@ fn monthly_markdown_mirror_format_and_cross_month_attachment_path() {
         deleted_at: None,
         purged_at: None,
         source: MemoSource::Manual,
+        embedding_i8: None,
+        embedding_content_hash: None,
     };
 
     let mut atts = HashMap::new();
@@ -227,12 +236,15 @@ fn remote_tombstone(id: &str) -> RemoteMemo {
         review_excluded: false,
         flag_updated_at: FlagUpdatedAt::default(),
         last_reviewed_at: None,
+        prev_reviewed_at: None,
         created_at: "2026-12-01T00:00:00.000Z".into(),
         updated_at: "2026-12-12T09:00:00.000Z".into(),
         server_updated_at: "2026-12-12T09:00:00.000Z".into(),
         deleted_at: Some("2026-12-12T09:00:00.000Z".into()),
         purged_at: Some("2026-12-12T09:00:00.000Z".into()),
         source: MemoSource::Manual,
+        embedding_i8: None,
+        embedding_content_hash: None,
     }
 }
 
@@ -405,12 +417,15 @@ fn cursor_never_regresses_and_tombstone_cannot_resurrect_and_traversal_rejected(
             review_excluded: false,
             flag_updated_at: FlagUpdatedAt::default(),
             last_reviewed_at: None,
+            prev_reviewed_at: None,
             created_at: "2026-12-01T00:00:00.000Z".into(),
             updated_at: "2026-12-12T10:00:00.000Z".into(),
             server_updated_at: "2026-12-12T10:00:10.000Z".into(),
             deleted_at: None,
             purged_at: None,
             source: MemoSource::Manual,
+            embedding_i8: None,
+            embedding_content_hash: None,
         }],
         next_cursors: SyncCursors {
             memos: SyncCursor {
