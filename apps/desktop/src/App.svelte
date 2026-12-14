@@ -16,6 +16,8 @@
     ArrowUpDown,
     Filter,
     Check,
+    PanelLeftClose,
+    PanelLeftOpen,
   } from "lucide-svelte";
 
   import {
@@ -81,6 +83,24 @@
   const SIDEBAR_MAX_WIDTH = 520;
   const MIN_WORKSPACE_WIDTH = 480;
   const SIDEBAR_WIDTH_STORAGE_KEY = "cooldog.sidebarWidth";
+  const SIDEBAR_COLLAPSED_STORAGE_KEY = "cooldog.sidebarCollapsed";
+
+  function loadSavedSidebarCollapsed(): boolean {
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  function saveSidebarCollapsed(collapsed: boolean) {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, collapsed ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }
 
   function loadSavedSidebarWidth(): number {
     try {
@@ -111,6 +131,7 @@
 
   let viewportWidth = $state(typeof window !== "undefined" ? window.innerWidth : 1180);
   let sidebarWidth = $state<number>(loadSavedSidebarWidth());
+  let sidebarCollapsed = $state<boolean>(loadSavedSidebarCollapsed());
   let isResizingSidebar = $state(false);
   let resizeStartX = 0;
   let resizeStartWidth = SIDEBAR_DEFAULT_WIDTH;
@@ -247,6 +268,14 @@
   function resetSidebarWidth() {
     sidebarWidth = clampSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
     saveSidebarWidth(sidebarWidth);
+  }
+
+  function toggleSidebar() {
+    if (isResizingSidebar) {
+      stopSidebarResize(false);
+    }
+    sidebarCollapsed = !sidebarCollapsed;
+    saveSidebarCollapsed(sidebarCollapsed);
   }
 
   function handleSidebarResizerKeydown(e: KeyboardEvent) {
@@ -650,6 +679,16 @@
       if (settingsOpen || statsModalOpen || lightboxState || renameState) return;
       e.preventDefault();
       searchOpen = !searchOpen;
+    } else if (
+      !e.isComposing &&
+      (e.ctrlKey || e.metaKey) &&
+      !e.shiftKey &&
+      !e.altKey &&
+      (e.key === "\\" || e.code === "Backslash")
+    ) {
+      if (settingsOpen || statsModalOpen || lightboxState || renameState) return;
+      e.preventDefault();
+      toggleSidebar();
     } else if (e.key === "Escape") {
       if (renameState) {
         e.preventDefault();
@@ -869,51 +908,75 @@
 <svelte:window onkeydown={handleGlobalKeydown} onresize={handleWindowResize} />
 
 <div class="app-shell" class:resizing={isResizingSidebar}>
-  <Sidebar
-    width={effectiveSidebarWidth}
-    {activeView}
-    {stats}
-    {monthHeatmap}
-    {isCurrentMonth}
-    {tagTree}
-    {selectedTags}
-    {selectedDate}
-    {syncStatus}
-    onSelectView={handleSelectView}
-    onSelectDate={handleSelectDate}
-    onStepMonth={handleStepMonth}
-    onResetMonth={handleResetMonth}
-    onSelectTag={handleSelectTag}
-    onToggleTagPin={handleToggleTagPin}
-    onRenameTag={openRenameModal}
-    onCleanEmptyTags={handleCleanEmptyTags}
-    onOpenSettings={openSettings}
-    onOpenStatsModal={openStatsModal}
-    onTriggerSync={handleTriggerSync}
-  />
-
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    class="sidebar-resizer"
-    class:active={isResizingSidebar}
-    role="separator"
-    aria-orientation="vertical"
-    aria-label="调整左侧栏宽度"
-    aria-valuemin={SIDEBAR_MIN_WIDTH}
-    aria-valuemax={maxSidebarWidth}
-    aria-valuenow={effectiveSidebarWidth}
-    tabindex="0"
-    title="拖动调整侧栏宽度（双击恢复默认）"
-    onpointerdown={handleSidebarResizeStart}
-    ondblclick={resetSidebarWidth}
-    onkeydown={handleSidebarResizerKeydown}
-  ></div>
+    class="sidebar-shell"
+    class:collapsed={sidebarCollapsed}
+    style="width: {sidebarCollapsed ? 0 : effectiveSidebarWidth}px"
+    aria-hidden={sidebarCollapsed}
+    inert={sidebarCollapsed ? true : undefined}
+  >
+    <Sidebar
+      width={effectiveSidebarWidth}
+      {activeView}
+      {stats}
+      {monthHeatmap}
+      {isCurrentMonth}
+      {tagTree}
+      {selectedTags}
+      {selectedDate}
+      {syncStatus}
+      onSelectView={handleSelectView}
+      onSelectDate={handleSelectDate}
+      onStepMonth={handleStepMonth}
+      onResetMonth={handleResetMonth}
+      onSelectTag={handleSelectTag}
+      onToggleTagPin={handleToggleTagPin}
+      onRenameTag={openRenameModal}
+      onCleanEmptyTags={handleCleanEmptyTags}
+      onOpenSettings={openSettings}
+      onOpenStatsModal={openStatsModal}
+      onTriggerSync={handleTriggerSync}
+    />
+  </div>
+
+  {#if !sidebarCollapsed}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="sidebar-resizer"
+      class:active={isResizingSidebar}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="调整左侧栏宽度"
+      aria-valuemin={SIDEBAR_MIN_WIDTH}
+      aria-valuemax={maxSidebarWidth}
+      aria-valuenow={effectiveSidebarWidth}
+      tabindex="0"
+      title="拖动调整侧栏宽度（双击恢复默认）"
+      onpointerdown={handleSidebarResizeStart}
+      ondblclick={resetSidebarWidth}
+      onkeydown={handleSidebarResizerKeydown}
+    ></div>
+  {/if}
 
   <main class="workspace">
     <!-- Top Workspace Header -->
     <header class="topbar">
       <div class="topbar-left">
+        <button
+          type="button"
+          class="sidebar-toggle-btn"
+          title={sidebarCollapsed ? "显示左侧栏 (Ctrl+\\)" : "隐藏左侧栏 (Ctrl+\\)"}
+          aria-label={sidebarCollapsed ? "显示左侧栏" : "隐藏左侧栏"}
+          aria-pressed={sidebarCollapsed}
+          onclick={toggleSidebar}
+        >
+          {#if sidebarCollapsed}
+            <PanelLeftOpen size={17} />
+          {:else}
+            <PanelLeftClose size={17} />
+          {/if}
+        </button>
         {#if supportsTitleMenu}
           <div class="title-menu-wrap">
             <button
@@ -1367,6 +1430,36 @@
   .app-shell.resizing {
     user-select: none;
     cursor: col-resize;
+  }
+
+  .sidebar-shell {
+    flex-shrink: 0;
+    height: 100%;
+    overflow: hidden;
+    transition: width 0.18s ease;
+  }
+
+  .app-shell.resizing .sidebar-shell {
+    transition: none;
+  }
+
+  .sidebar-toggle-btn {
+    width: 30px;
+    height: 30px;
+    margin-left: -6px;
+    border: none;
+    background: transparent;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+  .sidebar-toggle-btn:hover {
+    background: rgba(15, 23, 42, 0.06);
+    color: var(--text-primary);
   }
 
   .sidebar-resizer {

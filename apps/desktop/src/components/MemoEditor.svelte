@@ -97,8 +97,8 @@
   let showFormatBar = $state(false);
   let isInTable = $state(false);
 
-  // Resizable editor height state (~40% of the 780px initial window height by default)
-  const DEFAULT_EDITOR_HEIGHT = 312;
+  // Resizable editor height state (~30% of the 780px initial window height by default)
+  const DEFAULT_EDITOR_HEIGHT = 234;
   const COMPACT_EDITOR_HEIGHT = 88;
   const MIN_EDITOR_HEIGHT = 80;
   const MAX_EDITOR_HEIGHT = 720;
