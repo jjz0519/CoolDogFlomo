@@ -2,7 +2,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{CoreError, CoreResult};
 
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 pub fn init_schema(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
@@ -222,6 +222,33 @@ fn migrate_schema_tx(tx: &rusqlite::Transaction<'_>, existing_version: i32) -> C
              WHERE deleted_at IS NULL AND purged_at IS NULL",
             [],
         )?;
+    }
+
+    // v4/v5: ensure existing clients upgrading from pre-v4 (or v4 with partially skipped embeddings)
+    // reset the memos pull cursor once so incremental sync re-pulls missing 256B embeddings from cloud.
+    if existing_version > 0 && existing_version < 5 {
+        let missing_embeddings: i64 = if existing_version < 4 {
+            1
+        } else {
+            tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM memos m
+                    LEFT JOIN memo_embeddings e
+                      ON e.memo_id = m.id
+                     AND e.content_hash = m.content_hash
+                     AND e.dim = ?1
+                    WHERE m.deleted_at IS NULL
+                      AND m.purged_at IS NULL
+                      AND TRIM(m.content) != ''
+                      AND e.memo_id IS NULL
+                )",
+                [crate::embedding::EMBEDDING_DIM as i64],
+                |r| r.get(0),
+            )?
+        };
+        if missing_embeddings != 0 {
+            tx.execute("DELETE FROM sync_cursors WHERE collection = 'memos'", [])?;
+        }
     }
 
     Ok(())

@@ -25,6 +25,7 @@
     formatMemoTimestamp,
     type Attachment,
     type MemoDetail,
+    type MemoSource,
   } from "../lib/api";
   import { isSafeUrl, renderMemoCardHtml } from "../lib/markdown";
   import MemoEditor from "./MemoEditor.svelte";
@@ -299,11 +300,13 @@
     content: string;
     addedAttachmentIds: string[];
     removedAttachmentIds: string[];
+    source: MemoSource;
   }) {
     const updated = await api.updateMemo(memo.id, {
       content: payload.content,
       add_attachment_ids: payload.addedAttachmentIds,
       remove_attachment_ids: payload.removedAttachmentIds,
+      source: payload.source,
     });
     editing = false;
     onToast("已保存修改");
@@ -314,11 +317,13 @@
     content: string;
     addedAttachmentIds: string[];
     removedAttachmentIds: string[];
+    source: MemoSource;
   }) {
     await api.createMemo({
       content: payload.content,
       annotation_of: memo.id,
       attachment_ids: payload.addedAttachmentIds,
+      source: payload.source,
     });
     annotating = false;
     connectionsOpen = true;
@@ -349,6 +354,7 @@
       initialContent={memo.content}
       initialAttachments={memo.attachments}
       initialReferences={memo.references}
+      initialSource={memo.source}
       submitLabel="保存"
       showCancel={true}
       {timezone}

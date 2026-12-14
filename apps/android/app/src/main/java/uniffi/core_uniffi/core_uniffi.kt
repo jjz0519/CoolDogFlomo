@@ -796,6 +796,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -827,7 +829,7 @@ internal interface UniffiLib : Library {
     ): Int
     fun uniffi_core_uniffi_fn_method_cooldogclient_count_pending_sync(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
-    fun uniffi_core_uniffi_fn_method_cooldogclient_create_memo(`ptr`: Pointer,`content`: RustBuffer.ByValue,`annotationOf`: RustBuffer.ByValue,`attachmentIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_core_uniffi_fn_method_cooldogclient_create_memo(`ptr`: Pointer,`content`: RustBuffer.ByValue,`annotationOf`: RustBuffer.ByValue,`attachmentIds`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_empty_trash(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
@@ -871,6 +873,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_rename_tag(`ptr`: Pointer,`oldPath`: RustBuffer.ByValue,`newPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
+    fun uniffi_core_uniffi_fn_method_cooldogclient_reset_sync_cursors(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_core_uniffi_fn_method_cooldogclient_restore_memo(`ptr`: Pointer,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_set_review_excluded(`ptr`: Pointer,`id`: RustBuffer.ByValue,`excluded`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -891,7 +895,7 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_toggle_tag_pin(`ptr`: Pointer,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
-    fun uniffi_core_uniffi_fn_method_cooldogclient_update_memo(`ptr`: Pointer,`id`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`addAttachmentIds`: RustBuffer.ByValue,`removeAttachmentIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_core_uniffi_fn_method_cooldogclient_update_memo(`ptr`: Pointer,`id`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`addAttachmentIds`: RustBuffer.ByValue,`removeAttachmentIds`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_func_parse_memo_syntax(`content`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1067,6 +1071,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_rename_tag(
     ): Short
+    fun uniffi_core_uniffi_checksum_method_cooldogclient_reset_sync_cursors(
+    ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_restore_memo(
     ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_set_review_excluded(
@@ -1126,7 +1132,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_count_pending_sync() != 48347.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_create_memo() != 60221.toShort()) {
+    if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_create_memo() != 34374.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_empty_trash() != 36641.toShort()) {
@@ -1192,6 +1198,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_rename_tag() != 24955.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_reset_sync_cursors() != 27697.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_restore_memo() != 24134.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1222,7 +1231,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_toggle_tag_pin() != 64275.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_update_memo() != 32338.toShort()) {
+    if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_update_memo() != 35786.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_core_uniffi_checksum_constructor_cooldogclient_open() != 5228.toShort()) {
@@ -1659,7 +1668,7 @@ public interface CoolDogClientInterface {
     
     fun `countPendingSync`(): kotlin.ULong
     
-    fun `createMemo`(`content`: kotlin.String, `annotationOf`: kotlin.String?, `attachmentIds`: List<kotlin.String>): FfiMemoDetail
+    fun `createMemo`(`content`: kotlin.String, `annotationOf`: kotlin.String?, `attachmentIds`: List<kotlin.String>, `source`: kotlin.String?): FfiMemoDetail
     
     fun `emptyTrash`(): kotlin.UInt
     
@@ -1707,6 +1716,8 @@ public interface CoolDogClientInterface {
     
     fun `renameTag`(`oldPath`: kotlin.String, `newPath`: kotlin.String): kotlin.UInt
     
+    fun `resetSyncCursors`()
+    
     fun `restoreMemo`(`id`: kotlin.String): FfiMemoDetail
     
     fun `setReviewExcluded`(`id`: kotlin.String, `excluded`: kotlin.Boolean): FfiMemoDetail
@@ -1727,7 +1738,7 @@ public interface CoolDogClientInterface {
     
     fun `toggleTagPin`(`path`: kotlin.String): kotlin.Boolean
     
-    fun `updateMemo`(`id`: kotlin.String, `content`: kotlin.String?, `addAttachmentIds`: List<kotlin.String>, `removeAttachmentIds`: List<kotlin.String>): FfiMemoDetail
+    fun `updateMemo`(`id`: kotlin.String, `content`: kotlin.String?, `addAttachmentIds`: List<kotlin.String>, `removeAttachmentIds`: List<kotlin.String>, `source`: kotlin.String?): FfiMemoDetail
     
     companion object
 }
@@ -1852,12 +1863,12 @@ open class CoolDogClient: Disposable, AutoCloseable, CoolDogClientInterface {
     
 
     
-    @Throws(FfiException::class)override fun `createMemo`(`content`: kotlin.String, `annotationOf`: kotlin.String?, `attachmentIds`: List<kotlin.String>): FfiMemoDetail {
+    @Throws(FfiException::class)override fun `createMemo`(`content`: kotlin.String, `annotationOf`: kotlin.String?, `attachmentIds`: List<kotlin.String>, `source`: kotlin.String?): FfiMemoDetail {
             return FfiConverterTypeFfiMemoDetail.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_core_uniffi_fn_method_cooldogclient_create_memo(
-        it, FfiConverterString.lower(`content`),FfiConverterOptionalString.lower(`annotationOf`),FfiConverterSequenceString.lower(`attachmentIds`),_status)
+        it, FfiConverterString.lower(`content`),FfiConverterOptionalString.lower(`annotationOf`),FfiConverterSequenceString.lower(`attachmentIds`),FfiConverterOptionalString.lower(`source`),_status)
 }
     }
     )
@@ -2141,6 +2152,18 @@ open class CoolDogClient: Disposable, AutoCloseable, CoolDogClientInterface {
     
 
     
+    @Throws(FfiException::class)override fun `resetSyncCursors`()
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_core_uniffi_fn_method_cooldogclient_reset_sync_cursors(
+        it, _status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `restoreMemo`(`id`: kotlin.String): FfiMemoDetail {
             return FfiConverterTypeFfiMemoDetail.lift(
     callWithPointer {
@@ -2269,12 +2292,12 @@ open class CoolDogClient: Disposable, AutoCloseable, CoolDogClientInterface {
     
 
     
-    @Throws(FfiException::class)override fun `updateMemo`(`id`: kotlin.String, `content`: kotlin.String?, `addAttachmentIds`: List<kotlin.String>, `removeAttachmentIds`: List<kotlin.String>): FfiMemoDetail {
+    @Throws(FfiException::class)override fun `updateMemo`(`id`: kotlin.String, `content`: kotlin.String?, `addAttachmentIds`: List<kotlin.String>, `removeAttachmentIds`: List<kotlin.String>, `source`: kotlin.String?): FfiMemoDetail {
             return FfiConverterTypeFfiMemoDetail.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_core_uniffi_fn_method_cooldogclient_update_memo(
-        it, FfiConverterString.lower(`id`),FfiConverterOptionalString.lower(`content`),FfiConverterSequenceString.lower(`addAttachmentIds`),FfiConverterSequenceString.lower(`removeAttachmentIds`),_status)
+        it, FfiConverterString.lower(`id`),FfiConverterOptionalString.lower(`content`),FfiConverterSequenceString.lower(`addAttachmentIds`),FfiConverterSequenceString.lower(`removeAttachmentIds`),FfiConverterOptionalString.lower(`source`),_status)
 }
     }
     )

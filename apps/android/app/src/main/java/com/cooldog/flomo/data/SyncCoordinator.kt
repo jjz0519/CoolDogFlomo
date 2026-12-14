@@ -173,6 +173,17 @@ class SyncCoordinator(
 
     suspend fun syncNow(): Result<FfiSyncReport> = executeSyncInternal(pullOnly = false)
 
+    suspend fun rePullFromCloud(): Result<FfiSyncReport> {
+        return syncMutex.withLock {
+            runCatching {
+                repository.resetSyncCursors()
+            }.onFailure { err ->
+                return Result.failure(err)
+            }
+            executeSyncLocked(pullOnly = false)
+        }
+    }
+
     suspend fun forceFullResync(): Result<FfiSyncReport> {
         return syncMutex.withLock {
             runCatching {

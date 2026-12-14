@@ -159,9 +159,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.captureDraftAttachmentIds = ids
     }
 
+    fun loadCaptureDraftSource(): String = prefs.captureDraftSource
+
+    fun saveCaptureDraftSource(source: String) {
+        prefs.captureDraftSource = source
+    }
+
     fun clearCaptureDraft() {
         prefs.captureDraft = ""
         prefs.captureDraftAttachmentIds = emptyList()
+        prefs.captureDraftSource = "manual"
     }
 
     fun refreshAll(showPullRefresh: Boolean = false) {
@@ -578,9 +585,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         content: String,
         annotationOf: String?,
         attachmentIds: List<String>,
+        source: String = "manual",
     ): Result<FfiMemoDetail> {
         return runCatching {
-            val created = repository.createMemo(content, annotationOf, attachmentIds)
+            val created = repository.createMemo(content, annotationOf, attachmentIds, source)
             if (annotationOf != null && _uiState.value.activeView == NavView.DAILY_REVIEW) {
                 runCatching { repository.markReviewed(annotationOf) }
             }
@@ -599,9 +607,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         content: String,
         addAttachmentIds: List<String>,
         removeAttachmentIds: List<String>,
+        source: String? = null,
     ): Result<FfiMemoDetail> {
         return runCatching {
-            val updated = repository.updateMemo(id, content, addAttachmentIds, removeAttachmentIds)
+            val updated = repository.updateMemo(id, content, addAttachmentIds, removeAttachmentIds, source)
             syncCoordinator.notifyLocalWrite()
             updateWalkMemoIfPresent(updated)
             bumpDataRevision()
@@ -1019,6 +1028,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshAll()
             }.onFailure { err ->
                 showToast("同步失败：${err.message ?: err}")
+            }
+        }
+    }
+
+    fun triggerRePullFromCloud() {
+        viewModelScope.launch {
+            val res = syncCoordinator.rePullFromCloud()
+            res.onSuccess { report ->
+                showToast("已重新拉取云端数据：拉取 ${report.pulledMemos} 条卡片及向量")
+                bumpDataRevision()
+                refreshAll()
+            }.onFailure { err ->
+                showToast("重新拉取失败：${err.message ?: err}")
             }
         }
     }

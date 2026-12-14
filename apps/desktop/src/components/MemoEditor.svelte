@@ -30,6 +30,9 @@
     Rows3,
     Columns3,
     CornerDownLeft,
+    Quote,
+    ChevronDown,
+    Check,
   } from "lucide-svelte";
 
   import {
@@ -38,6 +41,7 @@
     formatMemoTimestamp,
     type Attachment,
     type MemoDetail,
+    type MemoSource,
     type MemoSummary,
   } from "../lib/api";
   import {
@@ -60,6 +64,7 @@
     initialContent?: string;
     initialAttachments?: Attachment[];
     initialReferences?: MemoSummary[];
+    initialSource?: MemoSource;
     draftKey?: string;
     placeholder?: string;
     submitLabel?: string;
@@ -70,6 +75,7 @@
       content: string;
       addedAttachmentIds: string[];
       removedAttachmentIds: string[];
+      source: MemoSource;
     }) => Promise<void> | void;
     onCancel?: () => void;
     onToast?: (msg: string) => void;
@@ -79,6 +85,7 @@
     initialContent = "",
     initialAttachments = [],
     initialReferences = [],
+    initialSource = "manual",
     draftKey = undefined,
     placeholder = "现在的想法是...",
     submitLabel = "发送",
@@ -90,10 +97,23 @@
     onToast,
   }: Props = $props();
 
+  const MEMO_SOURCE_OPTIONS: { value: MemoSource; label: string; shortLabel: string }[] = [
+    { value: "manual", label: "手动创建", shortLabel: "手动" },
+    { value: "excerpt", label: "摘录", shortLabel: "摘录" },
+    { value: "ai", label: "AI", shortLabel: "AI" },
+    { value: "api", label: "API", shortLabel: "API" },
+  ];
+
+  function isValidMemoSource(v: unknown): v is MemoSource {
+    return v === "manual" || v === "excerpt" || v === "ai" || v === "api";
+  }
+
   let editorEl = $state<HTMLDivElement | null>(null);
   let editor = $state<Editor | null>(null);
   let sourceMode = $state(false);
   let rawMarkdown = $state("");
+  let memoSource = $state<MemoSource>("manual");
+  let sourceMenuOpen = $state(false);
   let isSubmitting = $state(false);
   let isDragOver = $state(false);
   let showFormatBar = $state(false);
@@ -148,6 +168,17 @@
   interface StoredDraft {
     content: string;
     attachmentIds: string[];
+    source?: MemoSource;
+  }
+
+  let currentSourceMeta = $derived(
+    MEMO_SOURCE_OPTIONS.find((o) => o.value === memoSource) ?? MEMO_SOURCE_OPTIONS[0]
+  );
+
+  function selectMemoSource(next: MemoSource) {
+    memoSource = next;
+    sourceMenuOpen = false;
+    scheduleSaveDraft();
   }
 
   function loadStoredDraft(): StoredDraft | null {
@@ -164,8 +195,9 @@
         const attachmentIds = Array.isArray(parsed.attachmentIds)
           ? parsed.attachmentIds.filter((id): id is string => typeof id === "string" && id.length > 0)
           : [];
-        if (content.trim().length > 0 || attachmentIds.length > 0) {
-          return { content, attachmentIds };
+        const source = isValidMemoSource(parsed.source) ? parsed.source : "manual";
+        if (content.trim().length > 0 || attachmentIds.length > 0 || source !== "manual") {
+          return { content, attachmentIds, source };
         }
       }
     } catch {
@@ -210,10 +242,10 @@
     const content = getDraftMarkdown();
     const attachmentIds = addedAttachmentIds;
     try {
-      if (content.trim().length === 0 && attachmentIds.length === 0) {
+      if (content.trim().length === 0 && attachmentIds.length === 0 && memoSource === "manual") {
         localStorage.removeItem(draftKey);
       } else {
-        const payload: StoredDraft = { content, attachmentIds };
+        const payload: StoredDraft = { content, attachmentIds, source: memoSource };
         localStorage.setItem(draftKey, JSON.stringify(payload));
       }
     } catch {
@@ -333,6 +365,7 @@
     const restoredDraft = !initialContent && initialAttachments.length === 0 ? loadStoredDraft() : null;
     const startContent = restoredDraft ? restoredDraft.content : initialContent;
     rawMarkdown = startContent;
+    memoSource = restoredDraft?.source ?? initialSource;
     attachments = [...initialAttachments];
     initialAttachmentIdSet = new Set(initialAttachments.map((a) => a.id));
 
@@ -912,6 +945,7 @@
         content,
         addedAttachmentIds: [...addedAttachmentIds],
         removedAttachmentIds: [...removedAttachmentIds],
+        source: memoSource,
       });
       // Mark staged attachments as committed so onDestroy does not cancel them.
       addedAttachmentIds = [];
@@ -920,6 +954,8 @@
       if (!showCancel) {
         rawMarkdown = "";
         attachments = [];
+        memoSource = "manual";
+        sourceMenuOpen = false;
         clearStoredDraft();
         editor?.commands.clearContent();
         closePopup();
@@ -952,6 +988,16 @@
     }
   }
 </script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape" && sourceMenuOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      sourceMenuOpen = false;
+    }
+  }}
+/>
 
 <div
   bind:this={containerEl}
@@ -1236,6 +1282,48 @@
     </div>
 
     <div class="toolbar-right">
+      <div class="source-picker-wrap">
+        <button
+          type="button"
+          class="source-picker-btn"
+          class:highlighted={memoSource !== "manual"}
+          title={`设置笔记来源（当前：${currentSourceMeta.label}）`}
+          aria-label="设置笔记来源"
+          aria-expanded={sourceMenuOpen}
+          onclick={() => (sourceMenuOpen = !sourceMenuOpen)}
+        >
+          <Quote size={12} />
+          <span>{memoSource === "manual" ? "来源" : currentSourceMeta.shortLabel}</span>
+          <ChevronDown size={11} />
+        </button>
+
+        {#if sourceMenuOpen}
+          <div
+            class="source-backdrop"
+            role="presentation"
+            onclick={() => (sourceMenuOpen = false)}
+          ></div>
+          <div class="source-menu" role="menu" aria-label="选择笔记来源">
+            <div class="source-menu-title">笔记来源</div>
+            {#each MEMO_SOURCE_OPTIONS as opt (opt.value)}
+              <button
+                type="button"
+                class="source-menu-item"
+                class:selected={memoSource === opt.value}
+                role="menuitemradio"
+                aria-checked={memoSource === opt.value}
+                onclick={() => selectMemoSource(opt.value)}
+              >
+                <span>{opt.label}</span>
+                {#if memoSource === opt.value}
+                  <Check size={13} />
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
       {#if showCancel}
         <button type="button" class="cancel-btn" onclick={handleCancel}>取消</button>
       {/if}
@@ -1570,6 +1658,87 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .source-picker-wrap {
+    position: relative;
+  }
+
+  .source-picker-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--border-light);
+    border-radius: 7px;
+    background: #fff;
+    color: var(--text-secondary);
+    font-size: calc(12px * var(--ui-scale));
+    white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+  .source-picker-btn:hover {
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+  }
+  .source-picker-btn.highlighted {
+    background: var(--accent-soft);
+    border-color: rgba(48, 207, 121, 0.45);
+    color: var(--accent-deep);
+    font-weight: 500;
+  }
+
+  .source-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+  }
+
+  .source-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    z-index: 41;
+    min-width: 136px;
+    padding: 5px;
+    border-radius: 10px;
+    background: #fff;
+    border: 1px solid var(--border-light);
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .source-menu-title {
+    padding: 4px 8px 3px;
+    font-size: calc(11px * var(--ui-scale));
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .source-menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: calc(12.5px * var(--ui-scale));
+    color: var(--text-primary);
+    text-align: left;
+  }
+  .source-menu-item:hover {
+    background: var(--bg-subtle);
+  }
+  .source-menu-item.selected {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    font-weight: 500;
   }
 
   .cancel-btn {

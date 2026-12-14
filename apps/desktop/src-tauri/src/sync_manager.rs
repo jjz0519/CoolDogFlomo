@@ -240,6 +240,20 @@ impl SyncManager {
         self.execute_sync(false).await
     }
 
+    /// Reset local pull cursors and immediately run a full sync cycle to re-pull cloud records
+    /// (e.g. backfilling missing 256B embeddings) without re-pushing local data.
+    pub async fn reset_cursors_and_sync(&self) -> Result<SyncReport, String> {
+        let _guard = self.sync_mutex.lock().await;
+        {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            store.reset_sync_cursors().map_err(|e| e.to_string())?;
+        }
+        self.execute_sync_locked(false).await
+    }
+
     /// Read attachment bytes from local cache, or fetch on-demand from Cloud Run Drive proxy and cache locally.
     /// Returns `(sanitized_mime, bytes, is_fallback)` where `is_fallback == true` when serving the
     /// alternate variant (e.g. thumbnail when offline for a full-size request) so callers do not
@@ -401,6 +415,10 @@ impl SyncManager {
 
     async fn execute_sync(&self, pull_only: bool) -> Result<SyncReport, String> {
         let _guard = self.sync_mutex.lock().await;
+        self.execute_sync_locked(pull_only).await
+    }
+
+    async fn execute_sync_locked(&self, pull_only: bool) -> Result<SyncReport, String> {
         let gen_before = self.config_gen.load(Ordering::Acquire);
 
         let client = self

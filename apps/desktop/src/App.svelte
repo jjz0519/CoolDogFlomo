@@ -588,6 +588,7 @@
       !existing ||
       existing.is_pinned !== updated.is_pinned ||
       (filterStarred && !updated.is_starred) ||
+      (filterSource !== null && existing.source !== updated.source) ||
       (activeView === "pinned_starred" && !updated.is_pinned && !updated.is_starred) ||
       sortOrder === "updated_desc" ||
       sortOrder === "updated_asc";
@@ -788,10 +789,12 @@
     content: string;
     addedAttachmentIds: string[];
     removedAttachmentIds: string[];
+    source: MemoSource;
   }) {
     await api.createMemo({
       content: payload.content,
       attachment_ids: payload.addedAttachmentIds,
+      source: payload.source,
     });
     showToast("已记录卡片");
     await loadAll(false);

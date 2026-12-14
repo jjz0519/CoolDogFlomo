@@ -37,11 +37,14 @@ import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.AlternateEmail
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FormatBold
 import androidx.compose.material.icons.outlined.FormatItalic
 import androidx.compose.material.icons.outlined.FormatListNumbered
+import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.Highlight
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StrikethroughS
@@ -50,6 +53,8 @@ import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -102,6 +107,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 private const val TABLE_TEMPLATE =
     "\n| 列1 | 列2 | 列3 |\n| --- | --- | --- |\n|  |  |  |\n"
 
+private val MEMO_SOURCE_OPTIONS = listOf(
+    Triple("manual", "手动创建", "来源"),
+    Triple("excerpt", "摘录", "摘录"),
+    Triple("ai", "AI", "AI"),
+    Triple("api", "API", "API"),
+)
+
+private fun normalizeMemoSource(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "excerpt" -> "excerpt"
+    "ai" -> "ai"
+    "api" -> "api"
+    else -> "manual"
+}
+
 /**
  * Extracts active `#tagPrefix` right before the cursor for instant tag autocomplete.
  */
@@ -132,13 +151,15 @@ fun CaptureSheet(
     repository: CoolDogRepository,
     initialDraft: String,
     initialDraftAttachmentIds: List<String>,
+    initialDraftSource: String,
     onSaveDraft: (String) -> Unit,
     onSaveDraftAttachmentIds: (List<String>) -> Unit,
+    onSaveDraftSource: (String) -> Unit,
     onStageFromUri: suspend (Uri) -> Result<FfiAttachment>,
     onStageFromFile: suspend (File) -> Result<FfiAttachment>,
     onCancelStaged: (String) -> Unit,
-    onSubmitNew: suspend (content: String, annotationOf: String?, attachmentIds: List<String>) -> Result<FfiMemoDetail>,
-    onSubmitEdit: suspend (id: String, content: String, addIds: List<String>, removeIds: List<String>) -> Result<FfiMemoDetail>,
+    onSubmitNew: suspend (content: String, annotationOf: String?, attachmentIds: List<String>, source: String) -> Result<FfiMemoDetail>,
+    onSubmitEdit: suspend (id: String, content: String, addIds: List<String>, removeIds: List<String>, source: String) -> Result<FfiMemoDetail>,
     onDismiss: () -> Unit,
     onToast: (String) -> Unit,
 ) {
@@ -176,6 +197,17 @@ fun CaptureSheet(
     val removedExistingIds = remember(target) { mutableStateListOf<String>() }
     val newlyStaged = remember(target) { mutableStateListOf<FfiAttachment>() }
 
+    var memoSource by remember(target) {
+        mutableStateOf(
+            when {
+                target.editingMemo != null -> normalizeMemoSource(target.editingMemo.source)
+                isPlainNewCapture -> normalizeMemoSource(initialDraftSource)
+                else -> "manual"
+            }
+        )
+    }
+    var sourceMenuExpanded by remember { mutableStateOf(false) }
+
     var stagingImage by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var tagSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -184,8 +216,10 @@ fun CaptureSheet(
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
 
     val latestText by rememberUpdatedState(textField.text)
+    val latestSource by rememberUpdatedState(memoSource)
     val latestOnSaveDraft by rememberUpdatedState(onSaveDraft)
     val latestOnSaveDraftAttachmentIds by rememberUpdatedState(onSaveDraftAttachmentIds)
+    val latestOnSaveDraftSource by rememberUpdatedState(onSaveDraftSource)
 
     // Restore any staged attachments saved in the draft for plain new capture.
     LaunchedEffect(target, isPlainNewCapture) {
@@ -219,6 +253,7 @@ fun CaptureSheet(
             if (isPlainNewCapture && !isSubmitted.get()) {
                 latestOnSaveDraft(latestText)
                 latestOnSaveDraftAttachmentIds(newlyStaged.map { it.id })
+                latestOnSaveDraftSource(latestSource)
             }
         }
     }
@@ -227,6 +262,7 @@ fun CaptureSheet(
         if (isPlainNewCapture) {
             onSaveDraft(textField.text)
             onSaveDraftAttachmentIds(newlyStaged.map { it.id })
+            onSaveDraftSource(memoSource)
         }
     }
 
@@ -234,9 +270,11 @@ fun CaptureSheet(
         newlyStaged.forEach { onCancelStaged(it.id) }
         newlyStaged.clear()
         textField = TextFieldValue("")
+        memoSource = "manual"
         if (isPlainNewCapture) {
             onSaveDraft("")
             onSaveDraftAttachmentIds(emptyList())
+            onSaveDraftSource("manual")
         }
     }
 
@@ -250,6 +288,7 @@ fun CaptureSheet(
             isSubmitted.set(true)
             onSaveDraft("")
             onSaveDraftAttachmentIds(emptyList())
+            onSaveDraftSource("manual")
         }
         onDismiss()
     }
@@ -266,6 +305,7 @@ fun CaptureSheet(
         val hasDirtyChanges = when {
             target.editingMemo != null ->
                 textField.text != target.editingMemo.content ||
+                    memoSource != normalizeMemoSource(target.editingMemo.source) ||
                     newlyStaged.isNotEmpty() ||
                     removedExistingIds.isNotEmpty()
             target.annotationParent != null ->
@@ -437,12 +477,14 @@ fun CaptureSheet(
                     content,
                     newlyStaged.map { it.id },
                     removedExistingIds.toList(),
+                    memoSource,
                 )
             } else {
                 onSubmitNew(
                     content,
                     target.annotationParent?.id,
                     newlyStaged.map { it.id },
+                    memoSource,
                 )
             }
             saving = false
@@ -453,6 +495,7 @@ fun CaptureSheet(
                 if (isPlainNewCapture) {
                     onSaveDraft("")
                     onSaveDraftAttachmentIds(emptyList())
+                    onSaveDraftSource("manual")
                 }
                 onDismiss()
             }.onFailure { err ->
@@ -506,12 +549,93 @@ fun CaptureSheet(
                         target.annotationParent != null -> "添加批注"
                         else -> "快速记录"
                     }
-                    Text(
-                        text = headerText,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = FlomoColors.TextSecondary,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = headerText,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = FlomoColors.TextSecondary,
+                        )
+                        val curSourceMeta = MEMO_SOURCE_OPTIONS.firstOrNull { it.first == memoSource }
+                            ?: MEMO_SOURCE_OPTIONS.first()
+                        val isCustomSource = memoSource != "manual"
+                        Box {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isCustomSource) FlomoColors.AccentSoft else FlomoColors.BgCanvas)
+                                    .border(
+                                        1.dp,
+                                        if (isCustomSource) FlomoColors.AccentSoftBorder else FlomoColors.BorderLight,
+                                        RoundedCornerShape(6.dp),
+                                    )
+                                    .clickable { sourceMenuExpanded = true }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.FormatQuote,
+                                    contentDescription = "笔记来源",
+                                    tint = if (isCustomSource) FlomoColors.AccentDeep else FlomoColors.TextMuted,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = curSourceMeta.third,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (isCustomSource) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isCustomSource) FlomoColors.AccentDeep else FlomoColors.TextSecondary,
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = if (isCustomSource) FlomoColors.AccentDeep else FlomoColors.TextMuted,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = sourceMenuExpanded,
+                                onDismissRequest = { sourceMenuExpanded = false },
+                                containerColor = FlomoColors.BgCard,
+                            ) {
+                                MEMO_SOURCE_OPTIONS.forEach { (key, label, _) ->
+                                    val selected = memoSource == key
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = label,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selected) FlomoColors.AccentDeep else FlomoColors.TextPrimary,
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Check,
+                                                    contentDescription = null,
+                                                    tint = FlomoColors.AccentDeep,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            memoSource = key
+                                            sourceMenuExpanded = false
+                                            if (isPlainNewCapture) {
+                                                onSaveDraftSource(key)
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (isPlainNewCapture && (textField.text.isNotBlank() || newlyStaged.isNotEmpty())) {
                             Text(

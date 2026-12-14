@@ -9,8 +9,8 @@ use cooldog_server::repository::memory::MemoryRepository;
 use cooldog_server::routes::{build_router, AppState};
 use core_rs::embedding::EMBEDDING_DIM;
 use core_rs::{
-    CoolDogStore, CreateMemoInput, FlushSummary, ListMemosQuery, SyncClient, SyncClientConfig,
-    WebhookMemoRequest, WebhookMemoResponse,
+    CoolDogStore, CreateMemoInput, FlushSummary, ListMemosQuery, MemoSource, SyncClient,
+    SyncClientConfig, UpdateMemoInput, WebhookMemoRequest, WebhookMemoResponse,
 };
 use reqwest::StatusCode;
 use tempfile::TempDir;
@@ -253,4 +253,56 @@ async fn webhook_inline_embedding_and_daily_quota_fuse() {
     // Verify repo state still has pending memos ready for tomorrow
     let cloud_pending = srv.repo.get_cloud_memo(&body1.memo.id).await.unwrap();
     assert!(!cloud_pending.embedding_pending);
+}
+
+#[tokio::test]
+async fn memo_source_create_and_update_sync_across_devices() {
+    let srv = spawn_server(100).await;
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let store_a = Mutex::new(CoolDogStore::open_in_memory(dir_a.path()).unwrap());
+    let store_b = Mutex::new(CoolDogStore::open_in_memory(dir_b.path()).unwrap());
+    let cli_a = client_for(&srv.base_url, "Win-A");
+    let cli_b = client_for(&srv.base_url, "Android-B");
+
+    // Device A creates an excerpt memo and pushes
+    let created = store_a
+        .lock()
+        .unwrap()
+        .create_memo(CreateMemoInput {
+            content: "好的设计是尽可能少的设计 #设计".into(),
+            source: MemoSource::Excerpt,
+            ..Default::default()
+        })
+        .unwrap();
+    cli_a.sync_once(&store_a).await.unwrap();
+
+    // Device B pulls -> sees Excerpt
+    cli_b.sync_once(&store_b).await.unwrap();
+    let pulled = store_b.lock().unwrap().get_memo(&created.memo.id).unwrap();
+    assert_eq!(pulled.memo.source, MemoSource::Excerpt);
+
+    // Device B changes source to Manual and pushes
+    store_b
+        .lock()
+        .unwrap()
+        .update_memo(
+            &created.memo.id,
+            UpdateMemoInput {
+                source: Some(MemoSource::Manual),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    cli_b.sync_once(&store_b).await.unwrap();
+
+    // Device A pulls -> converges to Manual while preserving embedding
+    cli_a.sync_once(&store_a).await.unwrap();
+    let converged = store_a.lock().unwrap().get_memo(&created.memo.id).unwrap();
+    assert_eq!(converged.memo.source, MemoSource::Manual);
+    assert_eq!(
+        store_a.lock().unwrap().count_embedded_active_memos().unwrap(),
+        1
+    );
 }

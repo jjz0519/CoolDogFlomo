@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Sparkles, Check, EyeOff, Trash2, MessageSquarePlus, SlidersHorizontal } from "lucide-svelte";
-  import { api, type Attachment, type DailyReviewResult } from "../lib/api";
+  import { api, type Attachment, type DailyReviewResult, type MemoSource } from "../lib/api";
   import MemoCard from "./MemoCard.svelte";
   import MemoEditor from "./MemoEditor.svelte";
 
@@ -71,12 +71,13 @@
 
   async function submitAnnotation(
     parentId: string,
-    payload: { content: string; addedAttachmentIds: string[] }
+    payload: { content: string; addedAttachmentIds: string[]; source: MemoSource }
   ) {
     await api.createMemo({
       content: payload.content,
       annotation_of: parentId,
       attachment_ids: payload.addedAttachmentIds,
+      source: payload.source,
     });
     await api.markReviewed(parentId);
     annotatingId = null;

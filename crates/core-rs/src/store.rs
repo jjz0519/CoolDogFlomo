@@ -168,6 +168,9 @@ impl CoolDogStore {
         if input.is_starred {
             flags.is_starred = Some(now.clone());
         }
+        if input.source != MemoSource::Manual {
+            flags.source = Some(now.clone());
+        }
         let flags_json = serde_json::to_string(&flags)?;
 
         let tx = self.conn.unchecked_transaction()?;
@@ -402,6 +405,20 @@ impl CoolDogStore {
                 )?;
             }
             payload.insert("add_attachment_ids".into(), json!(add_ids));
+        }
+
+        if let Some(new_source) = input.source {
+            if new_source != existing.source {
+                let mut flags = existing.flag_updated_at.clone();
+                flags.source = Some(now.clone());
+                let flags_json = serde_json::to_string(&flags)?;
+                tx.execute(
+                    "UPDATE memos SET source = ?1, flag_updated_at = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![new_source.as_str(), flags_json, now, id],
+                )?;
+                payload.insert("source".into(), json!(new_source));
+                payload.insert("flag_updated_at".into(), json!(flags));
+            }
         }
 
         // Enforce the same non-empty invariant as create_memo.

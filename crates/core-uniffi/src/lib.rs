@@ -7,9 +7,9 @@ use core_rs::{
     validate_server_url, Attachment, CalendarStatsBundle, CoolDogStore, CoreError,
     CreateMemoInput, DailyReviewItem, DailyReviewResult, HeatmapDay, HybridSearchHit,
     HybridSearchMatchKind, HybridSearchResponse, ListMemosQuery, MemoDetail, MemoSortOrder,
-    MemoSummary, MemoViewFilter, MonthStats, OverviewStats, RandomWalkCandidatesResult, ReviewRule,
-    SyncClient, SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput, WalkCandidate,
-    WalkCandidateSource, YearStats, BUCKET_TIMEZONE,
+    MemoSource, MemoSummary, MemoViewFilter, MonthStats, OverviewStats, RandomWalkCandidatesResult,
+    ReviewRule, SyncClient, SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput,
+    WalkCandidate, WalkCandidateSource, YearStats, BUCKET_TIMEZONE,
 };
 use thiserror::Error;
 use tokio::runtime::{Builder as TokioBuilder, Runtime};
@@ -617,12 +617,17 @@ impl CoolDogClient {
         content: String,
         annotation_of: Option<String>,
         attachment_ids: Vec<String>,
+        source: Option<String>,
     ) -> Result<FfiMemoDetail, FfiError> {
         let guard = self.lock_store()?;
         let detail = guard.create_memo(CreateMemoInput {
             content,
             annotation_of,
             attachment_ids,
+            source: source
+                .as_deref()
+                .map(MemoSource::from_str_lossy)
+                .unwrap_or_default(),
             ..Default::default()
         })?;
         Ok(detail.into())
@@ -710,6 +715,7 @@ impl CoolDogClient {
         content: Option<String>,
         add_attachment_ids: Vec<String>,
         remove_attachment_ids: Vec<String>,
+        source: Option<String>,
     ) -> Result<FfiMemoDetail, FfiError> {
         let guard = self.lock_store()?;
         let detail = guard.update_memo(
@@ -718,6 +724,7 @@ impl CoolDogClient {
                 content,
                 add_attachment_ids,
                 remove_attachment_ids,
+                source: source.as_deref().map(MemoSource::from_str_lossy),
             },
         )?;
         Ok(detail.into())
@@ -1025,6 +1032,13 @@ impl CoolDogClient {
         Ok(enqueued as u32)
     }
 
+    pub fn reset_sync_cursors(&self) -> Result<(), FfiError> {
+        let _sync_guard = self.lock_sync_cycle()?;
+        let guard = self.lock_store()?;
+        guard.reset_sync_cursors()?;
+        Ok(())
+    }
+
     pub fn sync_once(
         &self,
         server_url: String,
@@ -1129,14 +1143,32 @@ mod tests {
                 "Android UniFFI 完整功能测试 #移动/安卓".into(),
                 None,
                 vec![staged.id.clone()],
+                Some("excerpt".into()),
             )
             .unwrap();
         assert_eq!(created.tags, vec!["移动", "移动/安卓"]);
         assert_eq!(created.attachments.len(), 1);
+        assert_eq!(created.source, "excerpt");
+
+        let updated_src = client
+            .update_memo(
+                created.id.clone(),
+                None,
+                vec![],
+                vec![],
+                Some("manual".into()),
+            )
+            .unwrap();
+        assert_eq!(updated_src.source, "manual");
 
         // Annotation
         let ann = client
-            .create_memo("补充批注 #复盘".into(), Some(created.id.clone()), vec![])
+            .create_memo(
+                "补充批注 #复盘".into(),
+                Some(created.id.clone()),
+                vec![],
+                None,
+            )
             .unwrap();
         assert_eq!(ann.annotation_of.as_deref(), Some(created.id.as_str()));
 
@@ -1188,8 +1220,9 @@ mod tests {
         assert!(!hres.semantic_used);
         assert_eq!(hres.hits.len(), 1);
 
-        // Pending sync count
+        // Pending sync count & cursor reset
         assert!(client.count_pending_sync().unwrap() > 0);
+        client.reset_sync_cursors().unwrap();
 
         // Soft delete -> Trash view -> Restore -> Purge
         client.soft_delete_memo(created.id.clone()).unwrap();

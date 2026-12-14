@@ -472,6 +472,9 @@ pub fn compute_memo_transition(
         if deleted_at.is_some() && flags.deleted_at.is_none() {
             flags.deleted_at = deleted_at.clone();
         }
+        if source != MemoSource::Manual && flags.source.is_none() {
+            flags.source = Some(created_at.clone());
+        }
 
         let is_active = deleted_at.is_none();
         let embedding_pending = is_active && !content.trim().is_empty();
@@ -648,6 +651,21 @@ pub fn compute_memo_transition(
             next.remote.deleted_at = incoming_del;
             next.remote.flag_updated_at.deleted_at =
                 incoming_flags.deleted_at.clone().or_else(|| Some(now_iso.to_string()));
+        }
+    }
+
+    if let Some(raw_source) = payload.get("source").and_then(|v| v.as_str()) {
+        let incoming_source = MemoSource::from_str_lossy(raw_source);
+        let incoming_ts = incoming_flags
+            .source
+            .as_deref()
+            .or_else(|| payload.get("updated_at").and_then(|v| v.as_str()));
+        if is_newer_ts(incoming_ts, next.remote.flag_updated_at.source.as_deref()) {
+            next.remote.source = incoming_source;
+            next.remote.flag_updated_at.source = incoming_flags
+                .source
+                .clone()
+                .or_else(|| Some(now_iso.to_string()));
         }
     }
 

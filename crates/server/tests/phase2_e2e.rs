@@ -815,6 +815,7 @@ async fn android_uniffi_client_bidirectional_sync_with_desktop() {
                 "手机端离线速记 #移动/随想".into(),
                 None,
                 vec![staged.id],
+                None,
             )
             .unwrap();
         assert!(android.count_pending_sync().unwrap() >= 2);

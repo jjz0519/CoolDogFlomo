@@ -94,8 +94,9 @@ class CoolDogRepository(
         content: String,
         annotationOf: String? = null,
         attachmentIds: List<String> = emptyList(),
+        source: String? = null,
     ): FfiMemoDetail = withContext(Dispatchers.IO) {
-        getClient().createMemo(content, annotationOf, attachmentIds)
+        getClient().createMemo(content, annotationOf, attachmentIds, source)
     }
 
     suspend fun updateMemo(
@@ -103,8 +104,9 @@ class CoolDogRepository(
         content: String?,
         addAttachmentIds: List<String> = emptyList(),
         removeAttachmentIds: List<String> = emptyList(),
+        source: String? = null,
     ): FfiMemoDetail = withContext(Dispatchers.IO) {
-        getClient().updateMemo(id, content, addAttachmentIds, removeAttachmentIds)
+        getClient().updateMemo(id, content, addAttachmentIds, removeAttachmentIds, source)
     }
 
     suspend fun togglePin(id: String): FfiMemoDetail =
@@ -336,6 +338,9 @@ class CoolDogRepository(
 
     suspend fun prepareFullResync(): UInt =
         withContext(Dispatchers.IO) { getClient().prepareFullResync() }
+
+    suspend fun resetSyncCursors() =
+        withContext(Dispatchers.IO) { getClient().resetSyncCursors() }
 
     suspend fun validateServerUrl(raw: String): String =
         withContext(Dispatchers.IO) { validateSyncServerUrl(raw) }

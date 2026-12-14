@@ -80,6 +80,7 @@ export interface UpdateMemoInput {
   content?: string;
   add_attachment_ids?: string[];
   remove_attachment_ids?: string[];
+  source?: MemoSource | null;
 }
 
 export type MemoViewFilter = "all" | "pinned_starred" | "trash";
@@ -250,6 +251,7 @@ export const api = {
         content: input.content ?? null,
         add_attachment_ids: input.add_attachment_ids ?? [],
         remove_attachment_ids: input.remove_attachment_ids ?? [],
+        source: input.source ?? null,
       },
     }),
 
@@ -393,7 +395,7 @@ export const api = {
     }),
   triggerSyncNow: () => invoke<SyncReport>("trigger_sync_now"),
   triggerFocusSync: () => invoke<void>("trigger_focus_sync"),
-  resetSyncCursors: () => invoke<void>("reset_sync_cursors"),
+  resetSyncCursors: () => invoke<SyncReport>("reset_sync_cursors"),
 };
 
 export function attachmentMediaUrl(id: string, thumb = false): string {

@@ -1056,12 +1056,8 @@ fn trigger_focus_sync(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-async fn reset_sync_cursors(state: State<'_, AppState>) -> Result<(), String> {
-    let _sync_guard = state.sync.lock_sync_cycle().await;
-    lock_store(&state)?.reset_sync_cursors().map_err(map_err)?;
-    drop(_sync_guard);
-    state.sync.request_focus_sync();
-    Ok(())
+async fn reset_sync_cursors(state: State<'_, AppState>) -> Result<SyncReport, String> {
+    state.sync.reset_cursors_and_sync().await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

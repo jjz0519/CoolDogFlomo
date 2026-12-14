@@ -503,3 +503,128 @@ fn daily_review_prev_reviewed_at_prevents_cross_device_drift() {
     assert_ne!(review_b.items[0].memo.memo.id, id_recent);
     assert_eq!(review_a.items[0].memo.memo.id, review_b.items[0].memo.memo.id);
 }
+
+#[test]
+fn update_memo_source_persists_and_enqueues_outbox() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+
+    let created = store
+        .create_memo(CreateMemoInput {
+            content: "读书摘录测试 #阅读".into(),
+            source: MemoSource::Excerpt,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(created.memo.source, MemoSource::Excerpt);
+    assert!(created.memo.flag_updated_at.source.is_some());
+
+    // Source-only update should persist and enqueue outbox without clearing existing embedding
+    let v = unit_vec(7, None);
+    store
+        .upsert_memo_embedding(&created.memo.id, &created.memo.content_hash, &v)
+        .unwrap();
+    let updated = store
+        .update_memo(
+            &created.memo.id,
+            UpdateMemoInput {
+                source: Some(MemoSource::Manual),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.memo.source, MemoSource::Manual);
+    assert_eq!(store.count_embedded_active_memos().unwrap(), 1);
+
+    let outbox = store.list_outbox(10).unwrap();
+    let last = outbox.last().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&last.payload_json).unwrap();
+    assert_eq!(payload["source"], "manual");
+    assert!(payload["flag_updated_at"]["source"].is_string());
+
+    // Filtering by source reflects the updated value
+    let excerpts = store
+        .list_memos(&ListMemosQuery {
+            source: Some(MemoSource::Excerpt),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(excerpts.is_empty());
+}
+
+#[test]
+fn schema_v4_to_v5_resets_memos_cursor_only_when_embeddings_missing() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("cooldog.db");
+
+    // 1. Create a DB with 1 memo and a memos sync cursor, WITHOUT embedding, downgraded to schema v4
+    {
+        let store = CoolDogStore::open(dir.path()).unwrap();
+        let m = store
+            .create_memo(CreateMemoInput {
+                content: "等待补齐向量的历史笔记".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut pull = SyncPullResponse::default();
+        pull.next_cursors.memos = core_rs::SyncCursor {
+            server_updated_at: Some("2026-12-14T10:00:00.000Z".into()),
+            last_id: Some(m.memo.id.clone()),
+        };
+        pull.next_cursors.tags = core_rs::SyncCursor {
+            server_updated_at: Some("2026-12-14T10:00:00.000Z".into()),
+            last_id: Some("tag1".into()),
+        };
+        store.apply_pull_response(&pull).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE schema_meta SET value = '4' WHERE key = 'version'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Reopen -> migrates v4 -> v5 -> memos cursor must be cleared, tags cursor preserved!
+    {
+        let store = CoolDogStore::open(dir.path()).unwrap();
+        let cursors = store.get_sync_cursors(0).unwrap();
+        assert_eq!(cursors.memos.server_updated_at, None);
+        assert_eq!(
+            cursors.tags.server_updated_at.as_deref(),
+            Some("2026-12-14T10:00:00.000Z")
+        );
+
+        // Now populate the embedding and restore a memos cursor, then simulate v4 -> v5 again
+        let memos = store.list_memos(&ListMemosQuery::default()).unwrap();
+        let m = &memos[0].memo;
+        store
+            .upsert_memo_embedding(&m.id, &m.content_hash, &unit_vec(12, None))
+            .unwrap();
+        let mut pull = SyncPullResponse::default();
+        pull.next_cursors.memos = core_rs::SyncCursor {
+            server_updated_at: Some("2026-12-14T11:00:00.000Z".into()),
+            last_id: Some(m.id.clone()),
+        };
+        store.apply_pull_response(&pull).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE schema_meta SET value = '4' WHERE key = 'version'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Reopen when all active non-empty memos ALREADY have embeddings -> memos cursor MUST be preserved!
+    {
+        let store = CoolDogStore::open(dir.path()).unwrap();
+        let cursors = store.get_sync_cursors(0).unwrap();
+        assert_eq!(
+            cursors.memos.server_updated_at.as_deref(),
+            Some("2026-12-14T11:00:00.000Z")
+        );
+    }
+}

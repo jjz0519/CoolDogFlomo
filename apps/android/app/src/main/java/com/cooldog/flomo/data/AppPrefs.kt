@@ -62,6 +62,11 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
             putString(KEY_CAPTURE_DRAFT_ATTACHMENTS, value.filter { it.isNotBlank() }.joinToString(","))
         }
 
+    /** Persisted memo source for the new quick-capture draft ("manual" | "excerpt" | "ai" | "api"). */
+    var captureDraftSource: String
+        get() = prefs.getString(KEY_CAPTURE_DRAFT_SOURCE, "manual") ?: "manual"
+        set(value) = prefs.edit { putString(KEY_CAPTURE_DRAFT_SOURCE, value.ifBlank { "manual" }) }
+
     fun getSyncConfig(): SyncSettingsConfig = SyncSettingsConfig(
         enabled = syncEnabled,
         serverUrl = serverUrl,
@@ -88,6 +93,7 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_CAPTURE_DRAFT = "capture_draft"
         private const val KEY_CAPTURE_DRAFT_ATTACHMENTS = "capture_draft_attachments"
+        private const val KEY_CAPTURE_DRAFT_SOURCE = "capture_draft_source"
 
         fun defaultDeviceName(): String {
             val model = Build.MODEL?.trim().orEmpty()

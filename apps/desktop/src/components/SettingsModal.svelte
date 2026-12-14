@@ -51,6 +51,7 @@
   let hasSyncToken = $state(false);
   let testingSync = $state(false);
   let syncingNow = $state(false);
+  let repullingCloud = $state(false);
   let testSuccessMsg = $state("");
   let togglingAutoLaunch = $state(false);
   let togglingTray = $state(false);
@@ -180,7 +181,7 @@
   }
 
   async function handleSyncNow() {
-    if (syncingNow) return;
+    if (syncingNow || repullingCloud) return;
     syncingNow = true;
     errorMsg = "";
     try {
@@ -193,6 +194,21 @@
       errorMsg = String(e);
     } finally {
       syncingNow = false;
+    }
+  }
+
+  async function handleRepullCloud() {
+    if (syncingNow || repullingCloud) return;
+    repullingCloud = true;
+    errorMsg = "";
+    try {
+      const report = await api.resetSyncCursors();
+      onToast(`已重新拉取云端数据：共同步 ${report.pulled_memos} 条卡片及语义向量`);
+      await onSaved();
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      repullingCloud = false;
     }
   }
 
@@ -524,10 +540,19 @@
           <button
             type="button"
             class="btn-secondary"
-            disabled={syncingNow || !syncStatus.configured}
+            disabled={syncingNow || repullingCloud || !syncStatus.configured}
             onclick={handleSyncNow}
           >
             <RefreshCw size={13} /> {syncingNow ? "同步中..." : "立即同步"}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary"
+            title="重置拉取游标并从云端重新拉取全部卡片与语义向量（不重推本地数据）"
+            disabled={syncingNow || repullingCloud || !syncStatus.configured}
+            onclick={handleRepullCloud}
+          >
+            <RotateCcw size={13} /> {repullingCloud ? "拉取中..." : "重新拉取云端"}
           </button>
           {#if syncStatus.pending_count > 0}
             <span class="sync-meta-hint">待推送：{syncStatus.pending_count} 条</span>

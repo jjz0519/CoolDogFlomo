@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Refresh
@@ -96,6 +97,7 @@ fun SettingsSheet(
     onSaveSyncSettings: suspend (enabled: Boolean, serverUrl: String, tokenInput: String, deviceName: String) -> Result<Unit>,
     onClearSyncToken: () -> Unit,
     onTriggerSyncNow: () -> Unit,
+    onTriggerRePullCloud: () -> Unit,
     onTriggerFullResync: () -> Unit,
     onSaveReviewRule: (FfiReviewRule) -> Unit,
     onSetLaunchToCapture: (Boolean) -> Unit,
@@ -381,16 +383,27 @@ fun SettingsSheet(
                             Text("立即同步", fontSize = 12.5.sp, color = FlomoColors.AccentDeep)
                         }
                         OutlinedButton(
-                            onClick = { confirmFullResync = true },
+                            onClick = onTriggerRePullCloud,
                             enabled = syncStatus.kind != SyncStatusKind.SYNCING,
                             border = BorderStroke(1.dp, FlomoColors.BorderLight),
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.weight(1f),
                         ) {
-                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("全量重同步", fontSize = 12.5.sp, color = FlomoColors.TextSecondary)
+                            Text("重新拉取云端", fontSize = 12.5.sp, color = FlomoColors.TextSecondary)
                         }
+                    }
+                    OutlinedButton(
+                        onClick = { confirmFullResync = true },
+                        enabled = syncStatus.kind != SyncStatusKind.SYNCING,
+                        border = BorderStroke(1.dp, FlomoColors.BorderLight),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("全量重同步（重推本地 + 重拉云端）", fontSize = 12.5.sp, color = FlomoColors.TextSecondary)
                     }
                 }
 

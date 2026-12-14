@@ -11,6 +11,8 @@ pub struct FlagUpdatedAt {
     pub review_excluded: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,8 +142,12 @@ pub struct CreateMemoInput {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateMemoInput {
     pub content: Option<String>,
+    #[serde(default)]
     pub add_attachment_ids: Vec<String>,
+    #[serde(default)]
     pub remove_attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub source: Option<MemoSource>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
