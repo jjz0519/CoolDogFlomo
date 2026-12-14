@@ -28,6 +28,7 @@ import uniffi.core_uniffi.FfiMonthStats
 import uniffi.core_uniffi.FfiOverviewStats
 import uniffi.core_uniffi.FfiReviewRule
 import uniffi.core_uniffi.FfiTagNode
+import uniffi.core_uniffi.FfiWalkCandidate
 import java.io.File
 
 enum class NavView {
@@ -68,6 +69,9 @@ data class MainUiState(
     val dailyReview: FfiDailyReviewResult? = null,
     val reviewRule: FfiReviewRule = FfiReviewRule(6u, "all", emptyList(), emptyList()),
     val walkTrail: List<FfiMemoDetail> = emptyList(),
+    val walkCandidates: List<FfiWalkCandidate> = emptyList(),
+    val walkCandidatesLoading: Boolean = false,
+    val walkUsedSemantic: Boolean = false,
     val walkFinished: Boolean = false,
     val walkExhausted: Boolean = false,
     val walkLoading: Boolean = false,
@@ -105,6 +109,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var refreshJob: Job? = null
     private var loadMoreJob: Job? = null
     private var heatmapNavJob: Job? = null
+    private var walkCandidatesJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -766,8 +771,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // Offline Random Walk (Phase 4b without Phase 3 dependency)
+    // Offline Semantic Random Walk
     // -------------------------------------------------------------------------
+
+    private fun loadWalkCandidates(excludeIds: List<String> = emptyList()) {
+        val st = _uiState.value
+        val curId = st.walkTrail.lastOrNull()?.id
+        if (curId == null) {
+            _uiState.update {
+                it.copy(
+                    walkCandidates = emptyList(),
+                    walkCandidatesLoading = false,
+                    walkUsedSemantic = false,
+                )
+            }
+            return
+        }
+        val visited = st.walkTrail.map { it.id }
+        walkCandidatesJob?.cancel()
+        _uiState.update { it.copy(walkCandidatesLoading = true) }
+        walkCandidatesJob = viewModelScope.launch {
+            runCatching {
+                repository.randomWalkCandidates(visited, excludeIds, curId, 3u)
+            }.onSuccess { res ->
+                _uiState.update {
+                    it.copy(
+                        walkCandidates = res.candidates,
+                        walkUsedSemantic = res.usedSemantic,
+                        walkExhausted = res.exhausted,
+                        walkCandidatesLoading = false,
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _uiState.update { it.copy(walkCandidatesLoading = false) }
+                showToast("灵感推荐加载失败：${err.message}")
+            }
+        }
+    }
 
     fun walkNextHop() {
         val st = _uiState.value
@@ -778,7 +819,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val currentId = st.walkTrail.lastOrNull()?.id
             runCatching { repository.randomWalkNext(visited, currentId) }.onSuccess { next ->
                 if (next == null) {
-                    _uiState.update { it.copy(walkExhausted = true, walkLoading = false) }
+                    _uiState.update {
+                        it.copy(
+                            walkExhausted = true,
+                            walkLoading = false,
+                            walkCandidates = emptyList(),
+                        )
+                    }
                     showToast("已走完所有不重复的卡片")
                 } else {
                     _uiState.update { cur ->
@@ -794,6 +841,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             walkLoading = false,
                         )
                     }
+                    loadWalkCandidates()
                 }
             }.onFailure { err ->
                 _uiState.update { it.copy(walkLoading = false) }
@@ -802,14 +850,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun walkSelectCandidate(candidate: FfiWalkCandidate) {
+        val st = _uiState.value
+        if (st.walkLoading) return
+        _uiState.update { cur ->
+            val nextTrail = if (cur.walkTrail.any { it.id == candidate.memo.id }) {
+                cur.walkTrail
+            } else {
+                cur.walkTrail + candidate.memo
+            }
+            cur.copy(
+                walkTrail = nextTrail,
+                walkFinished = false,
+                walkExhausted = false,
+            )
+        }
+        loadWalkCandidates()
+    }
+
+    fun refreshWalkCandidates() {
+        val st = _uiState.value
+        if (st.walkCandidatesLoading) return
+        val excludeIds = st.walkCandidates.map { it.memo.id }
+        loadWalkCandidates(excludeIds)
+    }
+
     fun setWalkFinished(finished: Boolean) {
         _uiState.update { it.copy(walkFinished = finished) }
     }
 
     fun restartWalk() {
+        walkCandidatesJob?.cancel()
         _uiState.update {
             it.copy(
                 walkTrail = emptyList(),
+                walkCandidates = emptyList(),
+                walkCandidatesLoading = false,
+                walkUsedSemantic = false,
                 walkFinished = false,
                 walkExhausted = false,
             )
@@ -832,9 +909,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return runCatching {
             repository.createMemo(body, null, emptyList())
             syncCoordinator.notifyLocalWrite()
+            walkCandidatesJob?.cancel()
             _uiState.update {
                 it.copy(
                     walkTrail = emptyList(),
+                    walkCandidates = emptyList(),
+                    walkCandidatesLoading = false,
+                    walkUsedSemantic = false,
                     walkFinished = false,
                     walkExhausted = false,
                 )

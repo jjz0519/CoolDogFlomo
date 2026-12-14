@@ -790,6 +790,10 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -845,6 +849,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_get_tag_tree(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_core_uniffi_fn_method_cooldogclient_hybrid_search(`ptr`: Pointer,`query`: RustBuffer.ByValue,`serverUrl`: RustBuffer.ByValue,`masterToken`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`enableSemantic`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_list_memos(`ptr`: Pointer,`query`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_mark_reviewed(`ptr`: Pointer,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -853,6 +859,8 @@ internal interface UniffiLib : Library {
     ): Int
     fun uniffi_core_uniffi_fn_method_cooldogclient_purge_memo(`ptr`: Pointer,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_core_uniffi_fn_method_cooldogclient_random_walk_candidates(`ptr`: Pointer,`visitedIds`: RustBuffer.ByValue,`excludeIds`: RustBuffer.ByValue,`currentId`: RustBuffer.ByValue,`count`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_random_walk_next(`ptr`: Pointer,`visitedIds`: RustBuffer.ByValue,`currentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_core_uniffi_fn_method_cooldogclient_read_attachment_bytes(`ptr`: Pointer,`id`: RustBuffer.ByValue,`thumb`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -1035,6 +1043,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_get_tag_tree(
     ): Short
+    fun uniffi_core_uniffi_checksum_method_cooldogclient_hybrid_search(
+    ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_list_memos(
     ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_mark_reviewed(
@@ -1042,6 +1052,8 @@ internal interface UniffiLib : Library {
     fun uniffi_core_uniffi_checksum_method_cooldogclient_prepare_full_resync(
     ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_purge_memo(
+    ): Short
+    fun uniffi_core_uniffi_checksum_method_cooldogclient_random_walk_candidates(
     ): Short
     fun uniffi_core_uniffi_checksum_method_cooldogclient_random_walk_next(
     ): Short
@@ -1144,6 +1156,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_get_tag_tree() != 10992.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_hybrid_search() != 17377.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_list_memos() != 29612.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1154,6 +1169,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_purge_memo() != 61114.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_random_walk_candidates() != 2257.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_core_uniffi_checksum_method_cooldogclient_random_walk_next() != 56814.toShort()) {
@@ -1337,6 +1355,29 @@ public object FfiConverterULong: FfiConverter<ULong, Long> {
 
     override fun write(value: ULong, buf: ByteBuffer) {
         buf.putLong(value.toLong())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterFloat: FfiConverter<Float, Float> {
+    override fun lift(value: Float): Float {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Float {
+        return buf.getFloat()
+    }
+
+    override fun lower(value: Float): Float {
+        return value
+    }
+
+    override fun allocationSize(value: Float) = 4UL
+
+    override fun write(value: Float, buf: ByteBuffer) {
+        buf.putFloat(value)
     }
 }
 
@@ -1637,6 +1678,8 @@ public interface CoolDogClientInterface {
     
     fun `getTagTree`(): List<FfiTagNode>
     
+    fun `hybridSearch`(`query`: FfiListMemosQuery, `serverUrl`: kotlin.String?, `masterToken`: kotlin.String?, `deviceName`: kotlin.String?, `enableSemantic`: kotlin.Boolean): FfiHybridSearchResponse
+    
     fun `listMemos`(`query`: FfiListMemosQuery): List<FfiMemoDetail>
     
     fun `markReviewed`(`id`: kotlin.String): FfiMemoDetail
@@ -1644,6 +1687,8 @@ public interface CoolDogClientInterface {
     fun `prepareFullResync`(): kotlin.UInt
     
     fun `purgeMemo`(`id`: kotlin.String)
+    
+    fun `randomWalkCandidates`(`visitedIds`: List<kotlin.String>, `excludeIds`: List<kotlin.String>, `currentId`: kotlin.String?, `count`: kotlin.UInt): FfiRandomWalkCandidatesResult
     
     fun `randomWalkNext`(`visitedIds`: List<kotlin.String>, `currentId`: kotlin.String?): FfiMemoDetail?
     
@@ -1956,6 +2001,19 @@ open class CoolDogClient: Disposable, AutoCloseable, CoolDogClientInterface {
     
 
     
+    @Throws(FfiException::class)override fun `hybridSearch`(`query`: FfiListMemosQuery, `serverUrl`: kotlin.String?, `masterToken`: kotlin.String?, `deviceName`: kotlin.String?, `enableSemantic`: kotlin.Boolean): FfiHybridSearchResponse {
+            return FfiConverterTypeFfiHybridSearchResponse.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_core_uniffi_fn_method_cooldogclient_hybrid_search(
+        it, FfiConverterTypeFfiListMemosQuery.lower(`query`),FfiConverterOptionalString.lower(`serverUrl`),FfiConverterOptionalString.lower(`masterToken`),FfiConverterOptionalString.lower(`deviceName`),FfiConverterBoolean.lower(`enableSemantic`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `listMemos`(`query`: FfiListMemosQuery): List<FfiMemoDetail> {
             return FfiConverterSequenceTypeFfiMemoDetail.lift(
     callWithPointer {
@@ -2004,6 +2062,19 @@ open class CoolDogClient: Disposable, AutoCloseable, CoolDogClientInterface {
 }
     }
     
+    
+
+    
+    @Throws(FfiException::class)override fun `randomWalkCandidates`(`visitedIds`: List<kotlin.String>, `excludeIds`: List<kotlin.String>, `currentId`: kotlin.String?, `count`: kotlin.UInt): FfiRandomWalkCandidatesResult {
+            return FfiConverterTypeFfiRandomWalkCandidatesResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_core_uniffi_fn_method_cooldogclient_random_walk_candidates(
+        it, FfiConverterSequenceString.lower(`visitedIds`),FfiConverterSequenceString.lower(`excludeIds`),FfiConverterOptionalString.lower(`currentId`),FfiConverterUInt.lower(`count`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -2500,6 +2571,89 @@ public object FfiConverterTypeFfiHeatmapDay: FfiConverterRustBuffer<FfiHeatmapDa
 
 
 
+data class FfiHybridSearchHit (
+    var `memo`: FfiMemoDetail, 
+    /**
+     * `"keyword"` | `"semantic"` | `"both"`
+     */
+    var `matchKind`: kotlin.String, 
+    var `semanticScore`: kotlin.Float?, 
+    var `rrfScore`: kotlin.Float
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHybridSearchHit: FfiConverterRustBuffer<FfiHybridSearchHit> {
+    override fun read(buf: ByteBuffer): FfiHybridSearchHit {
+        return FfiHybridSearchHit(
+            FfiConverterTypeFfiMemoDetail.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalFloat.read(buf),
+            FfiConverterFloat.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiHybridSearchHit) = (
+            FfiConverterTypeFfiMemoDetail.allocationSize(value.`memo`) +
+            FfiConverterString.allocationSize(value.`matchKind`) +
+            FfiConverterOptionalFloat.allocationSize(value.`semanticScore`) +
+            FfiConverterFloat.allocationSize(value.`rrfScore`)
+    )
+
+    override fun write(value: FfiHybridSearchHit, buf: ByteBuffer) {
+            FfiConverterTypeFfiMemoDetail.write(value.`memo`, buf)
+            FfiConverterString.write(value.`matchKind`, buf)
+            FfiConverterOptionalFloat.write(value.`semanticScore`, buf)
+            FfiConverterFloat.write(value.`rrfScore`, buf)
+    }
+}
+
+
+
+data class FfiHybridSearchResponse (
+    var `hits`: List<FfiHybridSearchHit>, 
+    var `semanticUsed`: kotlin.Boolean, 
+    var `semanticFallbackReason`: kotlin.String?, 
+    var `embeddedMemoCount`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHybridSearchResponse: FfiConverterRustBuffer<FfiHybridSearchResponse> {
+    override fun read(buf: ByteBuffer): FfiHybridSearchResponse {
+        return FfiHybridSearchResponse(
+            FfiConverterSequenceTypeFfiHybridSearchHit.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiHybridSearchResponse) = (
+            FfiConverterSequenceTypeFfiHybridSearchHit.allocationSize(value.`hits`) +
+            FfiConverterBoolean.allocationSize(value.`semanticUsed`) +
+            FfiConverterOptionalString.allocationSize(value.`semanticFallbackReason`) +
+            FfiConverterUInt.allocationSize(value.`embeddedMemoCount`)
+    )
+
+    override fun write(value: FfiHybridSearchResponse, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFfiHybridSearchHit.write(value.`hits`, buf)
+            FfiConverterBoolean.write(value.`semanticUsed`, buf)
+            FfiConverterOptionalString.write(value.`semanticFallbackReason`, buf)
+            FfiConverterUInt.write(value.`embeddedMemoCount`, buf)
+    }
+}
+
+
+
 data class FfiListMemosQuery (
     /**
      * `"all"` | `"pinned_starred"` | `"trash"`
@@ -2858,6 +3012,42 @@ public object FfiConverterTypeFfiParseResult: FfiConverterRustBuffer<FfiParseRes
 
 
 
+data class FfiRandomWalkCandidatesResult (
+    var `candidates`: List<FfiWalkCandidate>, 
+    var `usedSemantic`: kotlin.Boolean, 
+    var `exhausted`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRandomWalkCandidatesResult: FfiConverterRustBuffer<FfiRandomWalkCandidatesResult> {
+    override fun read(buf: ByteBuffer): FfiRandomWalkCandidatesResult {
+        return FfiRandomWalkCandidatesResult(
+            FfiConverterSequenceTypeFfiWalkCandidate.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRandomWalkCandidatesResult) = (
+            FfiConverterSequenceTypeFfiWalkCandidate.allocationSize(value.`candidates`) +
+            FfiConverterBoolean.allocationSize(value.`usedSemantic`) +
+            FfiConverterBoolean.allocationSize(value.`exhausted`)
+    )
+
+    override fun write(value: FfiRandomWalkCandidatesResult, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFfiWalkCandidate.write(value.`candidates`, buf)
+            FfiConverterBoolean.write(value.`usedSemantic`, buf)
+            FfiConverterBoolean.write(value.`exhausted`, buf)
+    }
+}
+
+
+
 data class FfiReviewRule (
     var `dailyCount`: kotlin.UInt, 
     var `range`: kotlin.String, 
@@ -3009,6 +3199,45 @@ public object FfiConverterTypeFfiTagNode: FfiConverterRustBuffer<FfiTagNode> {
             FfiConverterUInt.write(value.`count`, buf)
             FfiConverterBoolean.write(value.`isPinned`, buf)
             FfiConverterSequenceTypeFfiTagNode.write(value.`children`, buf)
+    }
+}
+
+
+
+data class FfiWalkCandidate (
+    var `memo`: FfiMemoDetail, 
+    /**
+     * `"semantic"` | `"random"`
+     */
+    var `source`: kotlin.String, 
+    var `similarity`: kotlin.Float?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWalkCandidate: FfiConverterRustBuffer<FfiWalkCandidate> {
+    override fun read(buf: ByteBuffer): FfiWalkCandidate {
+        return FfiWalkCandidate(
+            FfiConverterTypeFfiMemoDetail.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalFloat.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiWalkCandidate) = (
+            FfiConverterTypeFfiMemoDetail.allocationSize(value.`memo`) +
+            FfiConverterString.allocationSize(value.`source`) +
+            FfiConverterOptionalFloat.allocationSize(value.`similarity`)
+    )
+
+    override fun write(value: FfiWalkCandidate, buf: ByteBuffer) {
+            FfiConverterTypeFfiMemoDetail.write(value.`memo`, buf)
+            FfiConverterString.write(value.`source`, buf)
+            FfiConverterOptionalFloat.write(value.`similarity`, buf)
     }
 }
 
@@ -3227,6 +3456,38 @@ public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
         } else {
             buf.put(1)
             FfiConverterUInt.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalFloat: FfiConverterRustBuffer<kotlin.Float?> {
+    override fun read(buf: ByteBuffer): kotlin.Float? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterFloat.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Float?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterFloat.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Float?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterFloat.write(value, buf)
         }
     }
 }
@@ -3505,6 +3766,34 @@ public object FfiConverterSequenceTypeFfiHeatmapDay: FfiConverterRustBuffer<List
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiHybridSearchHit: FfiConverterRustBuffer<List<FfiHybridSearchHit>> {
+    override fun read(buf: ByteBuffer): List<FfiHybridSearchHit> {
+        val len = buf.getInt()
+        return List<FfiHybridSearchHit>(len) {
+            FfiConverterTypeFfiHybridSearchHit.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiHybridSearchHit>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiHybridSearchHit.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiHybridSearchHit>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiHybridSearchHit.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiMemoDetail: FfiConverterRustBuffer<List<FfiMemoDetail>> {
     override fun read(buf: ByteBuffer): List<FfiMemoDetail> {
         val len = buf.getInt()
@@ -3607,6 +3896,34 @@ public object FfiConverterSequenceTypeFfiTagNode: FfiConverterRustBuffer<List<Ff
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiTagNode.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiWalkCandidate: FfiConverterRustBuffer<List<FfiWalkCandidate>> {
+    override fun read(buf: ByteBuffer): List<FfiWalkCandidate> {
+        val len = buf.getInt()
+        return List<FfiWalkCandidate>(len) {
+            FfiConverterTypeFfiWalkCandidate.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiWalkCandidate>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiWalkCandidate.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiWalkCandidate>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiWalkCandidate.write(it, buf)
         }
     }
 }

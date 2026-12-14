@@ -50,16 +50,19 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.theme.FlomoColors
 import kotlinx.coroutines.delay
 import uniffi.core_uniffi.FfiAttachment
+import uniffi.core_uniffi.FfiHybridSearchHit
 import uniffi.core_uniffi.FfiListMemosQuery
 import uniffi.core_uniffi.FfiMemoDetail
 import uniffi.core_uniffi.FfiTagNode
 import java.time.LocalDate
+import kotlin.math.roundToInt
 
 private val ISO_DATE_RE = Regex("""^\d{4}-\d{2}-\d{2}$""")
 
@@ -133,8 +136,12 @@ fun SearchSheet(
     var sortOrder by remember { mutableStateOf(initialSort) }
     var showAdvanced by remember { mutableStateOf(initialDateFrom != null || initialDateTo != null || initialTags.isNotEmpty()) }
 
-    var results by remember { mutableStateOf<List<FfiMemoDetail>>(emptyList()) }
+    var hits by remember { mutableStateOf<List<FfiHybridSearchHit>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
+    var semanticLoading by remember { mutableStateOf(false) }
+    var semanticUsed by remember { mutableStateOf(false) }
+    var fallbackReason by remember { mutableStateOf<String?>(null) }
+    var embeddedCount by remember { mutableStateOf(0u) }
     val allTags = remember(tagTree) { flattenTagPaths(tagTree) }
 
     val (validDateFrom, dateFromError) = remember(dateFrom) { parseValidatedIsoDate(dateFrom) }
@@ -154,6 +161,9 @@ fun SearchSheet(
         runCatching { focusRequester.requestFocus() }
     }
 
+    // Dual-track debounced hybrid search:
+    // Track A (120ms): instant local FTS5 results
+    // Track B (+280ms = 400ms total): remote query embedding + local int8 cosine RRF reranking
     LaunchedEffect(
         query,
         selectedTags.toList(),
@@ -165,28 +175,54 @@ fun SearchSheet(
         sortOrder,
         dataRevision,
     ) {
+        semanticUsed = false
+        fallbackReason = null
+        semanticLoading = false
+
         delay(120)
         if (dateRangeError != null) return@LaunchedEffect
-        searching = true
-        results = runCatching {
-            repository.listMemos(
-                FfiListMemosQuery(
-                    view = "all",
-                    tags = selectedTags.toList(),
-                    date = null,
-                    dateFrom = validDateFrom,
-                    dateTo = validDateTo,
-                    hasAttachments = if (hasAttachments) true else null,
-                    isStarred = if (starredOnly) true else null,
-                    isPinned = null,
-                    sort = sortOrder,
-                    search = query.trim().ifEmpty { null },
-                    limit = 100u,
-                    offset = null,
-                )
-            )
-        }.getOrDefault(emptyList())
+
+        val trimmed = query.trim()
+        val ffiQuery = FfiListMemosQuery(
+            view = "all",
+            tags = selectedTags.toList(),
+            date = null,
+            dateFrom = validDateFrom,
+            dateTo = validDateTo,
+            hasAttachments = if (hasAttachments) true else null,
+            isStarred = if (starredOnly) true else null,
+            isPinned = null,
+            sort = sortOrder,
+            search = trimmed.ifEmpty { null },
+            limit = 60u,
+            offset = null,
+        )
+
+        searching = hits.isEmpty()
+        val kwResp = runCatching { repository.hybridSearch(ffiQuery, enableSemantic = false) }.getOrNull()
+        if (kwResp != null) {
+            hits = kwResp.hits
+            embeddedCount = kwResp.embeddedMemoCount
+        } else {
+            hits = emptyList()
+        }
         searching = false
+
+        if (trimmed.isNotEmpty()) {
+            delay(280)
+            semanticLoading = true
+            val semResp = runCatching { repository.hybridSearch(ffiQuery, enableSemantic = true) }.getOrNull()
+            if (semResp != null) {
+                hits = semResp.hits
+                semanticUsed = semResp.semanticUsed
+                fallbackReason = semResp.semanticFallbackReason
+                embeddedCount = semResp.embeddedMemoCount
+            } else {
+                semanticUsed = false
+                fallbackReason = "离线或云端暂不可用，已降级为本地 FTS5"
+            }
+            semanticLoading = false
+        }
     }
 
     Column(
@@ -214,7 +250,7 @@ fun SearchSheet(
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
-                        placeholder = { Text("本地全文搜索卡片...", fontSize = 14.sp, color = FlomoColors.TextMuted) },
+                        placeholder = { Text("关键词或语义搜索卡片...", fontSize = 14.sp, color = FlomoColors.TextMuted) },
                         singleLine = true,
                         leadingIcon = {
                             Icon(Icons.Outlined.Search, contentDescription = null, tint = FlomoColors.TextMuted, modifier = Modifier.size(18.dp))
@@ -391,6 +427,14 @@ fun SearchSheet(
                 }
 
                 HorizontalDivider(color = FlomoColors.BorderLight)
+                val statusLabel = when {
+                    query.trim().isEmpty() ->
+                        if (embeddedCount > 0u) "本地已索引 $embeddedCount 条向量" else "本地 FTS5 检索"
+                    semanticLoading -> "语义融合重排中..."
+                    semanticUsed -> "混合检索 · FTS5 + 语义"
+                    !fallbackReason.isNullOrBlank() -> fallbackReason!!
+                    else -> "本地 FTS5 检索"
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -400,21 +444,24 @@ fun SearchSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (searching) "搜索中..." else "共 ${results.size} 条本地匹配结果",
+                        text = if (searching) "搜索中..." else "共 ${hits.size} 条匹配结果",
                         fontSize = 11.5.sp,
                         color = FlomoColors.TextSecondary,
                     )
                     Text(
-                        text = "本地 FTS5 检索（语义搜索待阶段 3）",
+                        text = statusLabel,
                         fontSize = 11.sp,
-                        color = FlomoColors.TextMuted,
+                        color = if (semanticUsed) FlomoColors.AccentDeep else FlomoColors.TextMuted,
+                        fontWeight = if (semanticUsed) FontWeight.Medium else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
         }
 
         // Results list
-        if (results.isEmpty() && !searching) {
+        if (hits.isEmpty() && !searching) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -426,42 +473,77 @@ fun SearchSheet(
                 )
             }
         } else {
+            val showBadges = query.trim().isNotEmpty()
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(results, key = { it.id }) { memo ->
-                    MemoCard(
-                        memo = memo,
-                        repository = repository,
-                        fontScale = fontScale,
-                        highlightKeyword = query.trim(),
-                        onTagClick = { tag ->
-                            onDismiss()
-                            onTagClick(tag)
-                        },
-                        onJumpMemo = { id ->
-                            onDismiss()
-                            onJumpMemo(id)
-                        },
-                        onUrlClick = onUrlClick,
-                        onOpenLightbox = onOpenLightbox,
-                        onEdit = { m ->
-                            onDismiss()
-                            onEdit(m)
-                        },
-                        onAnnotate = { m ->
-                            onDismiss()
-                            onAnnotate(m)
-                        },
-                        onTogglePin = onTogglePin,
-                        onToggleStar = onToggleStar,
-                        onSoftDelete = onSoftDelete,
-                        onRestore = {},
-                        onPurge = {},
-                        onToast = onToast,
-                    )
+                items(hits, key = { it.memo.id }) { hit ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (showBadges) {
+                            val (badgeText, badgeBg, badgeFg) = when (hit.matchKind) {
+                                "both" -> Triple("混合匹配", FlomoColors.AccentSoft, FlomoColors.AccentDeep)
+                                "semantic" -> {
+                                    val pct = hit.semanticScore?.let {
+                                        " ${(it.coerceIn(0f, 1f) * 100f).roundToInt()}%"
+                                    }.orEmpty()
+                                    Triple("语义关联$pct", Color(0xFFEEF2FF), Color(0xFF4338CA))
+                                }
+                                else -> Triple("关键词", Color(0xFFF1F5F9), Color(0xFF475569))
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(99.dp))
+                                        .background(badgeBg)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = badgeText,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = badgeFg,
+                                    )
+                                }
+                            }
+                        }
+                        MemoCard(
+                            memo = hit.memo,
+                            repository = repository,
+                            fontScale = fontScale,
+                            highlightKeyword = query.trim(),
+                            onTagClick = { tag ->
+                                onDismiss()
+                                onTagClick(tag)
+                            },
+                            onJumpMemo = { id ->
+                                onDismiss()
+                                onJumpMemo(id)
+                            },
+                            onUrlClick = onUrlClick,
+                            onOpenLightbox = onOpenLightbox,
+                            onEdit = { m ->
+                                onDismiss()
+                                onEdit(m)
+                            },
+                            onAnnotate = { m ->
+                                onDismiss()
+                                onAnnotate(m)
+                            },
+                            onTogglePin = onTogglePin,
+                            onToggleStar = onToggleStar,
+                            onSoftDelete = onSoftDelete,
+                            onRestore = {},
+                            onPurge = {},
+                            onToast = onToast,
+                        )
+                    }
                 }
             }
         }

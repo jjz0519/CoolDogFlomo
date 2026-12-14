@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Refresh
@@ -35,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,17 +59,24 @@ import com.cooldog.flomo.util.TimeFormat
 import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiAttachment
 import uniffi.core_uniffi.FfiMemoDetail
+import uniffi.core_uniffi.FfiWalkCandidate
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RandomWalkScreen(
     trail: List<FfiMemoDetail>,
+    candidates: List<FfiWalkCandidate>,
+    candidatesLoading: Boolean,
+    usedSemantic: Boolean,
     finished: Boolean,
     exhausted: Boolean,
     loading: Boolean,
     repository: CoolDogRepository,
     fontScale: Float,
     onNextHop: () -> Unit,
+    onSelectCandidate: (FfiWalkCandidate) -> Unit,
+    onRefreshCandidates: () -> Unit,
     onFinish: (Boolean) -> Unit,
     onRestart: () -> Unit,
     onSavePostcard: suspend (String) -> Result<Unit>,
@@ -119,7 +128,7 @@ fun RandomWalkScreen(
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "当前为离线跨标签、跨日期随机游走模式（阶段 3 接入云端向量后将升级为语义近邻推荐）。",
+                        text = "完全离线的本地语义近邻推荐，跨日期、跨标签串联沉睡的历史灵感。",
                         fontSize = 12.sp,
                         color = FlomoColors.TextMuted,
                     )
@@ -140,24 +149,24 @@ fun RandomWalkScreen(
                                 }
                             }
                             !finished -> {
-                                Button(
+                                OutlinedButton(
                                     onClick = onNextHop,
                                     enabled = !loading && !exhausted,
-                                    colors = ButtonDefaults.buttonColors(containerColor = FlomoColors.Accent),
+                                    border = BorderStroke(1.dp, FlomoColors.BorderLight),
                                     shape = RoundedCornerShape(8.dp),
                                 ) {
                                     Icon(Icons.Outlined.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("下一站灵感", fontWeight = FontWeight.SemiBold)
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("随机跳", color = FlomoColors.TextSecondary)
                                 }
-                                OutlinedButton(
+                                Button(
                                     onClick = { onFinish(true) },
-                                    border = BorderStroke(1.dp, FlomoColors.BorderLight),
+                                    colors = ButtonDefaults.buttonColors(containerColor = FlomoColors.Accent),
                                     shape = RoundedCornerShape(8.dp),
                                 ) {
                                     Icon(Icons.Outlined.Flag, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(5.dp))
-                                    Text("结束结算", color = FlomoColors.TextSecondary)
+                                    Text("结束结算", fontWeight = FontWeight.SemiBold)
                                 }
                             }
                             else -> {
@@ -210,7 +219,7 @@ fun RandomWalkScreen(
                             )
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                text = "系统会自动避开同一天和相同标签，为你挑选下一张历史卡片。",
+                                text = "系统会避开同一天和相同标签，基于本地 256 维向量为你实时推荐下一站灵感。",
                                 fontSize = 13.sp,
                                 color = FlomoColors.TextMuted,
                                 textAlign = TextAlign.Center,
@@ -425,6 +434,151 @@ fun RandomWalkScreen(
                         onPurge = {},
                         onToast = onToast,
                     )
+                }
+
+                // Semantic / Cross-tag Next-Hop Recommendations (2-3 cards)
+                if (!exhausted) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = FlomoColors.AccentDeep,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = "下一站灵感推荐",
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = FlomoColors.TextPrimary,
+                                    )
+                                    Text(
+                                        text = if (usedSemantic) "语义近邻" else "跨界偶遇",
+                                        fontSize = 11.sp,
+                                        color = FlomoColors.TextMuted,
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        onClick = onRefreshCandidates,
+                                        enabled = !candidatesLoading && candidates.isNotEmpty(),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(3.dp))
+                                        Text("换一批", fontSize = 12.sp)
+                                    }
+                                    TextButton(
+                                        onClick = onNextHop,
+                                        enabled = !loading && !exhausted,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Icon(Icons.Outlined.Shuffle, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(3.dp))
+                                        Text("随机跳", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+
+                            if (candidatesLoading && candidates.isEmpty()) {
+                                Text(
+                                    text = "正在计算下一站推荐...",
+                                    fontSize = 12.5.sp,
+                                    color = FlomoColors.TextMuted,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                                )
+                            } else {
+                                candidates.forEach { cand ->
+                                    val isSemantic = cand.source == "semantic"
+                                    val badgeLabel = if (isSemantic) {
+                                        val pct = cand.similarity?.let {
+                                            " · ${(it.coerceIn(0f, 1f) * 100f).roundToInt()}%"
+                                        }.orEmpty()
+                                        "语义关联$pct"
+                                    } else {
+                                        "跨界偶遇"
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = FlomoColors.BgCard,
+                                        border = BorderStroke(1.dp, FlomoColors.BorderCard),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onSelectCandidate(cand) },
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = TimeFormat.formatShortDate(cand.memo.createdAt),
+                                                    fontSize = 11.5.sp,
+                                                    color = FlomoColors.TextMuted,
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(99.dp))
+                                                        .background(
+                                                            if (isSemantic) FlomoColors.AccentSoft else Color(0xFFF1F5F9)
+                                                        )
+                                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                                ) {
+                                                    Text(
+                                                        text = badgeLabel,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = if (isSemantic) FlomoColors.AccentDeep else Color(0xFF475569),
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = cand.memo.content.replace("\n", " ").trim().ifBlank { "(图片卡片)" },
+                                                fontSize = (13.5f * fontScale).sp,
+                                                lineHeight = (20f * fontScale).sp,
+                                                color = FlomoColors.TextPrimary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (cand.memo.tags.isNotEmpty()) {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    cand.memo.tags.take(2).forEach { tag ->
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(4.dp))
+                                                                .background(FlomoColors.AccentSoft)
+                                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = "#$tag",
+                                                                fontSize = 11.sp,
+                                                                color = FlomoColors.AccentDeep,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (trail.size > 1) {

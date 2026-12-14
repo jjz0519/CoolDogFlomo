@@ -5,9 +5,11 @@ use std::sync::{Mutex, OnceLock};
 use core_rs::{
     parse_content, process_and_save_image, sanitize_image_mime, validate_safe_id,
     validate_server_url, Attachment, CalendarStatsBundle, CoolDogStore, CoreError,
-    CreateMemoInput, DailyReviewItem, DailyReviewResult, HeatmapDay, ListMemosQuery, MemoDetail,
-    MemoSortOrder, MemoSummary, MemoViewFilter, MonthStats, OverviewStats, ReviewRule, SyncClient,
-    SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput, YearStats, BUCKET_TIMEZONE,
+    CreateMemoInput, DailyReviewItem, DailyReviewResult, HeatmapDay, HybridSearchHit,
+    HybridSearchMatchKind, HybridSearchResponse, ListMemosQuery, MemoDetail, MemoSortOrder,
+    MemoSummary, MemoViewFilter, MonthStats, OverviewStats, RandomWalkCandidatesResult, ReviewRule,
+    SyncClient, SyncClientConfig, SyncReport, TagTreeNode, UpdateMemoInput, WalkCandidate,
+    WalkCandidateSource, YearStats, BUCKET_TIMEZONE,
 };
 use thiserror::Error;
 use tokio::runtime::{Builder as TokioBuilder, Runtime};
@@ -408,6 +410,91 @@ impl From<DailyReviewResult> for FfiDailyReviewResult {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHybridSearchHit {
+    pub memo: FfiMemoDetail,
+    /// `"keyword"` | `"semantic"` | `"both"`
+    pub match_kind: String,
+    pub semantic_score: Option<f32>,
+    pub rrf_score: f32,
+}
+
+impl From<HybridSearchHit> for FfiHybridSearchHit {
+    fn from(h: HybridSearchHit) -> Self {
+        let match_kind = match h.match_kind {
+            HybridSearchMatchKind::Keyword => "keyword",
+            HybridSearchMatchKind::Semantic => "semantic",
+            HybridSearchMatchKind::Both => "both",
+        }
+        .to_string();
+        Self {
+            memo: h.memo.into(),
+            match_kind,
+            semantic_score: h.semantic_score,
+            rrf_score: h.rrf_score,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHybridSearchResponse {
+    pub hits: Vec<FfiHybridSearchHit>,
+    pub semantic_used: bool,
+    pub semantic_fallback_reason: Option<String>,
+    pub embedded_memo_count: u32,
+}
+
+impl From<HybridSearchResponse> for FfiHybridSearchResponse {
+    fn from(r: HybridSearchResponse) -> Self {
+        Self {
+            hits: r.hits.into_iter().map(FfiHybridSearchHit::from).collect(),
+            semantic_used: r.semantic_used,
+            semantic_fallback_reason: r.semantic_fallback_reason,
+            embedded_memo_count: r.embedded_memo_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWalkCandidate {
+    pub memo: FfiMemoDetail,
+    /// `"semantic"` | `"random"`
+    pub source: String,
+    pub similarity: Option<f32>,
+}
+
+impl From<WalkCandidate> for FfiWalkCandidate {
+    fn from(c: WalkCandidate) -> Self {
+        let source = match c.source {
+            WalkCandidateSource::Semantic => "semantic",
+            WalkCandidateSource::Random => "random",
+        }
+        .to_string();
+        Self {
+            memo: c.memo.into(),
+            source,
+            similarity: c.similarity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRandomWalkCandidatesResult {
+    pub candidates: Vec<FfiWalkCandidate>,
+    pub used_semantic: bool,
+    pub exhausted: bool,
+}
+
+impl From<RandomWalkCandidatesResult> for FfiRandomWalkCandidatesResult {
+    fn from(r: RandomWalkCandidatesResult) -> Self {
+        Self {
+            candidates: r.candidates.into_iter().map(FfiWalkCandidate::from).collect(),
+            used_semantic: r.used_semantic,
+            exhausted: r.exhausted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSyncReport {
     pub pushed_mutations: u64,
     pub uploaded_attachments: u64,
@@ -546,6 +633,71 @@ impl CoolDogClient {
         let guard = self.lock_store()?;
         let list = guard.list_memos(&query.into())?;
         Ok(list.into_iter().map(FfiMemoDetail::from).collect())
+    }
+
+    pub fn hybrid_search(
+        &self,
+        query: FfiListMemosQuery,
+        server_url: Option<String>,
+        master_token: Option<String>,
+        device_name: Option<String>,
+        enable_semantic: bool,
+    ) -> Result<FfiHybridSearchResponse, FfiError> {
+        let core_query: ListMemosQuery = query.into();
+        let trimmed_kw = core_query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let mut fallback_reason: Option<String> = None;
+        let mut query_vec: Option<Vec<u8>> = None;
+
+        if enable_semantic
+            && trimmed_kw.is_some()
+            && !matches!(core_query.view, MemoViewFilter::Trash)
+        {
+            let embedded_count = {
+                let guard = self.lock_store()?;
+                guard.count_embedded_active_memos()?
+            };
+            if embedded_count == 0 {
+                fallback_reason = Some("本地暂无卡片向量，等待同步回填".to_string());
+            } else if let (Some(url), Some(token)) = (
+                server_url.filter(|s| !s.trim().is_empty()),
+                master_token.filter(|s| !s.trim().is_empty()),
+            ) {
+                let dev = device_name.unwrap_or_else(|| "Android".to_string());
+                match self.get_or_create_sync_client(url, token, dev) {
+                    Ok(client) => match shared_runtime() {
+                        Ok(rt) => match rt.block_on(client.embed_query(trimmed_kw.as_deref().unwrap())) {
+                            Ok(v) => query_vec = Some(v),
+                            Err(_) => {
+                                fallback_reason =
+                                    Some("离线或云端暂不可用，已降级为本地 FTS5".to_string());
+                            }
+                        },
+                        Err(_) => {
+                            fallback_reason =
+                                Some("本地网络运行时不可用，已降级为本地 FTS5".to_string());
+                        }
+                    },
+                    Err(_) => {
+                        fallback_reason = Some("同步配置无效，已降级为本地 FTS5".to_string());
+                    }
+                }
+            } else {
+                fallback_reason = Some("未启用云端同步，已降级为本地 FTS5".to_string());
+            }
+        }
+
+        let guard = self.lock_store()?;
+        let mut resp = guard.hybrid_search(&core_query, query_vec.as_deref())?;
+        if !resp.semantic_used && resp.semantic_fallback_reason.is_none() {
+            resp.semantic_fallback_reason = fallback_reason;
+        }
+        Ok(resp.into())
     }
 
     pub fn update_memo(
@@ -832,6 +984,19 @@ impl CoolDogClient {
             .map(FfiMemoDetail::from))
     }
 
+    pub fn random_walk_candidates(
+        &self,
+        visited_ids: Vec<String>,
+        exclude_ids: Vec<String>,
+        current_id: Option<String>,
+        count: u32,
+    ) -> Result<FfiRandomWalkCandidatesResult, FfiError> {
+        let guard = self.lock_store()?;
+        Ok(guard
+            .random_walk_candidates(&visited_ids, &exclude_ids, current_id.as_deref(), count)?
+            .into())
+    }
+
     // -------------------------------------------------------------------------
     // Phase 2 Sync Engine
     // -------------------------------------------------------------------------
@@ -995,9 +1160,23 @@ mod tests {
         assert_eq!(client.get_review_rule().unwrap().daily_count, 8);
         let _review = client.get_daily_review().unwrap();
 
-        // Random walk
+        // Random walk & candidates & hybrid search fallback
         let first_hop = client.random_walk_next(vec![], None).unwrap();
         assert!(first_hop.is_some());
+        let first_id = first_hop.unwrap().id;
+        let cands = client
+            .random_walk_candidates(vec![first_id.clone()], vec![], Some(first_id), 3)
+            .unwrap();
+        assert!(!cands.exhausted);
+        assert!(!cands.candidates.is_empty());
+
+        let mut hq = default_query();
+        hq.search = Some("完整功能".into());
+        let hres = client
+            .hybrid_search(hq, None, None, None, true)
+            .unwrap();
+        assert!(!hres.semantic_used);
+        assert_eq!(hres.hits.len(), 1);
 
         // Pending sync count
         assert!(client.count_pending_sync().unwrap() > 0);

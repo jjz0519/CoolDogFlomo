@@ -376,12 +376,17 @@ private fun CoolDogRootScreen(
                         NavView.RANDOM_WALK -> {
                             RandomWalkScreen(
                                 trail = state.walkTrail,
+                                candidates = state.walkCandidates,
+                                candidatesLoading = state.walkCandidatesLoading,
+                                usedSemantic = state.walkUsedSemantic,
                                 finished = state.walkFinished,
                                 exhausted = state.walkExhausted,
                                 loading = state.walkLoading,
                                 repository = vm.repository,
                                 fontScale = state.memoFontScale,
                                 onNextHop = { vm.walkNextHop() },
+                                onSelectCandidate = { cand -> vm.walkSelectCandidate(cand) },
+                                onRefreshCandidates = { vm.refreshWalkCandidates() },
                                 onFinish = { fin -> vm.setWalkFinished(fin) },
                                 onRestart = { vm.restartWalk() },
                                 onSavePostcard = vm::saveWalkPostcard,

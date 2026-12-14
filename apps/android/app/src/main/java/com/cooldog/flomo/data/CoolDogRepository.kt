@@ -15,10 +15,12 @@ import uniffi.core_uniffi.CoolDogClient
 import uniffi.core_uniffi.FfiAttachment
 import uniffi.core_uniffi.FfiCalendarStatsBundle
 import uniffi.core_uniffi.FfiDailyReviewResult
+import uniffi.core_uniffi.FfiHybridSearchResponse
 import uniffi.core_uniffi.FfiListMemosQuery
 import uniffi.core_uniffi.FfiMemoDetail
 import uniffi.core_uniffi.FfiMonthStats
 import uniffi.core_uniffi.FfiOverviewStats
+import uniffi.core_uniffi.FfiRandomWalkCandidatesResult
 import uniffi.core_uniffi.FfiReviewRule
 import uniffi.core_uniffi.FfiSyncReport
 import uniffi.core_uniffi.FfiTagNode
@@ -72,6 +74,18 @@ class CoolDogRepository(
 
     suspend fun listMemos(query: FfiListMemosQuery): List<FfiMemoDetail> =
         withContext(Dispatchers.IO) { getClient().listMemos(query) }
+
+    suspend fun hybridSearch(
+        query: FfiListMemosQuery,
+        enableSemantic: Boolean,
+    ): FfiHybridSearchResponse = withContext(Dispatchers.IO) {
+        val cfg = prefs.getSyncConfig()
+        val canCallRemote = enableSemantic && cfg.isReady
+        val url = if (canCallRemote) cfg.serverUrl else null
+        val token = if (canCallRemote) prefs.loadMasterToken() else null
+        val dev = if (canCallRemote) cfg.deviceName else null
+        getClient().hybridSearch(query, url, token, dev, enableSemantic)
+    }
 
     suspend fun getMemo(id: String): FfiMemoDetail =
         withContext(Dispatchers.IO) { getClient().getMemo(id) }
@@ -298,6 +312,15 @@ class CoolDogRepository(
 
     suspend fun randomWalkNext(visitedIds: List<String>, currentId: String?): FfiMemoDetail? =
         withContext(Dispatchers.IO) { getClient().randomWalkNext(visitedIds, currentId) }
+
+    suspend fun randomWalkCandidates(
+        visitedIds: List<String>,
+        excludeIds: List<String>,
+        currentId: String?,
+        count: UInt = 3u,
+    ): FfiRandomWalkCandidatesResult = withContext(Dispatchers.IO) {
+        getClient().randomWalkCandidates(visitedIds, excludeIds, currentId, count)
+    }
 
     // -------------------------------------------------------------------------
     // Phase 2 Sync Engine
