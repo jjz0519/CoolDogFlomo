@@ -4,6 +4,7 @@ members = [
     "crates/core-rs",
     "crates/core-uniffi",
     "crates/server",
+    "crates/cooldog-cli",
 ]
 exclude = [
     "apps/desktop/src-tauri",

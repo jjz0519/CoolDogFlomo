@@ -1,0 +1,22 @@
+[package]
+name = "cooldog-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cooldog"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+core-rs = { path = "../core-rs", features = ["sync-http"] }
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+axum = "0.8"
+cooldog-server = { path = "../server" }
+tempfile = "3.14"
