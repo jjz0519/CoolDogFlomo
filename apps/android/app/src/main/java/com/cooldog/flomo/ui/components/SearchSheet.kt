@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.theme.FlomoColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import uniffi.core_uniffi.FfiAttachment
 import uniffi.core_uniffi.FfiHybridSearchHit
@@ -65,6 +66,19 @@ import java.time.LocalDate
 import kotlin.math.roundToInt
 
 private val ISO_DATE_RE = Regex("""^\d{4}-\d{2}-\d{2}$""")
+
+/**
+ * Like `runCatching { ... }.getOrNull()` but rethrows coroutine cancellation, so a superseded
+ * search (user kept typing) never writes stale results or a false "offline" status into the UI.
+ */
+private suspend inline fun <T> searchOrNull(crossinline block: suspend () -> T): T? =
+    try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
 
 internal fun parseValidatedIsoDate(raw: String): Pair<String?, String?> {
     val trimmed = raw.trim()
@@ -199,7 +213,7 @@ fun SearchSheet(
         )
 
         searching = hits.isEmpty()
-        val kwResp = runCatching { repository.hybridSearch(ffiQuery, enableSemantic = false) }.getOrNull()
+        val kwResp = searchOrNull { repository.hybridSearch(ffiQuery, enableSemantic = false) }
         if (kwResp != null) {
             hits = kwResp.hits
             embeddedCount = kwResp.embeddedMemoCount
@@ -211,7 +225,7 @@ fun SearchSheet(
         if (trimmed.isNotEmpty()) {
             delay(280)
             semanticLoading = true
-            val semResp = runCatching { repository.hybridSearch(ffiQuery, enableSemantic = true) }.getOrNull()
+            val semResp = searchOrNull { repository.hybridSearch(ffiQuery, enableSemantic = true) }
             if (semResp != null) {
                 hits = semResp.hits
                 semanticUsed = semResp.semanticUsed

@@ -13,6 +13,7 @@ import com.cooldog.flomo.worker.SyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -26,6 +27,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import uniffi.core_uniffi.FfiSyncReport
 import java.io.File
 import java.time.Instant
@@ -240,7 +242,15 @@ class SyncCoordinator(
     private suspend fun executeSyncInternal(pullOnly: Boolean): Result<FfiSyncReport> =
         syncMutex.withLock { executeSyncLocked(pullOnly) }
 
-    private suspend fun executeSyncLocked(pullOnly: Boolean): Result<FfiSyncReport> {
+    /**
+     * Runs the sync cycle and its status bookkeeping as non-cancellable: the blocking FFI call
+     * cannot be interrupted anyway, so letting a cancelled caller (e.g. a superseded write
+     * debounce) unwind mid-cycle would only misreport a finished sync as a failure.
+     */
+    private suspend fun executeSyncLocked(pullOnly: Boolean): Result<FfiSyncReport> =
+        withContext(NonCancellable) { executeSyncLockedBody(pullOnly) }
+
+    private suspend fun executeSyncLockedBody(pullOnly: Boolean): Result<FfiSyncReport> {
         val genBefore = configGen.get()
         val cfg = prefs.getSyncConfig()
         val token = prefs.loadMasterToken()
