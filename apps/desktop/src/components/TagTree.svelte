@@ -6,9 +6,11 @@
   interface Props {
     nodes: TagTreeNode[];
     selectedTags: string[];
+    expandedPaths: ReadonlySet<string>;
     depth?: number;
     forceExpand?: boolean;
     onSelectTag: (path: string, multi: boolean) => void;
+    onToggleExpand: (path: string) => void;
     onTogglePin: (path: string) => void;
     onRenameTag: (path: string) => void;
   }
@@ -16,22 +18,23 @@
   let {
     nodes,
     selectedTags,
+    expandedPaths,
     depth = 0,
     forceExpand = false,
     onSelectTag,
+    onToggleExpand,
     onTogglePin,
     onRenameTag,
   }: Props = $props();
 
-  let expanded = $state<Record<string, boolean>>({});
-
   function isExpanded(path: string): boolean {
-    return forceExpand || (expanded[path] ?? depth < 1);
+    return forceExpand || expandedPaths.has(path);
   }
 
   function toggleExpand(path: string, e: MouseEvent) {
     e.stopPropagation();
-    expanded[path] = !isExpanded(path);
+    if (forceExpand) return;
+    onToggleExpand(path);
   }
 </script>
 
@@ -51,6 +54,7 @@
           type="button"
           class="expand-btn"
           aria-label="展开或折叠子标签"
+          aria-expanded={isOpen}
           onclick={(e) => toggleExpand(node.full_path, e)}
         >
           {#if isOpen}
@@ -110,9 +114,11 @@
       <TagTree
         nodes={node.children}
         {selectedTags}
+        {expandedPaths}
         depth={depth + 1}
         {forceExpand}
         {onSelectTag}
+        {onToggleExpand}
         {onTogglePin}
         {onRenameTag}
       />

@@ -35,6 +35,12 @@
     type SyncStatusSnapshot,
     type TagTreeNode,
   } from "./lib/api";
+  import {
+    loadExpandedTagPaths,
+    remapExpandedTagPaths,
+    saveExpandedTagPaths,
+    toggleExpandedTagPath,
+  } from "./lib/tag-tree";
   import Sidebar, { type NavView } from "./components/Sidebar.svelte";
   import MemoEditor from "./components/MemoEditor.svelte";
   import MemoCard from "./components/MemoCard.svelte";
@@ -178,6 +184,7 @@
   let monthHeatmapSeq = 0;
   let calendarStats = $state<CalendarStatsBundle | null>(null);
   let tagTree = $state<TagTreeNode[]>([]);
+  let expandedTagPaths = $state<string[]>(loadExpandedTagPaths());
   let dailyReview = $state<DailyReviewResult | null>(null);
   let settings = $state<SettingsBundle>({
     review_rule: {
@@ -800,6 +807,11 @@
     await loadAll(false);
   }
 
+  function handleToggleTagExpand(path: string) {
+    expandedTagPaths = toggleExpandedTagPath(expandedTagPaths, path);
+    saveExpandedTagPaths(expandedTagPaths);
+  }
+
   async function handleToggleTagPin(path: string) {
     try {
       const pinned = await api.toggleTagPin(path);
@@ -823,6 +835,14 @@
       selectedTags = selectedTags.map((t) =>
         t === oldP ? newP : t.startsWith(`${oldP}/`) ? `${newP}${t.slice(oldP.length)}` : t
       );
+      const nextExpanded = remapExpandedTagPaths(expandedTagPaths, oldP, newP);
+      if (
+        nextExpanded.length !== expandedTagPaths.length ||
+        nextExpanded.some((path, idx) => path !== expandedTagPaths[idx])
+      ) {
+        expandedTagPaths = nextExpanded;
+        saveExpandedTagPaths(expandedTagPaths);
+      }
       showToast(`已重命名标签，更新了 ${updated} 张卡片`);
       renameState = null;
       await loadAll(true);
@@ -924,6 +944,7 @@
       {monthHeatmap}
       {isCurrentMonth}
       {tagTree}
+      {expandedTagPaths}
       {selectedTags}
       {selectedDate}
       {syncStatus}
@@ -932,6 +953,7 @@
       onStepMonth={handleStepMonth}
       onResetMonth={handleResetMonth}
       onSelectTag={handleSelectTag}
+      onToggleTagExpand={handleToggleTagExpand}
       onToggleTagPin={handleToggleTagPin}
       onRenameTag={openRenameModal}
       onCleanEmptyTags={handleCleanEmptyTags}

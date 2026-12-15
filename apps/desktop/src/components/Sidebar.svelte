@@ -35,6 +35,7 @@
     monthHeatmap: MonthStats | null;
     isCurrentMonth?: boolean;
     tagTree: TagTreeNode[];
+    expandedTagPaths: string[];
     selectedTags: string[];
     selectedDate: string | null;
     syncStatus: SyncStatusSnapshot;
@@ -43,6 +44,7 @@
     onStepMonth: (delta: number) => void;
     onResetMonth: () => void;
     onSelectTag: (path: string, multi: boolean) => void;
+    onToggleTagExpand: (path: string) => void;
     onToggleTagPin: (path: string) => void;
     onRenameTag: (path: string) => void;
     onCleanEmptyTags: () => void;
@@ -58,6 +60,7 @@
     monthHeatmap,
     isCurrentMonth = true,
     tagTree,
+    expandedTagPaths,
     selectedTags,
     selectedDate,
     syncStatus,
@@ -66,6 +69,7 @@
     onStepMonth,
     onResetMonth,
     onSelectTag,
+    onToggleTagExpand,
     onToggleTagPin,
     onRenameTag,
     onCleanEmptyTags,
@@ -80,6 +84,7 @@
 
   let hasTagQuery = $derived(tagSearchQuery.trim().replace(/^#+/, "").length > 0);
   let filteredTagTree = $derived(filterTagTree(tagTree, tagSearchQuery));
+  let expandedTagSet = $derived(new Set(expandedTagPaths));
 
   async function toggleTagSearch() {
     if (tagSearchOpen) {
@@ -320,8 +325,10 @@
           <TagTree
             nodes={filteredTagTree}
             {selectedTags}
+            expandedPaths={expandedTagSet}
             forceExpand={hasTagQuery}
             {onSelectTag}
+            onToggleExpand={onToggleTagExpand}
             onTogglePin={onToggleTagPin}
             {onRenameTag}
           />
