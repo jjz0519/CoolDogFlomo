@@ -26,7 +26,7 @@
 - **即时渲染 Markdown**：输入语法即时呈现视觉样式（无左右分屏预览），支持轻量级子集：
   - 加粗 `**text**`、斜体 `*text*`、删除线 `~~text~~`、高亮 `==text==`（高亮不是 GFM 语法，属于自定义扩展，在 Drive 镜像与 NotebookLM 中显示为原始的 `==`）
   - 无序列表 `- item`、有序列表 `1. item`、行内代码 `` `code` ``、代码块 ```` ``` ````、链接 `[text](url)` 与自动识别裸 URL
-  - **往返保底策略**：若某张卡片通过 Android 纯文本、Webhook 或 MCP 写入了桌面端编辑器暂未支持的 Markdown 语法（如多级标题、引用块等），桌面端 Tiptap 打开编辑并序列化回 Markdown 时应按原样文本保留而不得静默丢弃，同时提供纯文本源码查看/编辑模式作为兜底。
+  - **往返保底策略**：若某张卡片通过 Android 纯文本、Webhook 或 `cooldog` CLI 写入了桌面端编辑器暂未支持的 Markdown 语法（如多级标题、引用块等），桌面端 Tiptap 打开编辑并序列化回 Markdown 时应按原样文本保留而不得静默丢弃，同时提供纯文本源码查看/编辑模式作为兜底。
 - **极简交互式表格**：
   - 点击编辑器工具栏「表格」按钮一键插入默认极简表格（如 3×2，含表头自动加粗与轻量底色/边框样式，无需手敲 `|---|---|` 语法）。
   - 光标落入表格时自动显示轻量行列操作浮标，支持**一键在当前位置上方/下方新增行、左侧/右侧新增列、删除当前行/列或整表**，支持 `Tab` 键顺序切换单元格并在末格自动续行。
@@ -59,7 +59,7 @@
 - **按日钻取**：点击任意日期格子，右侧主视图立即筛选并展示当天记录的所有卡片。
 
 ### 2.5 每日回顾（Daily Review）
-- **智能混排算法**：每日自动在 App 内生成一组回顾卡片（默认 6 条），以「用户时区下的当天日期」作为确定性随机种子，保证双端同一天看到相同的回顾集合；由以下池子按权重混排：
+- **智能混排算法**：每日自动在 App 内生成一组回顾卡片（默认 6 条），以「用户时区下的当天日期」作为确定性随机种子，并把当日首次生成的结果缓存在本机（`daily_review_cache`，不同步），当天内不会因标记已看而重排。双端同一天**通常**看到相同的回顾集合；若两端当日首次生成之间候选池发生变化（如删除、排除回顾、跨端尚未同步的改动），两端结果可能略有差异（尽力一致，而非强保证）；由以下池子按权重混排：
   1. **历史上的今天**（如 1 年前、2 年前同日）
   2. **间隔记忆节点**（7 天前、30 天前、90 天前、180 天前）
   3. **久未回看池**（长时间未被回顾或编辑的沉睡卡片）
@@ -72,17 +72,18 @@
 
 ### 2.6 随机漫步（Random Walk — 完全离线语义驱动）
 - **完全离线本地语义近邻**：云端通过 Vertex AI `gemini-embedding-001`（`outputDimensionality = 256`）生成并量化为 256 字节 `int8` 向量，随增量同步下发至 Windows 与 Android 本地 SQLite（独立表 `memo_embeddings`）。随机漫步 100% 在本地 Rust 流式计算 256 字节整数余弦相似度（5 万条耗时约 5~15ms，断网可用、云端读费 \$0），在当前卡片下方实时推荐 **2~3 张跨日期、跨标签、语义相关的候选卡** 供点选跳转，同时提供「换一批」与「随机跳一张」。
-- **防回环与多样性**：单次漫步记录 `visited_ids` 与当前批 `exclude_ids`，优先筛选不同自然日（`Pacific/Auckland`）且非完全同标签集合的语义近邻；若当前卡片暂未生成向量或严格池不足，平滑回退/补齐为轻量跨日跨标签随机候选。
+- **防回环与多样性**：单次漫步记录 `visited_ids`，并在同一站内累计记录已展示过的候选作为 `exclude_ids`（连续点「换一批」不会在两批之间来回切换，候选耗尽时才回退到已展示过的卡片），优先筛选不同自然日（`Pacific/Auckland`）且非完全同标签集合的语义近邻；若当前卡片暂未生成向量或严格池不足，平滑回退/补齐为轻量跨日跨标签随机候选。
 - **漫步结算明信片**：结束本次漫步时，展示本次漫步路径摘要（走过卡片数、跨越标签数、关联跳步轨迹），可选择一键将感悟保存为带 `@memo:<ULID>` 双向引用的新卡片。
 
 ### 2.7 混合检索、本地 CLI 与开放 API（AI & Integration）
 - **双端本地混合语义检索（桌面端 `Ctrl+K` + Android 搜索页）**：
   - **轨道 A（本地瞬时关键词）**：基于 SQLite FTS5（`trigram`）与短词 `LIKE`，100~120ms 防抖瞬时出结果。
-  - **轨道 B（混合语义 RRF 重排）**：非空查询防抖 400ms 后调用极简云端端点 `POST /api/v1/embed/query`（仅将搜索词转为 256 字节量化向量，**零 Firestore 读取**），随后在本地 Rust 对 `memo_embeddings` 算余弦相似度并与 FTS5 结果做 **RRF 融合重排**；断网、未启用同步或本地暂无向量时静默降级为纯本地 FTS5 并明确提示状态。
+  - **轨道 B（混合语义 RRF 重排）**：非空查询防抖 400ms 后调用极简云端端点 `POST /api/v1/embed/query`（仅将搜索词转为 256 字节量化向量，**不读取任何卡片文档**；唯一的 Firestore 开销是对 `system_state` 做一次事务累加每日配额计数，即 1 读 1 写），随后在本地 Rust 对 `memo_embeddings` 算余弦相似度，并与按 FTS5 `bm25` 相关度排序的关键词结果（不足 3 字符的词项无相关度信号，按时间排序）做 **RRF 融合重排**；断网、未启用同步或本地暂无向量时静默降级为纯本地 FTS5 并明确提示状态。
   - 支持按标签、日期区间、是否含图片、是否星标进行结构化过滤（关键词与语义双轨道共用同一套过滤条件）。
 - **本地 `cooldog` CLI（替代远程 Cloud Run MCP）**：
   - 提供独立 Rust CLI `crates/cooldog-cli`（产出 `cooldog.exe`），直接复用 `core-rs` 通过 WAL 并发读写桌面端同一份 SQLite，自动发现数据目录与 Windows Credential Manager 凭据，0 云端检索成本且原生支持全库 FTS5 + 混合语义检索（全命令支持 `--json` 输出，供 Claude Code / Antigravity 直接调用；详见 [docs/CLI_AGENT_GUIDE.md](CLI_AGENT_GUIDE.md)）。
   - **严格只读 + 追加安全边界**：仅开放 `tags` / `list` / `search` / `show` / `stats` / `sync` 与 `add`（默认 `source=ai`）/ `comment`（追加 `annotation_of` 批注卡，绝不改原卡），**不暴露修改或删除命令**；写入后通过 Windows Named Event 实时唤醒桌面端刷新与 2 秒防抖同步。
+  - **跨进程并发保护**：`core-rs` 的 SQLite 写事务统一使用 `BEGIN IMMEDIATE`（先取写锁，再由 `busy_timeout` 排队，避免「先读后写」事务在另一进程提交后立即报 `SQLITE_BUSY`）；`SyncClient` 在整个推送/上传/拉取周期内持有数据目录下的 `.cooldog-sync.lock` 文件锁（最多等待 30 秒），桌面端与 CLI 不会同时同步，避免重复推送与重复上传附件。
 - **Webhook 写入 API**：提供单人专用的 HTTP `POST /api/v1/webhook/memo` 接口，方便接入手机快捷指令、脚本或阅读软件自动导入。支持 `Idempotency-Key` 请求头防重放，并对新创建非空卡片尝试 3 秒预算内联生成向量。
 
 ### 2.8 双端 UI 布局规范（参考 Flomo）
@@ -206,19 +207,20 @@ flowchart TB
 - 与客户端统一使用 Rust，直接复用 `core-rs` 中的 DTO 与 Markdown 序列化模块。
 - **按需缩容到 0（Scale-to-Zero）**：无请求时不计费；冷启动包括实例调度、读取密钥、建立 Firestore 连接，预计在 1 秒左右（可开启 Startup CPU Boost，以实测为准）。客户端本地优先、同步在后台进行，对体验影响很小。
 - **不依赖进程内后台任务**：Cloud Run 默认按请求分配 CPU，响应返回后 CPU 被限流、实例可能随时回收，进程内的防抖定时器和后台协程都不可靠。因此：
-  - 需要即时完成的工作（小批量推送的 embedding 生成）在请求内同步完成（使用 Vertex AI Batch Embedding 接口并设置单次请求时间预算；**空正文或纯空白卡片跳过调用**；超量/超时/失败均标记 `embedding_pending = true` 降级为异步补齐）；
+  - 需要即时完成的工作（小批量推送的 embedding 生成）在请求内同步完成（`gemini-embedding-001` 在线接口每次只接受 1 条输入，因此按单条 `:predict` 最多 3 路并发调用，并设置 4 秒总时间预算；**空正文或纯空白卡片跳过调用**；超量/超时/失败均标记 `embedding_pending = true` 降级为异步补齐）；
   - 可以延迟的工作（Drive 镜像重写、embedding 失败重试与存量回填、回收站到期清理、已彻底删除附件的 Drive 文件异步删除、每周备份）统一由 Cloud Scheduler 每 10 分钟调用一次 `/internal/flush`，待办状态全部存在 Firestore，处理过程幂等、可重入。
 - 在同一个服务进程内暴露四组路由，减少运维面：
   - `/api/v1/sync/*`：增量拉取（Pull，携带 256B `embedding_i8`）、批量推送（Push，≤5 条内联生成向量并立即回传 `inline_embeddings`）、图片上传/读取代理
-  - `/api/v1/embed/query`：将搜索词单次调用 Vertex AI 转为 256 字节量化向量（不读 Firestore，供双端与 CLI 本地混合检索）
+  - `/api/v1/embed/query`：将搜索词单次调用 Vertex AI 转为 256 字节量化向量（不读卡片文档，仅事务累加一次每日配额计数；供双端与 CLI 本地混合检索）
   - `/api/v1/webhook/memo`：外部快捷写入接口（含幂等与 3s 内联向量生成）
-  - `/internal/flush`：仅供 Cloud Scheduler 定时调用的后台任务入口（含每轮最多 40 条向量回填与单日配额熔断）
+  - `/internal/flush`：仅供 Cloud Scheduler 定时调用的后台任务入口（含每轮最多 40 条向量回填与单日配额熔断；回填最多只用到每日上限的 **80%**，其余 20% 留给搜索词向量与推送/Webhook 内联生成，存量回填期间语义搜索不会被挤占）
 - **直接调用 REST API**：Firestore REST v1、Google Drive REST v3 与 Vertex AI Online Prediction 均直接由 Rust `reqwest` + GCP 访问令牌调用，零重型 SDK 依赖。
 
 #### 3.3.2 Firestore Native Mode（零向量索引、零检索读费）
 - **256 维 int8 量化存储**：每条活跃卡片文档仅以 `bytesValue` 存储 256 字节量化向量 `embedding_i8` 与对应 `embedding_content_hash`，**不建任何 Firestore 向量索引**，并通过 `fieldOverrides` 关闭 `content`、`embedding_i8`、`flag_updated_at` 的单字段索引。
 - **极致容量与成本**：5 万条规模下向量仅占约 14 MB；即便 100 万条规模也仅占约 270 MB，且漫步与语义检索全部在客户端本地 SQLite + Rust 完成，Firestore 端检索读费始终为 **\$0**。
 - **增量下发与回填**：推送小批量（≤5 条）时服务端内联生成并随 `SyncPushResponse.inline_embeddings` 即时回传；大批量/存量/超时失败由 `/internal/flush` 通过复合索引 `(is_active ASC, embedding_pending ASC)` 每轮回填最多 40 条并推进 `server_updated_at`，双端在后续增量 pull 自动拉取到本地 `memo_embeddings` 表。
+- **失败分类与重试上限**：Vertex AI 返回 HTTP 400 或无效向量属于「这条输入永远不会成功」的永久失败，服务端在仅云端字段 `embedding_attempts` 中累加次数，累计 3 次后清除 `embedding_pending`、移出回填队列（正文修改后次数清零并重新排队），单条失败只记日志、不触发告警；超时、429、5xx、认证错误属于暂时性失败，不计次数、下轮重试。同一轮内连续 3 次失败会中止本轮回填并以 HTTP 500 触发告警。
 
 #### 3.3.3 Google Drive 三重职责（零小文件地狱）
 - **职责 A：按月聚合的纯 Markdown 镜像**
@@ -248,7 +250,7 @@ flowchart TB
   - **目录创建幂等性**：Google Drive 允许同名文件夹，初始化 `Memos/YYYY`、`Attachments/YYYY/MM` 等目录时，先按 `name + parentId` 查询是否已存在并配合 Firestore 锁/串行化落库 `drive_folders`，防止并发创建出同名目录。
 - **职责 C：每周全量备份**
   - `.md` 镜像是有损的（不含星标、置顶、回顾状态、批注关系等），而且同步出错时错误会扩散到所有设备和镜像，因此需要另做真正的备份。
-  - 定时任务每周（由 `system_state.last_backup_at` 判定）把全部卡片、附件元数据、标签与设置分页流式导出为 `CoolDogFlomo/Backups/YYYY-MM-DD.jsonl.gz`，**导出时排除可重算的 `embedding` 字段**（避免 5 万条 768 维向量序列化后撑爆 Cloud Run 内存），按保留策略清理旧备份；配套恢复脚本可从任一备份重建 Firestore，并将活跃卡片标记为 `embedding_pending = true` 逐步回填向量。
+  - 定时任务每周（由 `system_state.last_backup_at` 判定）把全部卡片、附件元数据、标签与设置分页流式导出为 `CoolDogFlomo/Backups/YYYY-MM-DD.jsonl.gz`，**导出时排除可重算的 `embedding_i8` / `embedding_content_hash` 向量字段**（向量可由正文重新生成，不必占用备份体积），按保留策略清理旧备份；配套恢复脚本可从任一备份重建 Firestore，并将活跃卡片标记为 `embedding_pending = true` 逐步回填向量。
 
 ---
 
@@ -281,6 +283,7 @@ flowchart TB
 | `embedding_content_hash` | `TEXT?` | 对应 `embedding_i8` 的正文哈希，正文变更后本地与云端旧向量自动失效 |
 | `is_active` *(仅云端)* | `BOOL` | 派生布尔字段（`deleted_at == null && purged_at == null`），用于月度镜像与待回填向量查询 pre-filter |
 | `embedding_pending` *(仅云端)* | `BOOL` | 向量待生成（生成失败、大批量降级或存量回填），由 `/internal/flush` 按 `(is_active, embedding_pending)` 索引处理 |
+| `embedding_attempts` *(仅云端)* | `INT` | 当前正文被 Vertex AI 永久拒绝（HTTP 400 / 无效向量）的次数；达到 3 次后清除 `embedding_pending`，正文变更时清零 |
 
 ### 4.2 图片附件 (`attachments`)
 | 字段 | 类型 | 说明 |
@@ -352,7 +355,7 @@ sequenceDiagram
 
     Note over C,FS: 3. 分集合增量拉取 (推送后 / 窗口获得焦点或回到前台时 / 前台每 5 分钟)
     C->>S: POST /sync/pull (携带 memos / attachments / tags / settings 各自游标)
-    S->>FS: 各集合按 (server_updated_at, 文档 ID) 从游标分页读取，memos 排除 embedding
+    S->>FS: 各集合按 (server_updated_at, 文档 ID) 从游标分页读取，memos 携带 256B embedding_i8（不读取旧版 embedding 字段）
     S-->>C: 返回各集合增量记录 (含墓碑) + 新游标组 + has_more
     C->>DB: 优先落地 attachments 再落地 memos/tags/settings + 更新 FTS5 + 保存新游标
 
@@ -387,19 +390,19 @@ sequenceDiagram
 1. **传输加密**：Cloud Run 默认强制全链路 HTTPS（TLS 1.3）。
 2. **多 Token 隔离**（各自独立、泄露后可单独吊销；服务端使用常量时间比较校验 Bearer Token，且全部密钥与 Drive 凭据打包存入 **1 个 JSON Secret** 以减少 Secret Manager 冷启动访问次数）：
    - `MASTER_API_TOKEN`（256-bit 随机密钥）：仅用于 Windows / Android 客户端同步；桌面端存于 Windows Credential Manager，Android 端存于 Android Keystore。
-   - `MCP_TOKEN`（独立 256-bit 密钥）：仅用于远程 MCP Server，只授予读取与新建/追加（`create_memo` / `append_comment`，后者仅创建 `annotation_of` 批注卡片、绝不修改原卡）权限，不能修改或删除。AI 客户端的 MCP 配置多为明文 JSON，因此不与主密钥共用。注意：部分客户端的远程连接器（如 Claude 的自定义 Connector）可能只支持 OAuth、无法填写静态 Bearer token，届时需通过本地桥接（如 `mcp-remote` 附加请求头）或在服务端实现最小 OAuth 流程，接入前需确认。
+   - 本地 `cooldog` CLI 不使用独立 Token：它直接读写本机 SQLite，只在 `search`（语义向量）与 `--sync` / `sync` 时复用 Windows Credential Manager 中的 `MASTER_API_TOKEN`。阶段三已用本地 CLI 取代远程 MCP Server，原 `MCP_TOKEN` 已移除（Secret JSON 中残留的 `mcp_token` 键会被忽略）。
    - `WEBHOOK_TOKEN`（独立 256-bit 密钥）：仅允许 `POST /api/v1/webhook/memo` 追加写入，无读取与删除权限。
    - `/internal/flush` 不使用以上 Token，只接受 Cloud Scheduler 的 OIDC 身份令牌（服务端校验签发的服务账号）。
 3. **Google Drive 最小权限**：使用 OAuth2 的 `drive.file` 作用域（而非全盘读写），应用仅能访问自己创建的 `CoolDogFlomo/` 目录下的文件；Refresh Token 加密存储在 GCP Secret Manager 中。
    - **OAuth 应用必须发布为「正式版」**：个人 Gmail 账号只能创建「外部」类型的 OAuth 应用，若发布状态停留在「测试」，refresh token 7 天后失效，镜像会每周静默中断。`drive.file` 属于非敏感权限，一般无需 Google 审核（首次本人授权若出现未验证应用提示，点「高级 → 继续」即可）。
    - **首次授权与失效告警**：通过一次性的本地授权脚本完成 OAuth 同意并获取 refresh token，写入 Secret Manager；之后不需要任何登录页面。同时为 `/internal/flush` 配置 Cloud Monitoring 错误邮件告警，避免改密或授权意外吊销导致镜像与备份静默中断。
-4. **费用防护**：Cloud Run 设置 `--max-instances=2` 防止异常流量拉起大量实例；服务端基于 `system_state` 为 Vertex AI Embedding 设置单日调用次数上限熔断（防止客户端异常死循环刷爆配额）；在 GCP 中为项目设置预算提醒（例如每月 \$2）。
+4. **费用防护**：Cloud Run 设置 `--max-instances=2` 防止异常流量拉起大量实例；服务端基于 `system_state` 为 Vertex AI Embedding 设置单日调用次数上限熔断（防止客户端异常死循环刷爆配额；定时回填最多使用上限的 80%，永久失败的卡片 3 次后不再重试）；在 GCP 中为项目设置预算提醒（例如每月 \$2）。
 
 ---
 
 ## 7. 月度成本估算（基于个人单人高频使用）
 
-假设每天记录 15 条笔记（约 450 条/月、5,400 条/年），每月上传 100 张图片，每天进行 20 次语义检索/随机漫步/MCP 查询，定时任务每 10 分钟运行一次：
+假设每天记录 15 条笔记（约 450 条/月、5,400 条/年），每月上传 100 张图片，每天进行 20 次语义检索/随机漫步/CLI 查询，定时任务每 10 分钟运行一次：
 
 | GCP / Google 组件 | 个人月度用量估算 | 计费规则与免费额度 | 预估月费 |
 | :--- | :--- | :--- | :--- |

@@ -74,7 +74,7 @@ pwsh -File infra/cloudrun/deploy.ps1 `
 Optional runtime environment variables:
 - `VERTEX_AI_LOCATION` (default `us-central1`)
 - `VERTEX_AI_EMBEDDING_MODEL` (default `gemini-embedding-001`)
-- `DAILY_EMBEDDING_LIMIT` (default `2000`; can be raised temporarily during initial historical backfill)
+- `DAILY_EMBEDDING_LIMIT` (default `2000`; can be raised temporarily during initial historical backfill). `/internal/flush` backfill only spends up to 80% of it; the remaining 20% stays reserved for `/embed/query` and inline push/webhook embeddings.
 - `EMBEDDING_BACKEND` (`vertex` / `mock` / `disabled`; defaults to `vertex` in Firestore mode and `mock` in Memory mode)
 
 ## 7. Historical Embedding Backfill & Query Endpoint Test
@@ -91,6 +91,7 @@ curl -X POST "https://<YOUR_CLOUD_RUN_URL>/api/v1/embed/query" `
 ## 8. Monitoring & Cost Guardrails
 - Cloud Run is deployed with `--min-instances 0 --max-instances 2 --cpu-boost`.
 - Daily Vertex AI calls are capped by `DAILY_EMBEDDING_LIMIT` (bucketed in `Pacific/Auckland` via `system_state`). Hitting the daily quota sets `embedding_quota_reached: true` and returns HTTP `200` on `/internal/flush` (protective circuit breaker, not a 5xx alert); Vertex AI auth/5xx failures still return `500` so Cloud Monitoring alerts fire.
+- A memo whose text Vertex AI rejects permanently (HTTP 400 / invalid vector) is only logged; after 3 rejections it leaves the backfill queue (`embedding_attempts`, server-only) until its content changes. Three consecutive failures within one tick abort that tick's backfill and return `500`.
 - Configure a **Cloud Monitoring log/metric alert** on HTTP 5xx for `/internal/flush` and a GCP Billing Budget alert (e.g. `$2/month`).
 
 ## 9. Webhook Quick Test (Idempotent)

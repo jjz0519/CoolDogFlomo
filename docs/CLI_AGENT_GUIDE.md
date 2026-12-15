@@ -55,6 +55,7 @@ cooldog stats
 3. **与运行中的桌面端实时联动**：
    - 执行 `cooldog add`、`cooldog comment` 或 `cooldog sync` 后，会自动通过 Windows Named Event 唤醒运行中的桌面端，前端静默刷新列表/标签树并触发 2 秒防抖自动上云同步。
    - 若桌面端未打开，可附加 `--sync` 立即由 CLI 推送至云端，或等下次启动桌面端自动推送。
+   - CLI 与桌面端共用数据目录下的 `.cooldog-sync.lock` 同步锁：若桌面端正在同步，`sync` / `--sync` 会最多等待 30 秒，仍未轮到则报错「另一个进程正在同步」，稍后重试即可。
 
 ---
 
