@@ -321,6 +321,69 @@ fn has_embedded_active_memos_ignores_stale_and_trashed_vectors() {
 }
 
 #[test]
+fn two_processes_writing_the_same_wal_database_never_fail_busy() {
+    // Desktop app and `cooldog` CLI open separate connections to the same data dir. Pull apply
+    // reads before it writes; with deferred transactions a commit from the other connection in
+    // between fails instantly with SQLITE_BUSY instead of waiting on busy_timeout.
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    CoolDogStore::open(&data_dir).unwrap();
+    const ROUNDS: usize = 150;
+
+    let cli_dir = data_dir.clone();
+    let cli = std::thread::spawn(move || {
+        let store = CoolDogStore::open(&cli_dir).unwrap();
+        for i in 0..ROUNDS {
+            store
+                .create_memo(CreateMemoInput {
+                    content: format!("CLI 追加卡片 {i}"),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+    });
+    let desktop_dir = data_dir.clone();
+    let desktop = std::thread::spawn(move || {
+        let store = CoolDogStore::open(&desktop_dir).unwrap();
+        for i in 0..ROUNDS {
+            let content = format!("云端拉取卡片 {i}");
+            let resp = SyncPullResponse {
+                memos: vec![RemoteMemo {
+                    id: format!("01JFCONC{i:018}"),
+                    content_hash: content_hash(&content),
+                    content,
+                    tags: vec![],
+                    referenced_ids: vec![],
+                    annotation_of: None,
+                    attachment_ids: vec![],
+                    is_pinned: false,
+                    is_starred: false,
+                    review_excluded: false,
+                    flag_updated_at: FlagUpdatedAt::default(),
+                    last_reviewed_at: None,
+                    prev_reviewed_at: None,
+                    created_at: "2026-12-10T00:00:00.000Z".into(),
+                    updated_at: "2026-12-10T00:00:00.000Z".into(),
+                    server_updated_at: "2026-12-14T00:00:05.000Z".into(),
+                    deleted_at: None,
+                    purged_at: None,
+                    source: MemoSource::Manual,
+                    embedding_i8: None,
+                    embedding_content_hash: None,
+                }],
+                ..Default::default()
+            };
+            store.apply_pull_response(&resp).unwrap();
+        }
+    });
+    cli.join().unwrap();
+    desktop.join().unwrap();
+
+    let store = CoolDogStore::open(&data_dir).unwrap();
+    assert_eq!(store.get_overview_stats().unwrap().total_memos as usize, ROUNDS * 2);
+}
+
+#[test]
 fn offline_semantic_random_walk_cross_day_cross_tag_and_exclude_rotation() {
     let dir = TempDir::new().unwrap();
     let store = CoolDogStore::open_in_memory(dir.path()).unwrap();

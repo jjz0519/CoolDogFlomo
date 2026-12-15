@@ -18,7 +18,7 @@ use crate::models::{
     SyncOutboxEntry, TagTreeNode, UpdateMemoInput, WalkCandidate, WalkCandidateSource, YearStats,
 };
 use crate::parser::{normalize_tag, parse_content, rewrite_tag_in_content};
-use crate::schema::init_schema;
+use crate::schema::{begin_write_tx, init_schema};
 use crate::sync_store::upsert_memo_embedding_tx;
 use crate::time::{
     compare_utc_iso, days_in_month, format_utc_iso, local_day_utc_bounds, next_ulid,
@@ -85,7 +85,7 @@ impl CoolDogStore {
     pub fn set_setting(&self, key: &str, value: &Value) -> CoreResult<()> {
         validate_safe_setting_key(key)?;
         let now = now_utc_iso();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         set_setting_tx(&tx, key, value, &now)?;
         tx.commit()?;
         Ok(())
@@ -119,7 +119,7 @@ impl CoolDogStore {
     pub fn set_review_rule(&self, rule: &ReviewRule) -> CoreResult<()> {
         let count = rule.daily_count.clamp(1, 50);
         let now = now_utc_iso();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         set_setting_tx(&tx, "review.daily_count", &json!(count), &now)?;
         set_setting_tx(&tx, "review.range", &json!(rule.range), &now)?;
         set_setting_tx(&tx, "review.tag_whitelist", &json!(rule.tag_whitelist), &now)?;
@@ -173,7 +173,7 @@ impl CoolDogStore {
         }
         let flags_json = serde_json::to_string(&flags)?;
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
 
         // Validate every attachment exists, is not deleted, and is not owned by another memo.
         for att_id in &dedup_attachments {
@@ -293,7 +293,7 @@ impl CoolDogStore {
         }
 
         let now = now_utc_iso();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
 
         // Validate every attachment being added exists and is either staged or already owned by this memo.
         for att_id in &add_ids {
@@ -472,7 +472,7 @@ impl CoolDogStore {
         flags.is_pinned = Some(now.clone());
         let flags_json = serde_json::to_string(&flags)?;
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         tx.execute(
             "UPDATE memos SET is_pinned = ?1, flag_updated_at = ?2, updated_at = ?3 WHERE id = ?4",
             params![bool_to_i32(next), flags_json, now, id],
@@ -503,7 +503,7 @@ impl CoolDogStore {
         flags.is_starred = Some(now.clone());
         let flags_json = serde_json::to_string(&flags)?;
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         tx.execute(
             "UPDATE memos SET is_starred = ?1, flag_updated_at = ?2, updated_at = ?3 WHERE id = ?4",
             params![bool_to_i32(next), flags_json, now, id],
@@ -533,7 +533,7 @@ impl CoolDogStore {
         flags.review_excluded = Some(now.clone());
         let flags_json = serde_json::to_string(&flags)?;
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         tx.execute(
             "UPDATE memos SET review_excluded = ?1, flag_updated_at = ?2, updated_at = ?3 WHERE id = ?4",
             params![bool_to_i32(excluded), flags_json, now, id],
@@ -567,7 +567,7 @@ impl CoolDogStore {
             _ => existing.prev_reviewed_at.clone(),
         };
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         tx.execute(
             "UPDATE memos SET last_reviewed_at = ?1, prev_reviewed_at = ?2 WHERE id = ?3",
             params![now, next_prev_reviewed_at, id],
@@ -598,7 +598,7 @@ impl CoolDogStore {
         flags.deleted_at = Some(now.clone());
         let flags_json = serde_json::to_string(&flags)?;
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         tx.execute(
             "UPDATE memos SET deleted_at = ?1, flag_updated_at = ?2, updated_at = ?1 WHERE id = ?3",
             params![now, flags_json, id],
@@ -629,7 +629,7 @@ impl CoolDogStore {
         flags.deleted_at = Some(now.clone());
         let flags_json = serde_json::to_string(&flags)?;
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         tx.execute(
             "UPDATE memos SET deleted_at = NULL, flag_updated_at = ?1, updated_at = ?2 WHERE id = ?3",
             params![flags_json, now, id],
@@ -656,7 +656,7 @@ impl CoolDogStore {
             return Ok(());
         }
         let now = now_utc_iso();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         let local_files = purge_memo_tx(&tx, id, &now)?;
         tx.commit()?;
 
@@ -694,7 +694,7 @@ impl CoolDogStore {
             return Ok(0);
         }
         let now = now_utc_iso();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         let mut all_files = Vec::new();
         for id in ids {
             all_files.extend(purge_memo_tx(&tx, id, &now)?);
@@ -820,7 +820,7 @@ impl CoolDogStore {
         vec_bytes: &[u8],
     ) -> CoreResult<()> {
         let now = now_utc_iso();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         upsert_memo_embedding_tx(&tx, memo_id, content_hash_val, vec_bytes, &now)?;
         tx.commit()?;
         Ok(())
@@ -1306,7 +1306,7 @@ impl CoolDogStore {
         let norm = normalize_tag(path)
             .ok_or_else(|| CoreError::InvalidArgument(format!("invalid tag '{path}'")))?;
         let now = now_utc_iso();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         let current: Option<i32> = tx
             .query_row(
                 "SELECT is_pinned FROM tags WHERE path = ?1 AND deleted_at IS NULL",
@@ -1366,7 +1366,7 @@ impl CoolDogStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         let mut updated_count = 0u32;
 
         for (memo_id, old_content, old_hash) in affected {
@@ -1537,7 +1537,7 @@ impl CoolDogStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         for path in &empty_paths {
             tx.execute(
                 "UPDATE tags SET deleted_at = ?1, updated_at = ?1 WHERE path = ?2",
@@ -2010,7 +2010,7 @@ impl CoolDogStore {
 
             // Persist today's stable selection locally (not synced).
             let cache_json = serde_json::to_string(&chosen)?;
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = begin_write_tx(&self.conn)?;
             tx.execute("DELETE FROM daily_review_cache WHERE date != ?1", [&today_str])?;
             tx.execute(
                 "INSERT OR REPLACE INTO daily_review_cache (date, rule_hash, items_json) VALUES (?1, ?2, ?3)",

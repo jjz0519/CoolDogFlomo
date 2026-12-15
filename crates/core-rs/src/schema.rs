@@ -1,8 +1,18 @@
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::{CoreError, CoreResult};
 
 pub const SCHEMA_VERSION: i32 = 5;
+
+/// Begin a write transaction with `BEGIN IMMEDIATE`.
+///
+/// The desktop app and `cooldog` CLI write the same WAL database from separate processes. A
+/// deferred transaction that reads first and writes later fails instantly with `SQLITE_BUSY`
+/// (the busy timeout does not apply) if the other process commits in between; taking the write
+/// lock up front makes contention wait on `busy_timeout` instead.
+pub(crate) fn begin_write_tx(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+}
 
 pub fn init_schema(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
@@ -163,7 +173,7 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
         "#,
     )?;
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = begin_write_tx(conn)?;
     migrate_schema_tx(&tx, existing_version)?;
     tx.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",

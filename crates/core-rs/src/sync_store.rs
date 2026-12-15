@@ -11,6 +11,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::media::{extension_for_mime, sanitize_image_mime};
 use crate::models::{Attachment, Memo, MemoSource};
 use crate::parser::parse_content;
+use crate::schema::begin_write_tx;
 use crate::store::{
     bool_to_i32, delete_fts_tx, enqueue_outbox_tx, load_memo_relations, row_to_attachment,
     row_to_memo_base, sync_memo_refs_tx, sync_memo_tags_tx, upsert_fts_tx, CoolDogStore,
@@ -98,7 +99,7 @@ impl CoolDogStore {
         pushed_seq: i64,
         resp: &SyncPushResponse,
     ) -> CoreResult<PushAckStats> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
 
         // Watermark delete: delete only acknowledged local_seq entries (and never entries created
         // after `pushed_seq`). If a caller passes empty `results` (e.g. an empty ack in tests),
@@ -218,7 +219,7 @@ impl CoolDogStore {
     /// Attachments are re-uploaded only where the original image is cached locally.
     pub fn prepare_full_resync(&self) -> CoreResult<usize> {
         let now = now_utc_iso();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
         tx.execute("DELETE FROM sync_outbox", [])?;
         tx.execute("DELETE FROM sync_cursors", [])?;
 
@@ -340,7 +341,7 @@ impl CoolDogStore {
         let mut stats = PullApplyStats::default();
         let mut files_to_delete: Vec<String> = Vec::new();
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write_tx(&self.conn)?;
 
         // 1. Attachments first
         for att in &resp.attachments {
@@ -433,7 +434,7 @@ impl CoolDogStore {
             };
 
             if !abandoned.is_empty() {
-                let tx = self.conn.unchecked_transaction()?;
+                let tx = begin_write_tx(&self.conn)?;
                 for (att_id, _, _) in &abandoned {
                     tx.execute(
                         "UPDATE attachments SET local_path = NULL, local_thumb_path = NULL WHERE id = ?1",
