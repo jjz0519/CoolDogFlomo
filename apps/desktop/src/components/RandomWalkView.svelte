@@ -37,6 +37,10 @@
   let loading = $state(false);
   let saving = $state(false);
   let candSeq = 0;
+  // Cards already suggested at the current station: "换一批" excludes all of them, so repeated
+  // presses keep surfacing new cards instead of alternating between two batches.
+  let shownStationId: string | null = null;
+  let shownAtStation = new Set<string>();
 
   let currentMemo = $derived(trail.length > 0 ? trail[trail.length - 1] : null);
 
@@ -48,19 +52,25 @@
     return Array.from(set);
   });
 
-  async function loadCandidates(excludeIds: string[] = []) {
+  async function loadCandidates(refresh = false) {
     const cur = currentMemo;
     if (!cur) {
       candidates = [];
       candidatesUsedSemantic = false;
       return;
     }
+    if (!refresh || shownStationId !== cur.id) {
+      shownStationId = cur.id;
+      shownAtStation = new Set();
+    }
+    const excludeIds = Array.from(shownAtStation);
     const seq = ++candSeq;
     candidatesLoading = true;
     try {
       const visitedIds = trail.map((m) => m.id);
       const res = await api.randomWalkCandidates(visitedIds, excludeIds, cur.id, 3);
       if (seq !== candSeq) return;
+      for (const c of res.candidates) shownAtStation.add(c.memo.id);
       candidates = res.candidates;
       candidatesUsedSemantic = res.used_semantic;
       exhausted = res.exhausted;
@@ -111,8 +121,7 @@
 
   async function refreshBatch() {
     if (candidatesLoading) return;
-    const excludeIds = candidates.map((c) => c.memo.id);
-    await loadCandidates(excludeIds);
+    await loadCandidates(true);
   }
 
   function restart() {

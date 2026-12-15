@@ -113,6 +113,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var heatmapNavJob: Job? = null
     private var walkCandidatesJob: Job? = null
 
+    // Cards already suggested at the current walk station: "换一批" excludes all of them, so
+    // repeated presses keep surfacing new cards instead of alternating between two batches.
+    private var walkShownStationId: String? = null
+    private val walkShownAtStation = mutableSetOf<String>()
+
     private val _uiState = MutableStateFlow(
         MainUiState(
             syncStatus = syncCoordinator.status.value,
@@ -793,7 +798,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Offline Semantic Random Walk
     // -------------------------------------------------------------------------
 
-    private fun loadWalkCandidates(excludeIds: List<String> = emptyList()) {
+    private fun loadWalkCandidates(refresh: Boolean = false) {
         val st = _uiState.value
         val curId = st.walkTrail.lastOrNull()?.id
         if (curId == null) {
@@ -807,12 +812,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val visited = st.walkTrail.map { it.id }
+        if (!refresh || walkShownStationId != curId) {
+            walkShownStationId = curId
+            walkShownAtStation.clear()
+        }
+        val excludeIds = walkShownAtStation.toList()
         walkCandidatesJob?.cancel()
         _uiState.update { it.copy(walkCandidatesLoading = true) }
         walkCandidatesJob = viewModelScope.launch {
             runCatching {
                 repository.randomWalkCandidates(visited, excludeIds, curId, 3u)
             }.onSuccess { res ->
+                if (walkShownStationId == curId) {
+                    res.candidates.forEach { walkShownAtStation.add(it.memo.id) }
+                }
                 _uiState.update {
                     it.copy(
                         walkCandidates = res.candidates,
@@ -890,8 +903,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshWalkCandidates() {
         val st = _uiState.value
         if (st.walkCandidatesLoading) return
-        val excludeIds = st.walkCandidates.map { it.memo.id }
-        loadWalkCandidates(excludeIds)
+        loadWalkCandidates(refresh = true)
     }
 
     fun setWalkFinished(finished: Boolean) {
