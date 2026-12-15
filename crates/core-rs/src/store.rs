@@ -826,6 +826,52 @@ impl CoolDogStore {
         Ok(row.filter(|v| v.len() == EMBEDDING_DIM))
     }
 
+    /// Keyword track for hybrid RRF fusion: the same structural filters as `list_memos_light`,
+    /// but ordered by FTS5 `bm25` relevance (then recency) instead of pinned-first chronology, so
+    /// pinned cards no longer win rank #1 just for containing the keyword. Terms shorter than
+    /// 3 chars only filter via `LIKE` (no relevance signal) and fall back to recency.
+    fn keyword_track_ids(&self, query: &ListMemosQuery, limit: usize) -> CoreResult<Vec<String>> {
+        let Some((mut where_clauses, where_params)) = build_list_where_clauses(query, false)?
+        else {
+            return Ok(Vec::new());
+        };
+        let terms = build_search_terms(
+            query.search.as_deref().unwrap_or(""),
+            matches!(query.view, MemoViewFilter::Trash),
+        );
+        where_clauses.extend(terms.like_clauses);
+
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        let sql = match terms.fts_match {
+            Some(fts_match) => {
+                // The MATCH placeholder precedes the WHERE placeholders textually.
+                params.push(rusqlite::types::Value::Text(fts_match));
+                format!(
+                    "SELECT m.id
+                     FROM memos m
+                     JOIN (SELECT rowid AS fts_rowid, bm25(memos_fts) AS fts_score
+                           FROM memos_fts WHERE memos_fts MATCH ?) f
+                       ON f.fts_rowid = m.rowid
+                     WHERE {}
+                     ORDER BY f.fts_score ASC, m.created_at DESC, m.id DESC
+                     LIMIT ?",
+                    where_clauses.join(" AND ")
+                )
+            }
+            None => format!(
+                "SELECT m.id FROM memos m WHERE {} ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+                where_clauses.join(" AND ")
+            ),
+        };
+        params.extend(where_params);
+        params.extend(terms.like_params);
+        params.push(rusqlite::types::Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Local hybrid search combining FTS5/LIKE keyword results with local 256-byte int8 cosine
     /// similarity via Reciprocal Rank Fusion (RRF). Falls back cleanly to keyword-only when
     /// `query_embedding` is `None`, search text is blank, view is Trash, or no local embeddings exist.
@@ -886,11 +932,9 @@ impl CoolDogStore {
         let offset = query.offset.unwrap_or(0) as usize;
         let track_limit = HYBRID_TRACK_CANDIDATES.max(offset.saturating_add(limit)).min(1000);
 
-        // 1. Keyword track
-        let mut kw_query = query.clone();
-        kw_query.limit = Some(track_limit as u32);
-        kw_query.offset = Some(0);
-        let kw_memos = self.list_memos_light(&kw_query)?;
+        // 1. Keyword track (ranked by FTS5 bm25 relevance, not pinned-first chronology)
+        let kw_ids = self.keyword_track_ids(query, track_limit)?;
+        let kw_memos = self.load_memos_by_ids(&kw_ids)?;
 
         let mut kw_rank_map: HashMap<String, usize> = HashMap::with_capacity(kw_memos.len());
         let mut memo_cache: HashMap<String, Memo> = HashMap::with_capacity(kw_memos.len());
@@ -2849,26 +2893,55 @@ fn build_list_where_clauses(
 
     if include_search {
         if let Some(ref raw_search) = query.search {
-            let mut fts_phrases = Vec::new();
-            for term in raw_search.split_whitespace() {
-                if term.chars().count() >= 3 && !matches!(query.view, MemoViewFilter::Trash) {
-                    fts_phrases.push(escape_fts5_phrase(term));
-                } else {
-                    let escaped = escape_like(term);
-                    where_clauses.push("LOWER(m.content) LIKE LOWER(?) ESCAPE '\\'".into());
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
-                }
-            }
-            if !fts_phrases.is_empty() {
+            let terms =
+                build_search_terms(raw_search, matches!(query.view, MemoViewFilter::Trash));
+            where_clauses.extend(terms.like_clauses);
+            sql_params.extend(terms.like_params);
+            if let Some(fts_match) = terms.fts_match {
                 where_clauses.push(
                     "m.rowid IN (SELECT rowid FROM memos_fts WHERE memos_fts MATCH ?)".into(),
                 );
-                sql_params.push(rusqlite::types::Value::Text(fts_phrases.join(" ")));
+                sql_params.push(rusqlite::types::Value::Text(fts_match));
             }
         }
     }
 
     Ok(Some((where_clauses, sql_params)))
+}
+
+struct SearchTerms {
+    /// `LIKE` filters for terms shorter than 3 chars (or every term in the Trash view, whose memos
+    /// are not indexed in FTS5).
+    like_clauses: Vec<String>,
+    like_params: Vec<rusqlite::types::Value>,
+    /// FTS5 `trigram` MATCH expression intersecting all terms of 3+ chars.
+    fts_match: Option<String>,
+}
+
+fn build_search_terms(raw_search: &str, is_trash: bool) -> SearchTerms {
+    let mut terms = SearchTerms {
+        like_clauses: Vec::new(),
+        like_params: Vec::new(),
+        fts_match: None,
+    };
+    let mut fts_phrases = Vec::new();
+    for term in raw_search.split_whitespace() {
+        if term.chars().count() >= 3 && !is_trash {
+            fts_phrases.push(escape_fts5_phrase(term));
+        } else {
+            let escaped = escape_like(term);
+            terms
+                .like_clauses
+                .push("LOWER(m.content) LIKE LOWER(?) ESCAPE '\\'".into());
+            terms
+                .like_params
+                .push(rusqlite::types::Value::Text(format!("%{escaped}%")));
+        }
+    }
+    if !fts_phrases.is_empty() {
+        terms.fts_match = Some(fts_phrases.join(" "));
+    }
+    terms
 }
 
 fn load_active_tags_map(conn: &Connection) -> CoreResult<HashMap<String, Vec<String>>> {

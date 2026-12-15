@@ -257,6 +257,43 @@ fn hybrid_search_rrf_fusion_filters_and_offline_fallback() {
 }
 
 #[test]
+fn hybrid_keyword_track_ranks_by_relevance_not_pinned_recency() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+
+    // Pinned and newest, but mentions the keyword only once in a long, unrelated note.
+    let relevant = store
+        .create_memo(CreateMemoInput {
+            content: "咖啡豆烘焙度对比：咖啡豆浅烘偏酸，咖啡豆深烘偏苦".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let pinned_weak = store
+        .create_memo(CreateMemoInput {
+            content: "周末计划：整理书架、修自行车、给阳台的花换盆、顺路买一包咖啡豆、晚上看电影、写周报、预约体检、给家里打电话".into(),
+            is_pinned: true,
+            ..Default::default()
+        })
+        .unwrap();
+    for memo in [&relevant, &pinned_weak] {
+        store
+            .upsert_memo_embedding(&memo.memo.id, &memo.memo.content_hash, &unit_vec(30, None))
+            .unwrap();
+    }
+
+    // Query vector orthogonal to both docs: the semantic track is empty, so the fused order is
+    // exactly the keyword track order.
+    let q = ListMemosQuery {
+        search: Some("咖啡豆".into()),
+        ..Default::default()
+    };
+    let resp = store.hybrid_search(&q, Some(&unit_vec(90, None))).unwrap();
+    assert!(resp.semantic_used);
+    let ids: Vec<&str> = resp.hits.iter().map(|h| h.memo.memo.id.as_str()).collect();
+    assert_eq!(ids, vec![relevant.memo.id.as_str(), pinned_weak.memo.id.as_str()]);
+}
+
+#[test]
 fn offline_semantic_random_walk_cross_day_cross_tag_and_exclude_rotation() {
     let dir = TempDir::new().unwrap();
     let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
