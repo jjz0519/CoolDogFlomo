@@ -256,6 +256,63 @@ async fn webhook_inline_embedding_and_daily_quota_fuse() {
 }
 
 #[tokio::test]
+async fn flush_backfill_leaves_quota_reserved_for_query_embeddings() {
+    // Daily limit 10 -> /internal/flush may only spend up to 8, keeping 2 for search queries.
+    let srv = spawn_server(10).await;
+    let http = http_no_proxy();
+
+    // 6 memos pushed while Vertex is failing: inline reserves 5 units, all 6 stay pending.
+    srv.embedding.set_fail_mode(true);
+    let dir = TempDir::new().unwrap();
+    let store = Mutex::new(CoolDogStore::open_in_memory(dir.path()).unwrap());
+    for i in 1..=6 {
+        store
+            .lock()
+            .unwrap()
+            .create_memo(CreateMemoInput {
+                content: format!("存量回填卡片 {i}"),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let client = client_for(&srv.base_url, "Win-Reserve");
+    client.sync_once(&store).await.unwrap();
+    srv.embedding.set_fail_mode(false);
+
+    // Backfill stops at 8/10 (3 generated), even though 3 memos are still pending.
+    let flush_resp = http
+        .post(format!("{}/internal/flush", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(flush_resp.status(), StatusCode::OK);
+    let summary: FlushSummary = flush_resp.json().await.unwrap();
+    assert_eq!(summary.embeddings_generated, 3);
+    assert!(summary.embedding_quota_reached);
+    assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+
+    // The reserved share still serves semantic search queries.
+    for _ in 0..2 {
+        let q_resp = http
+            .post(format!("{}/api/v1/embed/query", srv.base_url))
+            .bearer_auth(MASTER_TOKEN)
+            .json(&serde_json::json!({ "query": "预留配额检索" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(q_resp.status(), StatusCode::OK);
+    }
+    let q_resp = http
+        .post(format!("{}/api/v1/embed/query", srv.base_url))
+        .bearer_auth(MASTER_TOKEN)
+        .json(&serde_json::json!({ "query": "超出每日上限" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn memo_source_create_and_update_sync_across_devices() {
     let srv = spawn_server(100).await;
 

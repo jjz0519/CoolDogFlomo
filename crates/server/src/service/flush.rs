@@ -24,6 +24,15 @@ const MAX_DIRTY_MONTHS_PER_FLUSH: usize = 15;
 const MAX_EMBEDDINGS_PER_FLUSH: u32 = 40;
 const FLUSH_EMBED_CONCURRENCY: usize = 4;
 const FLUSH_EMBED_BUDGET: StdDuration = StdDuration::from_secs(35);
+/// Share (percent) of `DAILY_EMBEDDING_LIMIT` the scheduled backfill may spend. The remainder
+/// stays reserved for `/embed/query` searches and inline push/webhook embeddings, so a large
+/// historical backlog never disables semantic search for the rest of the day.
+const FLUSH_QUOTA_SHARE_PERCENT: u64 = 80;
+
+/// Daily quota ceiling applied to `/internal/flush` backfill (80% of the configured limit).
+pub fn backfill_quota_limit(daily_limit: u64) -> u64 {
+    daily_limit.saturating_mul(FLUSH_QUOTA_SHARE_PERCENT) / 100
+}
 
 /// Execute all idempotent scheduled background jobs for `/internal/flush` (Section 3.3.1, 3.3.3, 5):
 /// 1. Convert expired trash memos (`deleted_at <= now - 30d`) to permanent tombstones.
@@ -181,6 +190,7 @@ async fn backfill_embeddings(
     }
 
     let today_nz = today_in_tz(BUCKET_TIMEZONE).format("%Y-%m-%d").to_string();
+    let backfill_limit = backfill_quota_limit(config.daily_embedding_limit);
     let deadline = Instant::now() + FLUSH_EMBED_BUDGET;
     let quota_reached = Arc::new(AtomicBool::new(false));
     let consecutive_errors = Arc::new(AtomicUsize::new(0));
@@ -199,7 +209,7 @@ async fn backfill_embeddings(
 
         let desired = chunk.len();
         let allowed_count = match repo
-            .try_consume_embedding_quota(&today_nz, desired as u64, config.daily_embedding_limit)
+            .try_consume_embedding_quota(&today_nz, desired as u64, backfill_limit)
             .await
         {
             Ok(true) => desired,
@@ -208,7 +218,7 @@ async fn backfill_embeddings(
                 let mut grabbed = 0usize;
                 for _ in 0..desired {
                     match repo
-                        .try_consume_embedding_quota(&today_nz, 1, config.daily_embedding_limit)
+                        .try_consume_embedding_quota(&today_nz, 1, backfill_limit)
                         .await
                     {
                         Ok(true) => grabbed += 1,
