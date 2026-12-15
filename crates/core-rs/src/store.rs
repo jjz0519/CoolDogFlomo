@@ -29,6 +29,8 @@ use crate::time::{
 pub struct CoolDogStore {
     pub(crate) conn: Connection,
     pub(crate) attachments_dir: PathBuf,
+    /// Persistent data directory (`None` for in-memory stores); hosts the cross-process sync lock.
+    pub(crate) data_dir: Option<PathBuf>,
 }
 
 impl CoolDogStore {
@@ -44,6 +46,7 @@ impl CoolDogStore {
         Ok(Self {
             conn,
             attachments_dir,
+            data_dir: Some(data_dir.to_path_buf()),
         })
     }
 
@@ -56,6 +59,7 @@ impl CoolDogStore {
         Ok(Self {
             conn,
             attachments_dir,
+            data_dir: None,
         })
     }
 

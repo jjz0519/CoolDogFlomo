@@ -27,6 +27,14 @@ use crate::time::{
     validate_safe_id, validate_safe_setting_key,
 };
 
+const SYNC_LOCK_FILENAME: &str = ".cooldog-sync.lock";
+
+/// Guard for the cross-process sync lock; dropping it closes the file and releases the lock.
+#[derive(Debug)]
+pub struct SyncProcessLock {
+    _file: Option<fs::File>,
+}
+
 impl CoolDogStore {
     /// Count pending local outbox mutations waiting to be pushed.
     pub fn count_pending_outbox(&self) -> CoreResult<u64> {
@@ -87,6 +95,28 @@ impl CoolDogStore {
             },
             max_seq,
         )))
+    }
+
+    /// Try to take the cross-process sync lock (`<data_dir>/.cooldog-sync.lock`).
+    ///
+    /// The desktop app and the `cooldog` CLI share one data directory; running two sync cycles at
+    /// once would push the same outbox twice and upload the same attachments twice (leaving
+    /// orphan Drive files). Returns `Ok(None)` while another process holds the lock. In-memory
+    /// stores (tests) get a no-op guard. The lock is released when the guard is dropped.
+    pub fn try_acquire_sync_lock(&self) -> CoreResult<Option<SyncProcessLock>> {
+        let Some(ref data_dir) = self.data_dir else {
+            return Ok(Some(SyncProcessLock { _file: None }));
+        };
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(data_dir.join(SYNC_LOCK_FILENAME))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(SyncProcessLock { _file: Some(file) })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     /// Acknowledge a push response using `local_seq` watermark protection:

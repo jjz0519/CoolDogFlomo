@@ -29,6 +29,7 @@ pub use parser::{
 };
 pub use store::{heatmap_dot_count, CoolDogStore};
 pub use sync::*;
+pub use sync_store::SyncProcessLock;
 #[cfg(feature = "sync-http")]
 pub use sync_client::{validate_server_url, SyncClient, SyncClientConfig};
 pub use time::{

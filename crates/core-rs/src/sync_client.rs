@@ -12,6 +12,7 @@ use crate::embedding::{decode_embedding_b64, EMBEDDING_DIM};
 use crate::error::{CoreError, CoreResult};
 use crate::media::{extension_for_mime, sanitize_image_mime};
 use crate::store::CoolDogStore;
+use crate::sync_store::SyncProcessLock;
 use crate::sync::{
     AttachmentUploadMetadata, EmbedQueryRequest, EmbedQueryResponse, RemoteAttachment, SyncCursor,
     SyncCursors, SyncPullRequest, SyncPullResponse, SyncPushResponse, SyncReport,
@@ -198,6 +199,7 @@ impl SyncClient {
     /// 2. Upload pending local attachments (original + thumbnail) to Google Drive via server.
     /// 3. Pull changes per collection (rewinding cursor 5s on first page, exact pagination after).
     pub async fn sync_once(&self, store: &Mutex<CoolDogStore>) -> CoreResult<SyncReport> {
+        let _process_lock = acquire_process_sync_lock(store).await?;
         let mut report = SyncReport::default();
 
         // 1. Push loop
@@ -338,6 +340,7 @@ impl SyncClient {
 
     /// Pull-only sync (e.g., on window focus when there are no local mutations to push).
     pub async fn pull_only(&self, store: &Mutex<CoolDogStore>) -> CoreResult<SyncReport> {
+        let _process_lock = acquire_process_sync_lock(store).await?;
         let mut report = SyncReport::default();
         self.pull_into_report(store, &mut report).await?;
         Ok(report)
@@ -599,6 +602,26 @@ async fn read_bounded_error_body(resp: reqwest::Response) -> String {
     match read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES).await {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(_) => "<error body truncated>".to_string(),
+    }
+}
+
+/// Wait (up to 30s) for the cross-process sync lock so the desktop app and `cooldog` CLI never run
+/// overlapping sync cycles against the same data directory.
+async fn acquire_process_sync_lock(store: &Mutex<CoolDogStore>) -> CoreResult<SyncProcessLock> {
+    const WAIT_BUDGET: Duration = Duration::from_secs(30);
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    let deadline = std::time::Instant::now() + WAIT_BUDGET;
+    loop {
+        let attempt = lock_store(store)?.try_acquire_sync_lock()?;
+        if let Some(lock) = attempt {
+            return Ok(lock);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(CoreError::Sync(
+                "另一个进程（桌面端或 cooldog CLI）正在同步，请稍后重试".into(),
+            ));
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 

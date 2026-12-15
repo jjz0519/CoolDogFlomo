@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-sync-http = ["dep:reqwest"]
+sync-http = ["dep:reqwest", "dep:tokio"]
 
 [dependencies]
 base64.workspace = true
@@ -20,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["time"], optional = true }
 ulid.workspace = true
 
 [dev-dependencies]

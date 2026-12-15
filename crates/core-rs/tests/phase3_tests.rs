@@ -384,6 +384,28 @@ fn two_processes_writing_the_same_wal_database_never_fail_busy() {
 }
 
 #[test]
+fn sync_lock_is_exclusive_across_processes_sharing_a_data_dir() {
+    let dir = TempDir::new().unwrap();
+    let desktop = CoolDogStore::open(dir.path()).unwrap();
+    let cli = CoolDogStore::open(dir.path()).unwrap();
+
+    let held = desktop.try_acquire_sync_lock().unwrap();
+    assert!(held.is_some());
+    assert!(cli.try_acquire_sync_lock().unwrap().is_none());
+
+    drop(held);
+    let cli_lock = cli.try_acquire_sync_lock().unwrap();
+    assert!(cli_lock.is_some());
+    assert!(desktop.try_acquire_sync_lock().unwrap().is_none());
+
+    // In-memory stores (tests) never contend.
+    let mem_dir = TempDir::new().unwrap();
+    let mem = CoolDogStore::open_in_memory(mem_dir.path()).unwrap();
+    let _a = mem.try_acquire_sync_lock().unwrap().unwrap();
+    assert!(mem.try_acquire_sync_lock().unwrap().is_some());
+}
+
+#[test]
 fn offline_semantic_random_walk_cross_day_cross_tag_and_exclude_rotation() {
     let dir = TempDir::new().unwrap();
     let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
