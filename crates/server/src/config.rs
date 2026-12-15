@@ -12,8 +12,6 @@ pub struct SecretBundle {
     #[serde(default)]
     pub master_api_token: String,
     #[serde(default)]
-    pub mcp_token: String,
-    #[serde(default)]
     pub webhook_token: String,
     #[serde(default)]
     pub drive_client_id: String,
@@ -33,7 +31,6 @@ impl fmt::Debug for SecretBundle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretBundle")
             .field("master_api_token", &redact(&self.master_api_token))
-            .field("mcp_token", &redact(&self.mcp_token))
             .field("webhook_token", &redact(&self.webhook_token))
             .field("drive_client_id", &redact(&self.drive_client_id))
             .field("drive_client_secret", &redact(&self.drive_client_secret))
@@ -105,7 +102,6 @@ impl ServerConfig {
 
         // Individual env overrides (convenient for local dev / tests)
         overlay_env(&mut secrets.master_api_token, "MASTER_API_TOKEN");
-        overlay_env(&mut secrets.mcp_token, "MCP_TOKEN");
         overlay_env(&mut secrets.webhook_token, "WEBHOOK_TOKEN");
         overlay_env(&mut secrets.drive_client_id, "DRIVE_CLIENT_ID");
         overlay_env(&mut secrets.drive_client_secret, "DRIVE_CLIENT_SECRET");

@@ -25,7 +25,6 @@ Generate independent 256-bit random tokens (`MASTER_API_TOKEN`, `WEBHOOK_TOKEN`)
 {
   "master_api_token": "<256-bit-hex>",
   "webhook_token": "<256-bit-hex>",
-  "mcp_token": "<optional-unused-reserved>",
   "drive_client_id": "<oauth-client-id>",
   "drive_client_secret": "<oauth-client-secret>",
   "drive_refresh_token": "<oauth-refresh-token>",

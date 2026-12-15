@@ -48,7 +48,6 @@ async fn spawn_test_server(allow_unauth_flush: bool) -> TestHarness {
         embedding_backend: EmbeddingBackend::Mock,
         secrets: SecretBundle {
             master_api_token: TEST_MASTER_TOKEN.into(),
-            mcp_token: "test-mcp-token".into(),
             webhook_token: TEST_WEBHOOK_TOKEN.into(),
             scheduler_service_account: Some("cooldog-scheduler@test.iam.gserviceaccount.com".into()),
             ..Default::default()

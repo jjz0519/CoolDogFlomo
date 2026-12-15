@@ -44,7 +44,6 @@ async fn spawn_server(daily_embedding_limit: u64) -> Harness {
         embedding_backend: EmbeddingBackend::Mock,
         secrets: SecretBundle {
             master_api_token: MASTER_TOKEN.into(),
-            mcp_token: String::new(),
             webhook_token: WEBHOOK_TOKEN.into(),
             ..Default::default()
         },
