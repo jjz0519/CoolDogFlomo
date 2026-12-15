@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use cooldog_server::auth::OidcVerifier;
 use cooldog_server::config::{EmbeddingBackend, SecretBundle, ServerConfig, StorageBackend};
 use cooldog_server::drive::memory::MemoryDriveStorage;
-use cooldog_server::embedding::mock::MockEmbeddingClient;
+use cooldog_server::embedding::mock::{MockEmbeddingClient, MOCK_PERMANENT_FAILURE_MARKER};
 use cooldog_server::repository::memory::MemoryRepository;
 use cooldog_server::routes::{build_router, AppState};
+use cooldog_server::service::flush::MAX_EMBED_ATTEMPTS;
 use core_rs::embedding::EMBEDDING_DIM;
 use core_rs::{
     CoolDogStore, CreateMemoInput, FlushSummary, ListMemosQuery, MemoSource, SyncClient,
@@ -310,6 +311,91 @@ async fn flush_backfill_leaves_quota_reserved_for_query_embeddings() {
         .await
         .unwrap();
     assert_eq!(q_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn flush_gives_up_on_permanently_rejected_memo_until_content_changes() {
+    let srv = spawn_server(100).await;
+    let http = http_no_proxy();
+
+    let dir = TempDir::new().unwrap();
+    let store = Mutex::new(CoolDogStore::open_in_memory(dir.path()).unwrap());
+    let poison = store
+        .lock()
+        .unwrap()
+        .create_memo(CreateMemoInput {
+            content: format!("无法生成向量的卡片 {MOCK_PERMANENT_FAILURE_MARKER}"),
+            ..Default::default()
+        })
+        .unwrap();
+    let client = client_for(&srv.base_url, "Win-Poison");
+    client.sync_once(&store).await.unwrap();
+    assert!(srv.repo.get_cloud_memo(&poison.memo.id).await.unwrap().embedding_pending);
+
+    // Each tick retries once; a single rejection is logged, not reported as a flush error.
+    for tick in 1..=MAX_EMBED_ATTEMPTS {
+        let resp = http
+            .post(format!("{}/internal/flush", srv.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let summary: FlushSummary = resp.json().await.unwrap();
+        assert!(summary.errors.is_empty(), "tick {tick}: {:?}", summary.errors);
+        let cloud = srv.repo.get_cloud_memo(&poison.memo.id).await.unwrap();
+        assert_eq!(cloud.embedding_attempts, tick);
+        assert_eq!(cloud.embedding_pending, tick < MAX_EMBED_ATTEMPTS);
+    }
+
+    // Given up: later ticks no longer call Vertex AI for it.
+    let calls_before = srv.embedding.call_count();
+    http.post(format!("{}/internal/flush", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(srv.embedding.call_count(), calls_before);
+
+    // Editing the content re-queues it with a fresh retry budget (and embeds inline).
+    store
+        .lock()
+        .unwrap()
+        .update_memo(
+            &poison.memo.id,
+            UpdateMemoInput {
+                content: Some("修改后可以生成向量的卡片".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    client.sync_once(&store).await.unwrap();
+    let cloud = srv.repo.get_cloud_memo(&poison.memo.id).await.unwrap();
+    assert_eq!(cloud.embedding_attempts, 0);
+    assert!(!cloud.embedding_pending);
+    assert!(cloud.remote.embedding_i8.is_some());
+
+    // Several consecutive rejections in one tick still raise an alert (HTTP 500).
+    for i in 1..=3 {
+        store
+            .lock()
+            .unwrap()
+            .create_memo(CreateMemoInput {
+                content: format!("连续失败 {i} {MOCK_PERMANENT_FAILURE_MARKER}"),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    client.sync_once(&store).await.unwrap();
+    let resp = http
+        .post(format!("{}/internal/flush", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let summary: FlushSummary = resp.json().await.unwrap();
+    assert!(summary
+        .errors
+        .iter()
+        .any(|e| e.contains("consecutive failures")));
 }
 
 #[tokio::test]

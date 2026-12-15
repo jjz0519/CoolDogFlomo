@@ -93,6 +93,7 @@ const MEMO_DOC_READ_FIELDS: &[&str] = &[
     "embedding_content_hash",
     "is_active",
     "embedding_pending",
+    "embedding_attempts",
 ];
 
 const MEMO_WRITE_MASK_FIELDS: &[&str] = &[
@@ -118,6 +119,7 @@ const MEMO_WRITE_MASK_FIELDS: &[&str] = &[
     "embedding_content_hash",
     "is_active",
     "embedding_pending",
+    "embedding_attempts",
 ];
 
 #[derive(Clone)]
@@ -449,6 +451,7 @@ impl FirestoreRepository {
                 json!({ "nullValue": Value::Null }),
             );
             fields.insert("embedding_pending".into(), json!({ "booleanValue": false }));
+            fields.insert("embedding_attempts".into(), json!({ "integerValue": "0" }));
         } else {
             // Store 256-byte quantized vector natively as Firestore `bytesValue`.
             fields.insert(
@@ -1903,6 +1906,7 @@ impl CloudRepository for FirestoreRepository {
             remote: memo,
             is_active,
             embedding_pending,
+            embedding_attempts: 0,
         };
         let write = self.build_memo_write(&cloud, clear_emb)?;
         self.commit_writes(vec![write], None).await?;
@@ -1963,6 +1967,7 @@ impl CloudRepository for FirestoreRepository {
                 remote: m,
                 is_active,
                 embedding_pending,
+                embedding_attempts: 0,
             };
             writes.push(self.build_memo_write(&cloud, clear_emb)?);
         }
@@ -2189,6 +2194,73 @@ impl CloudRepository for FirestoreRepository {
             "Firestore daily embedding quota transaction aborted after retries".into(),
         ))
     }
+
+    async fn record_embedding_failure(
+        &self,
+        memo_id: &str,
+        expected_hash: &str,
+        max_attempts: u32,
+    ) -> ServerResult<bool> {
+        validate_safe_id(memo_id, "memo_id")?;
+        for attempt in 0..3 {
+            let tx = self.begin_transaction().await?;
+            let doc = match self
+                .get_document_masked(
+                    "memos",
+                    memo_id,
+                    Some(&tx),
+                    Some(&["is_active", "content_hash", "embedding_pending", "embedding_attempts"]),
+                )
+                .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(e);
+                }
+            };
+            let Some((_id, map)) = doc else {
+                self.rollback_transaction(&tx).await;
+                return Ok(false);
+            };
+            let is_active = map.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_pending = map
+                .get("embedding_pending")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let current_hash = map.get("content_hash").and_then(|v| v.as_str()).unwrap_or("");
+            if !is_active || !is_pending || current_hash != expected_hash {
+                self.rollback_transaction(&tx).await;
+                return Ok(false);
+            }
+            let attempts = map
+                .get("embedding_attempts")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .saturating_add(1);
+            let give_up = attempts >= max_attempts as u64;
+
+            let write = json!({
+                "update": {
+                    "name": self.doc_name("memos", memo_id),
+                    "fields": {
+                        "embedding_attempts": { "integerValue": attempts.to_string() },
+                        "embedding_pending": { "booleanValue": !give_up },
+                    }
+                },
+                "updateMask": { "fieldPaths": ["embedding_attempts", "embedding_pending"] }
+            });
+            match self.commit_writes(vec![write], Some(&tx)).await {
+                Ok(_) => return Ok(give_up),
+                Err(ServerError::Conflict(_)) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(40 * (attempt + 1) as u64)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn map_to_remote_memo(mut map: Map<String, Value>) -> ServerResult<RemoteMemo> {
@@ -2218,11 +2290,17 @@ fn map_to_cloud_memo(map: Map<String, Value>) -> ServerResult<CloudMemo> {
         .get("embedding_pending")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let embedding_attempts = map
+        .get("embedding_attempts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
     let remote = map_to_remote_memo(map)?;
     Ok(CloudMemo {
         remote,
         is_active,
         embedding_pending,
+        embedding_attempts,
     })
 }
 
@@ -2360,6 +2438,7 @@ mod tests {
             },
             is_active: true,
             embedding_pending: false,
+            embedding_attempts: 0,
         };
 
         let w = repo.build_memo_write(&memo, false).unwrap();

@@ -13,7 +13,7 @@ use core_rs::{render_monthly_markdown, FlushSummary};
 use crate::config::ServerConfig;
 use crate::drive::DriveStorage;
 use crate::embedding::{EmbeddingClient, EmbeddingTaskType};
-use crate::error::ServerResult;
+use crate::error::{ServerError, ServerResult};
 use crate::repository::CloudRepository;
 use crate::service::backup::{export_backup_jsonl_gz, is_backup_due};
 
@@ -28,6 +28,11 @@ const FLUSH_EMBED_BUDGET: StdDuration = StdDuration::from_secs(35);
 /// stays reserved for `/embed/query` searches and inline push/webhook embeddings, so a large
 /// historical backlog never disables semantic search for the rest of the day.
 const FLUSH_QUOTA_SHARE_PERCENT: u64 = 80;
+/// Permanent (HTTP 400-class) embedding rejections tolerated per memo content before the memo
+/// leaves the pending queue, so a poison memo cannot fail, alert and burn quota forever.
+pub const MAX_EMBED_ATTEMPTS: u32 = 3;
+/// Consecutive failures within one tick that abort the remaining backfill and raise an alert.
+const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 3;
 
 /// Daily quota ceiling applied to `/internal/flush` backfill (80% of the configured limit).
 pub fn backfill_quota_limit(daily_limit: u64) -> u64 {
@@ -201,7 +206,7 @@ async fn backfill_embeddings(
     // Reserve quota ONCE per chunk before fanning out to avoid Firestore contention on system_state/global.
     for chunk in pending.chunks(FLUSH_EMBED_CONCURRENCY) {
         if quota_reached.load(Ordering::SeqCst)
-            || consecutive_errors.load(Ordering::SeqCst) >= 3
+            || consecutive_errors.load(Ordering::SeqCst) >= MAX_CONSECUTIVE_EMBED_FAILURES
             || Instant::now() >= deadline
         {
             break;
@@ -290,6 +295,30 @@ async fn backfill_embeddings(
                             }
                         }
                     }
+                    Ok(Err(ServerError::BadRequest(msg))) => {
+                        // Vertex rejected this exact input: retrying the same content cannot
+                        // succeed, so count it against the memo instead of alerting every tick.
+                        err_streak.fetch_add(1, Ordering::SeqCst);
+                        match repo
+                            .record_embedding_failure(
+                                &memo.remote.id,
+                                &memo.remote.content_hash,
+                                MAX_EMBED_ATTEMPTS,
+                            )
+                            .await
+                        {
+                            Ok(gave_up) => tracing::warn!(
+                                memo_id = %memo.remote.id,
+                                error = %msg,
+                                gave_up,
+                                "embedding input rejected by Vertex AI"
+                            ),
+                            Err(e) => err_list.lock().await.push(format!(
+                                "record_embedding_failure({}) failed: {e}",
+                                memo.remote.id
+                            )),
+                        }
+                    }
                     Ok(Err(e)) => {
                         err_streak.fetch_add(1, Ordering::SeqCst);
                         err_list.lock().await.push(format!(
@@ -320,6 +349,13 @@ async fn backfill_embeddings(
             }
             _ => {}
         }
+    }
+
+    let streak = consecutive_errors.load(Ordering::SeqCst);
+    if streak >= MAX_CONSECUTIVE_EMBED_FAILURES {
+        errors.lock().await.push(format!(
+            "embedding backfill aborted after {streak} consecutive failures"
+        ));
     }
 
     summary.embeddings_generated = generated.load(Ordering::SeqCst) as u32;

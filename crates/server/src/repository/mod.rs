@@ -27,6 +27,10 @@ pub struct CloudMemo {
     pub remote: RemoteMemo,
     pub is_active: bool,
     pub embedding_pending: bool,
+    /// Consecutive permanent embedding failures for the current `content_hash`; once it reaches
+    /// the flush retry cap the memo leaves the pending queue until its content changes.
+    #[serde(default)]
+    pub embedding_attempts: u32,
 }
 
 impl CloudMemo {
@@ -251,6 +255,18 @@ pub trait CloudRepository: Send + Sync {
         count: u64,
         daily_limit: u64,
     ) -> ServerResult<bool>;
+
+    /// Record a permanent (non-retryable) embedding failure for the memo's current content.
+    /// Increments `embedding_attempts` ONLY IF the memo is still active with `content_hash ==
+    /// expected_hash`; once it reaches `max_attempts`, clears `embedding_pending` so the memo stops
+    /// blocking backfill. Does not touch `server_updated_at` (server-only fields).
+    /// Returns `true` when the memo was given up on.
+    async fn record_embedding_failure(
+        &self,
+        memo_id: &str,
+        expected_hash: &str,
+        max_attempts: u32,
+    ) -> ServerResult<bool>;
 }
 
 // =============================================================================
@@ -377,6 +393,7 @@ pub fn compute_memo_transition(
             },
             is_active: false,
             embedding_pending: false,
+            embedding_attempts: 0,
         };
 
         return Ok(ComputedMemoTransition {
@@ -505,6 +522,7 @@ pub fn compute_memo_transition(
             },
             is_active,
             embedding_pending,
+            embedding_attempts: 0,
         };
 
         return Ok(ComputedMemoTransition {
@@ -542,6 +560,7 @@ pub fn compute_memo_transition(
             next.remote.embedding_i8 = None;
             next.remote.embedding_content_hash = None;
             next.embedding_pending = !new_content.trim().is_empty();
+            next.embedding_attempts = 0;
             mark_dirty = true;
         } else {
             // Content conflict! Keep server version, create conflict copy for client version.
@@ -797,6 +816,7 @@ pub fn build_conflict_copy(
         },
         is_active: true,
         embedding_pending: true,
+        embedding_attempts: 0,
     }
 }
 
@@ -853,6 +873,7 @@ pub fn build_webhook_memo(req: &WebhookMemoRequest) -> ServerResult<CloudMemo> {
         },
         is_active: true,
         embedding_pending: true,
+        embedding_attempts: 0,
     })
 }
 

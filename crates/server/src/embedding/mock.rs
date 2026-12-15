@@ -12,6 +12,10 @@ use crate::error::{ServerError, ServerResult};
 /// Hashes normalized character unigrams, bigrams, and whitespace tokens into 256 signed buckets
 /// so texts sharing concepts/substrings produce high cosine similarity while unrelated texts stay
 /// near-orthogonal.
+/// Texts containing this marker make the mock fail with a permanent `BadRequest`
+/// (simulating Vertex AI rejecting a specific input with HTTP 400).
+pub const MOCK_PERMANENT_FAILURE_MARKER: &str = "[[mock-embedding-rejected]]";
+
 #[derive(Clone, Default)]
 pub struct MockEmbeddingClient {
     calls: Arc<AtomicUsize>,
@@ -42,6 +46,9 @@ impl EmbeddingClient for MockEmbeddingClient {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(ServerError::BadRequest("cannot embed empty text".into()));
+        }
+        if trimmed.contains(MOCK_PERMANENT_FAILURE_MARKER) {
+            return Err(ServerError::BadRequest("mock embedding rejected input".into()));
         }
 
         let mut vec = vec![0.0f32; EMBEDDING_DIM];

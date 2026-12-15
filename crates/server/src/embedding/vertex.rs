@@ -148,11 +148,14 @@ impl EmbeddingClient for VertexAiEmbeddingClient {
             if !status.is_success() {
                 let err_body = resp.text().await.unwrap_or_default();
                 let preview: String = err_body.chars().take(512).collect();
-                return Err(ServerError::Upstream(format!(
-                    "Vertex AI embed HTTP {}: {}",
-                    status.as_u16(),
-                    preview
-                )));
+                let msg = format!("Vertex AI embed HTTP {}: {}", status.as_u16(), preview);
+                // 400 means Vertex rejected this particular input: retrying the same text cannot
+                // succeed, so report it as a permanent per-memo failure (see flush retry cap).
+                return Err(if status == StatusCode::BAD_REQUEST {
+                    ServerError::BadRequest(msg)
+                } else {
+                    ServerError::Upstream(msg)
+                });
             }
 
             let parsed: VertexPredictResponse = resp.json().await.map_err(|e| {
@@ -163,7 +166,7 @@ impl EmbeddingClient for VertexAiEmbeddingClient {
             })?;
 
             let quantized = quantize_f32_to_i8(&first.embeddings.values).map_err(|e| {
-                ServerError::Upstream(format!("Vertex AI returned invalid embedding: {e}"))
+                ServerError::BadRequest(format!("Vertex AI returned invalid embedding: {e}"))
             })?;
             return Ok(quantized);
         }

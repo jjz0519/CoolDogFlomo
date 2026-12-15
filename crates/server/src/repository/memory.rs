@@ -700,6 +700,7 @@ impl CloudRepository for MemoryRepository {
                 remote: memo,
                 is_active,
                 embedding_pending,
+                embedding_attempts: 0,
             },
         );
         Ok(())
@@ -787,6 +788,27 @@ impl CloudRepository for MemoryRepository {
         } else {
             Ok(false)
         }
+    }
+
+    async fn record_embedding_failure(
+        &self,
+        memo_id: &str,
+        expected_hash: &str,
+        max_attempts: u32,
+    ) -> ServerResult<bool> {
+        let mut guard = self.state.write().await;
+        let Some(m) = guard.memos.get_mut(memo_id) else {
+            return Ok(false);
+        };
+        if !m.is_active || !m.embedding_pending || m.remote.content_hash != expected_hash {
+            return Ok(false);
+        }
+        m.embedding_attempts = m.embedding_attempts.saturating_add(1);
+        let give_up = m.embedding_attempts >= max_attempts;
+        if give_up {
+            m.embedding_pending = false;
+        }
+        Ok(give_up)
     }
 
     async fn try_consume_embedding_quota(
