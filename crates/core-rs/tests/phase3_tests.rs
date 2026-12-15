@@ -294,6 +294,33 @@ fn hybrid_keyword_track_ranks_by_relevance_not_pinned_recency() {
 }
 
 #[test]
+fn has_embedded_active_memos_ignores_stale_and_trashed_vectors() {
+    let dir = TempDir::new().unwrap();
+    let store = CoolDogStore::open_in_memory(dir.path()).unwrap();
+    assert!(!store.has_embedded_active_memos().unwrap());
+
+    let memo = store
+        .create_memo(CreateMemoInput {
+            content: "向量存在性探测".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    // A vector for an outdated content hash does not count.
+    store
+        .upsert_memo_embedding(&memo.memo.id, "stale-hash", &unit_vec(1, None))
+        .unwrap();
+    assert!(!store.has_embedded_active_memos().unwrap());
+
+    store
+        .upsert_memo_embedding(&memo.memo.id, &memo.memo.content_hash, &unit_vec(1, None))
+        .unwrap();
+    assert!(store.has_embedded_active_memos().unwrap());
+
+    store.soft_delete_memo(&memo.memo.id).unwrap();
+    assert!(!store.has_embedded_active_memos().unwrap());
+}
+
+#[test]
 fn offline_semantic_random_walk_cross_day_cross_tag_and_exclude_rotation() {
     let dir = TempDir::new().unwrap();
     let store = CoolDogStore::open_in_memory(dir.path()).unwrap();

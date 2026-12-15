@@ -452,7 +452,7 @@ pub async fn run_cli(cli: Cli) -> Result<String, String> {
             let query_vec: Option<Vec<u8>> = if args.no_semantic {
                 fallback_reason = Some("已指定 --no-semantic，仅使用本地 FTS5".to_string());
                 None
-            } else if store.count_embedded_active_memos().unwrap_or(0) == 0 {
+            } else if !store.has_embedded_active_memos().unwrap_or(false) {
                 fallback_reason = Some("本地暂无卡片向量，等待同步回填".to_string());
                 None
             } else {

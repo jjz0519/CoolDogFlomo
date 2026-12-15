@@ -793,6 +793,25 @@ impl CoolDogStore {
         Ok(count.max(0) as u32)
     }
 
+    /// Whether at least one active memo has an up-to-date local embedding (cheap `EXISTS` probe for
+    /// deciding whether a remote query vector is worth fetching, instead of a full `COUNT`).
+    pub fn has_embedded_active_memos(&self) -> CoreResult<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM memo_embeddings e
+                JOIN memos m ON m.id = e.memo_id
+                WHERE m.deleted_at IS NULL
+                  AND m.purged_at IS NULL
+                  AND e.content_hash = m.content_hash
+                  AND e.dim = ?1
+             )",
+            [EMBEDDING_DIM as i64],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// Directly store a 256-byte quantized embedding for an existing memo (used by sync & tests).
     pub fn upsert_memo_embedding(
         &self,
@@ -2129,6 +2148,12 @@ impl CoolDogStore {
                 (None, HashSet::new(), None)
             };
 
+        // Resolve the current card's local day to UTC bounds once, so the per-row same-day check
+        // is a plain string comparison instead of a timezone conversion for every memo.
+        let cur_day_bounds = cur_day
+            .as_deref()
+            .and_then(|d| local_day_utc_bounds(d, tz).ok());
+
         // 1. Semantic path when current card has a valid 256B embedding
         if let Some(ref cvec) = cur_vec {
             const DIFF_DAY_HEAP_CAP: usize = 40;
@@ -2172,13 +2197,7 @@ impl CoolDogStore {
                     continue;
                 }
 
-                let same_day = cur_day.as_ref().is_some_and(|cd| {
-                    utc_to_local_date(&created_at, tz)
-                        .ok()
-                        .map(|d| d.format("%Y-%m-%d").to_string())
-                        .as_deref()
-                        == Some(cd.as_str())
-                });
+                let same_day = in_utc_bounds(cur_day_bounds.as_ref(), &created_at);
 
                 if !same_day {
                     push_top_k(
@@ -2268,13 +2287,7 @@ impl CoolDogStore {
                     fallback_excl.push(id.clone());
                     continue;
                 }
-                let same_day = cur_day.as_ref().is_some_and(|cd| {
-                    utc_to_local_date(created_at, tz)
-                        .ok()
-                        .map(|d| d.format("%Y-%m-%d").to_string())
-                        .as_deref()
-                        == Some(cd.as_str())
-                });
+                let same_day = in_utc_bounds(cur_day_bounds.as_ref(), created_at);
                 if same_day {
                     same_day_non_excl.push(id.clone());
                 } else {
@@ -2408,16 +2421,16 @@ impl CoolDogStore {
             (None, HashSet::new())
         };
 
+        // Resolve the current card's local day to UTC bounds once, so the per-row same-day check
+        // is a plain string comparison instead of a timezone conversion for every memo.
+        let cur_day_bounds = cur_day
+            .as_deref()
+            .and_then(|d| local_day_utc_bounds(d, tz).ok());
+
         let mut diff_day: Vec<String> = Vec::new();
         let mut same_day: Vec<String> = Vec::new();
         for (id, created_at) in unvisited {
-            let is_same_day = cur_day.as_ref().is_some_and(|cd| {
-                utc_to_local_date(&created_at, tz)
-                    .ok()
-                    .map(|d| d.format("%Y-%m-%d").to_string())
-                    .as_deref()
-                    == Some(cd.as_str())
-            });
+            let is_same_day = in_utc_bounds(cur_day_bounds.as_ref(), &created_at);
             if is_same_day {
                 same_day.push(id);
             } else {
@@ -2798,6 +2811,12 @@ impl Ord for ScoredId {
             .total_cmp(&other.score)
             .then_with(|| self.id.cmp(&other.id))
     }
+}
+
+/// Whether a normalized UTC ISO `created_at` falls inside `[start, end)` (lexical comparison of
+/// the same normalized format the SQL day filters rely on). `None` bounds never match.
+fn in_utc_bounds(bounds: Option<&(String, String)>, created_at: &str) -> bool {
+    bounds.is_some_and(|(start, end)| created_at >= start.as_str() && created_at < end.as_str())
 }
 
 fn push_top_k(heap: &mut BinaryHeap<Reverse<ScoredId>>, item: ScoredId, cap: usize) {

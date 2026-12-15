@@ -267,17 +267,17 @@ async fn hybrid_search(
         && !matches!(query.view, MemoViewFilter::Trash)
     {
         let store_check = Arc::clone(&state.store);
-        let embedded_count = tauri::async_runtime::spawn_blocking(move || {
+        let has_embeddings = tauri::async_runtime::spawn_blocking(move || {
             store_check
                 .lock()
                 .ok()
-                .and_then(|s| s.count_embedded_active_memos().ok())
-                .unwrap_or(0)
+                .and_then(|s| s.has_embedded_active_memos().ok())
+                .unwrap_or(false)
         })
         .await
-        .unwrap_or(0);
+        .unwrap_or(false);
 
-        if embedded_count == 0 {
+        if !has_embeddings {
             fallback_reason = Some("本地暂无卡片向量，等待同步回填".to_string());
         } else if let Some(client) = state.sync.active_client() {
             match client.embed_query(trimmed_kw.as_deref().unwrap()).await {

@@ -667,11 +667,11 @@ impl CoolDogClient {
             && trimmed_kw.is_some()
             && !matches!(core_query.view, MemoViewFilter::Trash)
         {
-            let embedded_count = {
+            let has_embeddings = {
                 let guard = self.lock_store()?;
-                guard.count_embedded_active_memos()?
+                guard.has_embedded_active_memos()?
             };
-            if embedded_count == 0 {
+            if !has_embeddings {
                 fallback_reason = Some("本地暂无卡片向量，等待同步回填".to_string());
             } else if let (Some(url), Some(token)) = (
                 server_url.filter(|s| !s.trim().is_empty()),
