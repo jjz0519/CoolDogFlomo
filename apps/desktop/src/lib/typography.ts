@@ -14,11 +14,21 @@ export interface MemoFontPresetOption {
   stack: string;
 }
 
+export type ContentWidthPresetId = "reading" | "wide" | "full";
+
+export interface ContentWidthOption {
+  id: ContentWidthPresetId;
+  label: string;
+  desc: string;
+  cssValue: string;
+}
+
 export interface TypographyPrefs {
   uiFontSize: number;
   memoFontSize: number;
   memoFontPreset: MemoFontPresetId;
   customMemoFont: string;
+  contentWidth: ContentWidthPresetId;
 }
 
 export const UI_FONT_SIZE_MIN = 12;
@@ -36,7 +46,29 @@ export const DEFAULT_TYPOGRAPHY_PREFS: TypographyPrefs = {
   memoFontSize: MEMO_FONT_SIZE_DEFAULT,
   memoFontPreset: "system",
   customMemoFont: "",
+  contentWidth: "reading",
 };
+
+export const CONTENT_WIDTH_PRESETS: readonly ContentWidthOption[] = [
+  {
+    id: "reading",
+    label: "舒适阅读",
+    desc: "780px 居中，适合长文浏览与写作",
+    cssValue: "780px",
+  },
+  {
+    id: "wide",
+    label: "宽屏",
+    desc: "1060px 居中，兼顾宽表格与代码块",
+    cssValue: "1060px",
+  },
+  {
+    id: "full",
+    label: "铺满窗口",
+    desc: "占满右侧全部工作区宽度",
+    cssValue: "100%",
+  },
+] as const;
 
 export const MEMO_FONT_PRESETS: readonly MemoFontPresetOption[] = [
   {
@@ -104,6 +136,14 @@ function isValidPresetId(val: unknown): val is MemoFontPresetId {
   return typeof val === "string" && MEMO_FONT_PRESETS.some((p) => p.id === val);
 }
 
+function isValidContentWidth(val: unknown): val is ContentWidthPresetId {
+  return typeof val === "string" && CONTENT_WIDTH_PRESETS.some((p) => p.id === val);
+}
+
+export function resolveContentMaxWidth(preset: ContentWidthPresetId): string {
+  return CONTENT_WIDTH_PRESETS.find((p) => p.id === preset)?.cssValue ?? "780px";
+}
+
 /**
  * Sanitize a user-supplied font family list (e.g. `LXGW WenKai, MiSans`) into a safe CSS
  * `font-family` value with `var(--font-sans)` fallback.
@@ -156,6 +196,9 @@ export function normalizeTypographyPrefs(input: Partial<TypographyPrefs> | null 
       ? input.memoFontPreset
       : DEFAULT_TYPOGRAPHY_PREFS.memoFontPreset,
     customMemoFont: typeof input.customMemoFont === "string" ? input.customMemoFont.slice(0, 120) : "",
+    contentWidth: isValidContentWidth(input.contentWidth)
+      ? input.contentWidth
+      : DEFAULT_TYPOGRAPHY_PREFS.contentWidth,
   };
 }
 
@@ -164,7 +207,8 @@ export function isDefaultTypographyPrefs(prefs: TypographyPrefs): boolean {
     prefs.uiFontSize === DEFAULT_TYPOGRAPHY_PREFS.uiFontSize &&
     prefs.memoFontSize === DEFAULT_TYPOGRAPHY_PREFS.memoFontSize &&
     prefs.memoFontPreset === DEFAULT_TYPOGRAPHY_PREFS.memoFontPreset &&
-    prefs.customMemoFont.trim() === ""
+    prefs.customMemoFont.trim() === "" &&
+    prefs.contentWidth === DEFAULT_TYPOGRAPHY_PREFS.contentWidth
   );
 }
 
@@ -199,5 +243,9 @@ export function applyTypographyPrefs(prefs: TypographyPrefs): void {
   root.style.setProperty(
     "--memo-font-family",
     resolveMemoFontFamily(normalized.memoFontPreset, normalized.customMemoFont)
+  );
+  root.style.setProperty(
+    "--content-max-width",
+    resolveContentMaxWidth(normalized.contentWidth)
   );
 }

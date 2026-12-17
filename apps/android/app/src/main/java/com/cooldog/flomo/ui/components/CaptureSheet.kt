@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -32,25 +33,33 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.AlternateEmail
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloseFullscreen
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FormatBold
 import androidx.compose.material.icons.outlined.FormatItalic
 import androidx.compose.material.icons.outlined.FormatListNumbered
 import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.Highlight
+import androidx.compose.material.icons.outlined.HorizontalRule
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StrikethroughS
 import androidx.compose.material.icons.outlined.SubdirectoryArrowRight
 import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material.icons.outlined.Tag
+import androidx.compose.material.icons.outlined.Title
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -149,12 +158,16 @@ private fun findActiveTagPrefix(text: String, cursor: Int): Pair<Int, String>? {
 fun CaptureSheet(
     target: CaptureTarget,
     repository: CoolDogRepository,
+    fontScale: Float = 1.0f,
     initialDraft: String,
     initialDraftAttachmentIds: List<String>,
     initialDraftSource: String,
     onSaveDraft: (String) -> Unit,
     onSaveDraftAttachmentIds: (List<String>) -> Unit,
     onSaveDraftSource: (String) -> Unit,
+    onLoadEditDraft: (String) -> Pair<String, String>? = { null },
+    onSaveEditDraft: (String, String, String) -> Unit = { _, _, _ -> },
+    onClearEditDraft: (String) -> Unit = {},
     onStageFromUri: suspend (Uri) -> Result<FfiAttachment>,
     onStageFromFile: suspend (File) -> Result<FfiAttachment>,
     onCancelStaged: (String) -> Unit,
@@ -166,13 +179,23 @@ fun CaptureSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
-    val isPlainNewCapture = target.editingMemo == null && target.annotationParent == null
+    val editingMemo = target.editingMemo
+    val isPlainNewCapture = editingMemo == null && target.annotationParent == null
     val isDisposed = remember { AtomicBoolean(false) }
     val isSubmitted = remember { AtomicBoolean(false) }
 
+    val restoredEditDraft = remember(target) {
+        if (editingMemo == null) null
+        else onLoadEditDraft(editingMemo.id)?.takeIf { (draftText, draftSrc) ->
+            draftText != editingMemo.content ||
+                normalizeMemoSource(draftSrc) != normalizeMemoSource(editingMemo.source)
+        }
+    }
+    var showingRestoredEditBanner by remember(target) { mutableStateOf(restoredEditDraft != null) }
+
     val initialText = remember(target) {
         when {
-            target.editingMemo != null -> target.editingMemo.content
+            editingMemo != null -> restoredEditDraft?.first ?: editingMemo.content
             target.annotationParent != null -> ""
             initialDraft.isNotBlank() || initialDraftAttachmentIds.isNotEmpty() -> initialDraft
             !target.initialTagPrefix.isNullOrBlank() -> "#${target.initialTagPrefix} "
@@ -189,9 +212,14 @@ fun CaptureSheet(
         )
     }
 
+    var fullscreen by remember(target) {
+        mutableStateOf(target.initialFullscreen || (editingMemo != null && isLongMemoContent(initialText)))
+    }
+    var previewMode by remember(target) { mutableStateOf(false) }
+
     val existingAttachments = remember(target) {
         mutableStateListOf<FfiAttachment>().apply {
-            target.editingMemo?.attachments?.let { addAll(it) }
+            editingMemo?.attachments?.let { addAll(it) }
         }
     }
     val removedExistingIds = remember(target) { mutableStateListOf<String>() }
@@ -200,7 +228,7 @@ fun CaptureSheet(
     var memoSource by remember(target) {
         mutableStateOf(
             when {
-                target.editingMemo != null -> normalizeMemoSource(target.editingMemo.source)
+                editingMemo != null -> normalizeMemoSource(restoredEditDraft?.second ?: editingMemo.source)
                 isPlainNewCapture -> normalizeMemoSource(initialDraftSource)
                 else -> "manual"
             }
@@ -220,6 +248,10 @@ fun CaptureSheet(
     val latestOnSaveDraft by rememberUpdatedState(onSaveDraft)
     val latestOnSaveDraftAttachmentIds by rememberUpdatedState(onSaveDraftAttachmentIds)
     val latestOnSaveDraftSource by rememberUpdatedState(onSaveDraftSource)
+    val latestOnSaveEditDraft by rememberUpdatedState(onSaveEditDraft)
+    val latestOnClearEditDraft by rememberUpdatedState(onClearEditDraft)
+
+    val charCount = remember(textField.text) { countMemoChars(textField.text) }
 
     // Restore any staged attachments saved in the draft for plain new capture.
     LaunchedEffect(target, isPlainNewCapture) {
@@ -237,17 +269,28 @@ fun CaptureSheet(
         }
     }
 
-    // Persist draft automatically for plain new capture so text is never lost accidentally.
-    LaunchedEffect(textField.text, isPlainNewCapture) {
+    // Persist draft automatically for plain new capture AND existing memo edits so long text is never lost.
+    LaunchedEffect(textField.text, memoSource, isPlainNewCapture, editingMemo?.id) {
         if (isPlainNewCapture) {
             delay(150)
             if (!isSubmitted.get()) {
                 latestOnSaveDraft(textField.text)
             }
+        } else if (editingMemo != null) {
+            delay(200)
+            if (!isSubmitted.get()) {
+                val dirtyEdit = textField.text != editingMemo.content ||
+                    memoSource != normalizeMemoSource(editingMemo.source)
+                if (dirtyEdit) {
+                    latestOnSaveEditDraft(editingMemo.id, textField.text, memoSource)
+                } else {
+                    latestOnClearEditDraft(editingMemo.id)
+                }
+            }
         }
     }
 
-    DisposableEffect(isPlainNewCapture) {
+    DisposableEffect(isPlainNewCapture, editingMemo?.id) {
         onDispose {
             isDisposed.set(true)
             if (isPlainNewCapture && !isSubmitted.get()) {
@@ -278,7 +321,7 @@ fun CaptureSheet(
         }
     }
 
-    fun cleanupAndClose(clearDraft: Boolean = false) {
+    fun cleanupAndClose(clearDraft: Boolean = false, keepEditDraft: Boolean = false) {
         isDisposed.set(true)
         if (!isPlainNewCapture || clearDraft) {
             newlyStaged.forEach { onCancelStaged(it.id) }
@@ -289,6 +332,13 @@ fun CaptureSheet(
             onSaveDraft("")
             onSaveDraftAttachmentIds(emptyList())
             onSaveDraftSource("manual")
+        }
+        if (editingMemo != null) {
+            if (keepEditDraft) {
+                onSaveEditDraft(editingMemo.id, textField.text, memoSource)
+            } else {
+                onClearEditDraft(editingMemo.id)
+            }
         }
         onDismiss()
     }
@@ -496,6 +546,8 @@ fun CaptureSheet(
                     onSaveDraft("")
                     onSaveDraftAttachmentIds(emptyList())
                     onSaveDraftSource("manual")
+                } else if (editingMemo != null) {
+                    onClearEditDraft(editingMemo.id)
                 }
                 onDismiss()
             }.onFailure { err ->
@@ -524,6 +576,7 @@ fun CaptureSheet(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .then(if (fullscreen) Modifier.fillMaxSize().statusBarsPadding() else Modifier)
                 .imePadding()
                 .navigationBarsPadding()
                 .clickable(
@@ -531,11 +584,13 @@ fun CaptureSheet(
                     indication = null,
                     onClick = {},
                 ),
-            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+            shape = if (fullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
             color = FlomoColors.BgCard,
-            shadowElevation = 8.dp,
+            shadowElevation = if (fullscreen) 0.dp else 8.dp,
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = if (fullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+            ) {
                 // Header bar
                 Row(
                     modifier = Modifier
@@ -545,8 +600,9 @@ fun CaptureSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     val headerText = when {
-                        target.editingMemo != null -> "编辑卡片"
+                        editingMemo != null -> if (fullscreen) "专注编辑" else "编辑卡片"
                         target.annotationParent != null -> "添加批注"
+                        fullscreen -> "专注写作"
                         else -> "快速记录"
                     }
                     Row(
@@ -636,10 +692,21 @@ fun CaptureSheet(
                             }
                         }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        if (charCount > 0 && (fullscreen || charCount >= 120)) {
+                            Text(
+                                text = "$charCount 字",
+                                fontSize = 11.5.sp,
+                                color = FlomoColors.TextMuted,
+                                modifier = Modifier.padding(end = 4.dp),
+                            )
+                        }
                         if (isPlainNewCapture && (textField.text.isNotBlank() || newlyStaged.isNotEmpty())) {
                             Text(
-                                text = "清空草稿",
+                                text = "清空",
                                 fontSize = 12.sp,
                                 color = FlomoColors.TextMuted,
                                 modifier = Modifier
@@ -648,9 +715,30 @@ fun CaptureSheet(
                                         clearDraftAndAttachments()
                                         onToast("草稿已清空")
                                     }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
                             )
-                            Spacer(Modifier.width(4.dp))
+                        }
+                        IconButton(
+                            onClick = { previewMode = !previewMode },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (previewMode) Icons.Outlined.Edit else Icons.Outlined.Visibility,
+                                contentDescription = if (previewMode) "切回编辑" else "预览排版",
+                                tint = if (previewMode) FlomoColors.AccentDeep else FlomoColors.TextMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = { fullscreen = !fullscreen },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (fullscreen) Icons.Outlined.CloseFullscreen else Icons.Outlined.OpenInFull,
+                                contentDescription = if (fullscreen) "退出全屏" else "全屏专注",
+                                tint = if (fullscreen) FlomoColors.AccentDeep else FlomoColors.TextMuted,
+                                modifier = Modifier.size(17.dp),
+                            )
                         }
                         IconButton(
                             onClick = { requestDismiss() },
@@ -663,6 +751,45 @@ fun CaptureSheet(
                                 modifier = Modifier.size(18.dp),
                             )
                         }
+                    }
+                }
+
+                // Restored edit draft banner
+                if (showingRestoredEditBanner && editingMemo != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FlomoColors.HighlightBg.copy(alpha = 0.45f))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "已恢复上次未保存的草稿",
+                            fontSize = 12.sp,
+                            color = FlomoColors.TextPrimary,
+                        )
+                        Text(
+                            text = "还原",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = FlomoColors.AccentDeep,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .clickable {
+                                    textField = TextFieldValue(
+                                        text = editingMemo.content,
+                                        selection = TextRange(editingMemo.content.length),
+                                    )
+                                    memoSource = normalizeMemoSource(editingMemo.source)
+                                    onClearEditDraft(editingMemo.id)
+                                    showingRestoredEditBanner = false
+                                    onToast("已还原为已保存版本")
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
                     }
                 }
 
@@ -694,42 +821,74 @@ fun CaptureSheet(
                     }
                 }
 
-                // Plain-text Markdown input box
-                Box(
-                    modifier = Modifier
+                // Plain-text Markdown input box OR live rendered preview
+                val editorAreaModifier = if (fullscreen) {
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 18.dp, vertical = 10.dp)
+                } else {
+                    Modifier
                         .fillMaxWidth()
                         .heightIn(min = 124.dp, max = 260.dp)
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                ) {
-                    BasicTextField(
-                        value = textField,
-                        onValueChange = { textField = it },
-                        textStyle = TextStyle(
-                            fontSize = 15.5.sp,
-                            lineHeight = 24.sp,
-                            color = FlomoColors.TextPrimary,
-                        ),
-                        cursorBrush = SolidColor(FlomoColors.Accent),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 108.dp)
-                            .focusRequester(focusRequester),
-                        decorationBox = { inner ->
-                            if (textField.text.isEmpty()) {
-                                Text(
-                                    text = if (target.annotationParent != null) {
-                                        "基于当下视角写下你的新思考..."
-                                    } else {
-                                        "现在的想法是...（支持 #标签 与 Markdown）"
-                                    },
-                                    fontSize = 15.5.sp,
-                                    lineHeight = 24.sp,
-                                    color = FlomoColors.TextMuted,
-                                )
-                            }
-                            inner()
-                        },
-                    )
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                }
+
+                if (previewMode) {
+                    Box(
+                        modifier = editorAreaModifier.verticalScroll(rememberScrollState()),
+                    ) {
+                        if (textField.text.isBlank()) {
+                            Text(
+                                text = "暂无可预览的内容",
+                                fontSize = 14.5.sp,
+                                color = FlomoColors.TextMuted,
+                            )
+                        } else {
+                            MarkdownMemoContent(
+                                content = textField.text,
+                                references = editingMemo?.references ?: emptyList(),
+                                fontScale = fontScale,
+                                onTagClick = {},
+                                onMemoRefClick = {},
+                                onUrlClick = {},
+                            )
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = editorAreaModifier.verticalScroll(rememberScrollState()),
+                    ) {
+                        BasicTextField(
+                            value = textField,
+                            onValueChange = { textField = it },
+                            textStyle = TextStyle(
+                                fontSize = (15.5f * fontScale).sp,
+                                lineHeight = (24f * fontScale).sp,
+                                color = FlomoColors.TextPrimary,
+                            ),
+                            cursorBrush = SolidColor(FlomoColors.Accent),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = if (fullscreen) 240.dp else 108.dp)
+                                .focusRequester(focusRequester),
+                            decorationBox = { inner ->
+                                if (textField.text.isEmpty()) {
+                                    Text(
+                                        text = if (target.annotationParent != null) {
+                                            "基于当下视角写下你的新思考..."
+                                        } else {
+                                            "现在的想法是...（支持 #标签、## 标题、> 引用、- [ ] 任务）"
+                                        },
+                                        fontSize = (15.5f * fontScale).sp,
+                                        lineHeight = (24f * fontScale).sp,
+                                        color = FlomoColors.TextMuted,
+                                    )
+                                }
+                                inner()
+                            },
+                        )
+                    }
                 }
 
                 // Staged image thumbnails strip
@@ -850,6 +1009,18 @@ fun CaptureSheet(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
                         }
+                        ToolbarIconBtn(Icons.Outlined.Title, "标题 (## )") {
+                            insertLinePrefix("## ")
+                        }
+                        ToolbarIconBtn(Icons.Outlined.FormatQuote, "引用块 (> )") {
+                            insertLinePrefix("> ")
+                        }
+                        ToolbarIconBtn(Icons.Outlined.CheckBox, "任务清单 (- [ ] )") {
+                            insertLinePrefix("- [ ] ")
+                        }
+                        ToolbarIconBtn(Icons.Outlined.HorizontalRule, "分割线 (---)") {
+                            insertAtCursor("\n---\n")
+                        }
                         ToolbarIconBtn(Icons.Outlined.FormatBold, "加粗") { wrapSelection("**") }
                         ToolbarIconBtn(Icons.Outlined.FormatItalic, "斜体") { wrapSelection("*") }
                         ToolbarIconBtn(Icons.Outlined.Highlight, "高亮") { wrapSelection("==") }
@@ -915,24 +1086,40 @@ fun CaptureSheet(
         AlertDialog(
             onDismissRequest = { confirmDiscard = false },
             containerColor = FlomoColors.BgCard,
-            title = { Text("放弃未保存的内容？") },
+            title = { Text(if (editingMemo != null) "有未保存的修改" else "放弃未保存的内容？") },
             text = {
                 Text(
-                    if (newlyStaged.isNotEmpty()) {
-                        "关闭后将放弃本次编辑及已选择的 ${newlyStaged.size} 张图片附件。"
-                    } else {
-                        "关闭后将放弃本次未保存的修改。"
+                    when {
+                        editingMemo != null ->
+                            "你可以保留文字草稿（下次编辑该卡片时自动恢复），或放弃本次全部修改。"
+                        newlyStaged.isNotEmpty() ->
+                            "关闭后将放弃本次编辑及已选择的 ${newlyStaged.size} 张图片附件。"
+                        else ->
+                            "关闭后将放弃本次未保存的修改。"
                     }
                 )
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmDiscard = false
-                        cleanupAndClose(clearDraft = false)
-                    },
-                ) {
-                    Text("放弃并关闭", color = FlomoColors.Danger, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (editingMemo != null) {
+                        TextButton(
+                            onClick = {
+                                confirmDiscard = false
+                                onToast("已保留修改草稿")
+                                cleanupAndClose(clearDraft = false, keepEditDraft = true)
+                            },
+                        ) {
+                            Text("保留草稿", color = FlomoColors.AccentDeep, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            confirmDiscard = false
+                            cleanupAndClose(clearDraft = false, keepEditDraft = false)
+                        },
+                    ) {
+                        Text("放弃修改", color = FlomoColors.Danger, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             },
             dismissButton = {

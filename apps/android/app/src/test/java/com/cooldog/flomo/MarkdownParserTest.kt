@@ -2,7 +2,9 @@ package com.cooldog.flomo
 
 import com.cooldog.flomo.ui.components.MdBlock
 import com.cooldog.flomo.ui.components.buildMemoInlineText
+import com.cooldog.flomo.ui.components.countMemoChars
 import com.cooldog.flomo.ui.components.formatCompactChars
+import com.cooldog.flomo.ui.components.isLongMemoContent
 import com.cooldog.flomo.ui.components.isSafeExternalUrl
 import com.cooldog.flomo.ui.components.normalizeParsedTag
 import com.cooldog.flomo.ui.components.parseMarkdownBlocks
@@ -141,5 +143,14 @@ class MarkdownParserTest {
     fun formatsCompactCharsWithUsDecimalSeparator() {
         assertEquals("9999", formatCompactChars(9999uL))
         assertEquals("1.2w", formatCompactChars(12345uL))
+    }
+
+    @Test
+    fun countsMemoCharsAndDetectsLongMemos() {
+        assertEquals(0, countMemoChars("   \n\t "))
+        assertEquals(5, countMemoChars("参考 @memo:01ARZ3NDEKTSV4RRFFQ69G5FAV 结论"))
+        assertFalse(isLongMemoContent("简短灵感卡片"))
+        assertTrue(isLongMemoContent("a".repeat(381)))
+        assertTrue(isLongMemoContent((1..11).joinToString("\n") { "第 $it 行" }))
     }
 }

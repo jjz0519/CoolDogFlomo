@@ -72,6 +72,29 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
         get() = prefs.getString(KEY_CAPTURE_DRAFT_SOURCE, "manual") ?: "manual"
         set(value) = prefs.edit { putString(KEY_CAPTURE_DRAFT_SOURCE, value.ifBlank { "manual" }) }
 
+    /** Persisted edit draft for an existing memo so accidental dismiss/crash never loses long edits. */
+    fun loadEditDraft(memoId: String): Pair<String, String>? {
+        val key = "$KEY_EDIT_DRAFT_PREFIX$memoId"
+        if (!prefs.contains(key)) return null
+        val content = prefs.getString(key, "") ?: ""
+        val source = prefs.getString("$KEY_EDIT_DRAFT_SOURCE_PREFIX$memoId", "manual") ?: "manual"
+        return content to source
+    }
+
+    fun saveEditDraft(memoId: String, content: String, source: String) {
+        prefs.edit {
+            putString("$KEY_EDIT_DRAFT_PREFIX$memoId", content)
+            putString("$KEY_EDIT_DRAFT_SOURCE_PREFIX$memoId", source.ifBlank { "manual" })
+        }
+    }
+
+    fun clearEditDraft(memoId: String) {
+        prefs.edit {
+            remove("$KEY_EDIT_DRAFT_PREFIX$memoId")
+            remove("$KEY_EDIT_DRAFT_SOURCE_PREFIX$memoId")
+        }
+    }
+
     fun getSyncConfig(): SyncSettingsConfig = SyncSettingsConfig(
         enabled = syncEnabled,
         serverUrl = serverUrl,
@@ -100,6 +123,8 @@ class AppPrefs(context: Context, private val tokenStore: KeystoreTokenStore) {
         private const val KEY_CAPTURE_DRAFT = "capture_draft"
         private const val KEY_CAPTURE_DRAFT_ATTACHMENTS = "capture_draft_attachments"
         private const val KEY_CAPTURE_DRAFT_SOURCE = "capture_draft_source"
+        private const val KEY_EDIT_DRAFT_PREFIX = "edit_draft_content_"
+        private const val KEY_EDIT_DRAFT_SOURCE_PREFIX = "edit_draft_source_"
 
         fun defaultDeviceName(): String {
             val model = Build.MODEL?.trim().orEmpty()

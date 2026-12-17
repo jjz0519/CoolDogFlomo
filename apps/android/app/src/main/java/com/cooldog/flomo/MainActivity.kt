@@ -88,9 +88,11 @@ import com.cooldog.flomo.ui.components.DailyReviewScreen
 import com.cooldog.flomo.ui.components.DrawerContent
 import com.cooldog.flomo.ui.components.LightboxDialog
 import com.cooldog.flomo.ui.components.MemoCard
+import com.cooldog.flomo.ui.components.MemoDetailOverlay
 import com.cooldog.flomo.ui.components.RandomWalkScreen
 import com.cooldog.flomo.ui.components.SearchSheet
 import com.cooldog.flomo.ui.components.SettingsSheet
+import com.cooldog.flomo.ui.components.isLongMemoContent
 import com.cooldog.flomo.ui.components.isSafeExternalUrl
 import com.cooldog.flomo.ui.state.CaptureTarget
 import com.cooldog.flomo.ui.state.MainUiState
@@ -103,6 +105,7 @@ import com.cooldog.flomo.ui.theme.isDarkThemeFor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiAttachment
+import uniffi.core_uniffi.FfiMemoDetail
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -162,6 +165,7 @@ private fun CoolDogRootScreen(
     val listState = rememberLazyListState()
 
     var captureTarget by remember { mutableStateOf<CaptureTarget?>(null) }
+    var detailMemo by remember { mutableStateOf<FfiMemoDetail?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var statsOpen by remember { mutableStateOf(false) }
@@ -170,8 +174,15 @@ private fun CoolDogRootScreen(
     var confirmEmptyTrash by remember { mutableStateOf(false) }
     var handledColdLaunchCapture by remember { mutableStateOf(false) }
 
+    fun openEditForMemo(memo: FfiMemoDetail, forceFullscreen: Boolean = false) {
+        captureTarget = CaptureTarget(
+            editingMemo = memo,
+            initialFullscreen = forceFullscreen || isLongMemoContent(memo.content),
+        )
+    }
+
     // Close drawer first on system back when open (and no fullscreen overlay is above it)
-    val hasOverlay = captureTarget != null || searchOpen || settingsOpen || statsOpen || lightboxState != null
+    val hasOverlay = captureTarget != null || detailMemo != null || searchOpen || settingsOpen || statsOpen || lightboxState != null
     BackHandler(enabled = drawerState.isOpen && !hasOverlay) {
         scope.launch { drawerState.close() }
     }
@@ -393,13 +404,14 @@ private fun CoolDogRootScreen(
                                 onMarkReviewed = { id -> vm.markReviewed(id) },
                                 onExclude = { id -> vm.excludeFromReview(id) },
                                 onSoftDelete = { id -> vm.softDeleteMemo(id) },
-                                onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
+                                onEdit = { m -> openEditForMemo(m) },
                                 onTogglePin = { id -> vm.togglePin(id) },
                                 onToggleStar = { id -> vm.toggleStar(id) },
                                 onTagClick = { tag -> vm.selectTag(tag) },
                                 onJumpMemo = { id -> vm.jumpToMemo(id) },
                                 onUrlClick = ::openExternalUrl,
                                 onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
+                                onOpenDetail = { m -> detailMemo = m },
                                 onToast = vm::showToast,
                             )
                         }
@@ -421,7 +433,7 @@ private fun CoolDogRootScreen(
                                 onFinish = { fin -> vm.setWalkFinished(fin) },
                                 onRestart = { vm.restartWalk() },
                                 onSavePostcard = vm::saveWalkPostcard,
-                                onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
+                                onEdit = { m -> openEditForMemo(m) },
                                 onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
                                 onTogglePin = { id -> vm.togglePin(id) },
                                 onToggleStar = { id -> vm.toggleStar(id) },
@@ -430,6 +442,7 @@ private fun CoolDogRootScreen(
                                 onJumpMemo = { id -> vm.jumpToMemo(id) },
                                 onUrlClick = ::openExternalUrl,
                                 onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
+                                onOpenDetail = { m -> detailMemo = m },
                                 onToast = vm::showToast,
                             )
                         }
@@ -540,7 +553,8 @@ private fun CoolDogRootScreen(
                                                         onJumpMemo = { id -> vm.jumpToMemo(id) },
                                                         onUrlClick = ::openExternalUrl,
                                                         onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
-                                                        onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
+                                                        onOpenDetail = { m -> detailMemo = m },
+                                                        onEdit = { m -> openEditForMemo(m) },
                                                         onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
                                                         onTogglePin = vm::togglePin,
                                                         onToggleStar = vm::toggleStar,
@@ -599,7 +613,8 @@ private fun CoolDogRootScreen(
                 onTagClick = { tag -> vm.selectTag(tag) },
                 onUrlClick = ::openExternalUrl,
                 onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
-                onEdit = { m -> captureTarget = CaptureTarget(editingMemo = m) },
+                onOpenDetail = { m -> detailMemo = m },
+                onEdit = { m -> openEditForMemo(m) },
                 onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
                 onTogglePin = vm::togglePin,
                 onToggleStar = vm::toggleStar,
@@ -646,18 +661,43 @@ private fun CoolDogRootScreen(
             )
         }
 
+        // Fullscreen Immersive Memo Detail Reader (sits below CaptureSheet and Lightbox)
+        val curDetail = detailMemo
+        if (curDetail != null) {
+            MemoDetailOverlay(
+                initialMemo = curDetail,
+                dataRevision = state.dataRevision,
+                repository = vm.repository,
+                fontScale = state.memoFontScale,
+                highlightKeyword = state.searchQuery,
+                onTagClick = { tag -> vm.selectTag(tag) },
+                onUrlClick = ::openExternalUrl,
+                onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
+                onEdit = { m -> openEditForMemo(m, forceFullscreen = true) },
+                onAnnotate = { m -> captureTarget = CaptureTarget(annotationParent = m) },
+                onTogglePin = vm::togglePin,
+                onToggleStar = vm::toggleStar,
+                onDismiss = { detailMemo = null },
+                onToast = vm::showToast,
+            )
+        }
+
         // Instant Capture / Edit / Annotate Sheet
         val curCapture = captureTarget
         if (curCapture != null) {
             CaptureSheet(
                 target = curCapture,
                 repository = vm.repository,
+                fontScale = state.memoFontScale,
                 initialDraft = vm.loadCaptureDraft(),
                 initialDraftAttachmentIds = vm.loadCaptureDraftAttachmentIds(),
                 initialDraftSource = vm.loadCaptureDraftSource(),
                 onSaveDraft = vm::saveCaptureDraft,
                 onSaveDraftAttachmentIds = vm::saveCaptureDraftAttachmentIds,
                 onSaveDraftSource = vm::saveCaptureDraftSource,
+                onLoadEditDraft = vm::loadEditDraft,
+                onSaveEditDraft = vm::saveEditDraft,
+                onClearEditDraft = vm::clearEditDraft,
                 onStageFromUri = vm::stageAttachmentFromUri,
                 onStageFromFile = vm::stageAttachmentFromFile,
                 onCancelStaged = vm::cancelStagedAttachment,

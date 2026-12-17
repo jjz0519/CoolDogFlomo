@@ -44,6 +44,7 @@ data class CaptureTarget(
     val editingMemo: FfiMemoDetail? = null,
     val annotationParent: FfiMemoDetail? = null,
     val initialTagPrefix: String? = null,
+    val initialFullscreen: Boolean = false,
 )
 
 data class MainUiState(
@@ -156,6 +157,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadCaptureDraft(): String = prefs.captureDraft
+
+    fun loadEditDraft(memoId: String): Pair<String, String>? = prefs.loadEditDraft(memoId)
+
+    fun saveEditDraft(memoId: String, content: String, source: String) {
+        prefs.saveEditDraft(memoId, content, source)
+    }
+
+    fun clearEditDraft(memoId: String) {
+        prefs.clearEditDraft(memoId)
+    }
 
     fun saveCaptureDraft(text: String) {
         prefs.captureDraft = text

@@ -38,17 +38,55 @@ describe("bidirectional Markdown <-> Tiptap serializer", () => {
     expect(out).toBe(src);
   });
 
-  it("preserves unsupported Markdown syntax verbatim instead of dropping it", () => {
+  it("round-trips headings, blockquotes, horizontal rules, and task lists without colliding with tags", () => {
     const src = [
-      "## 二级标题保留",
-      "> 引用块原文保留",
+      "# 一级标题",
+      "## 二级标题 #工作",
+      "### 三级标题",
+      "> 引用第一行",
+      "> 引用第二行",
+      "",
+      "- [ ] 待办一",
+      "- [x] 已完成二",
+      "  - [ ] 嵌套子任务",
+      "",
+      "---",
       "表达式 2 * 3 * 4 不会被误判为斜体",
       "普通正文 #标签 @memo:01ARZ3NDEKTSV4RRFFQ69G5FAV",
     ].join("\n");
 
     const doc = markdownToTiptapDoc(src);
-    const out = tiptapDocToMarkdown(doc);
-    expect(out).toBe(src);
+    expect(doc.content?.[0].type).toBe("heading");
+    expect(doc.content?.[0].attrs).toEqual({ level: 1 });
+    expect(doc.content?.[1].type).toBe("heading");
+    expect(doc.content?.[1].attrs).toEqual({ level: 2 });
+    expect(doc.content?.[3].type).toBe("blockquote");
+    expect(doc.content?.some((n) => n.type === "taskList")).toBe(true);
+    expect(doc.content?.some((n) => n.type === "horizontalRule")).toBe(true);
+    expect(tiptapDocToMarkdown(doc)).toBe(src);
+
+    // A paragraph immediately followed by horizontalRule gets a blank line so CommonMark
+    // never misinterprets `---` as a setext H2 underline.
+    const hrAfterPara = tiptapDocToMarkdown({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "普通段落" }] },
+        { type: "horizontalRule" },
+        { type: "paragraph", content: [{ type: "text", text: "下方正文" }] },
+      ],
+    });
+    expect(hrAfterPara).toBe("普通段落\n\n---\n下方正文");
+    const rendered = renderMemoCardHtml(hrAfterPara);
+    expect(rendered).toContain("<p>普通段落</p>");
+    expect(rendered).toContain("<hr>");
+    expect(rendered).not.toContain("<h2>普通段落</h2>");
+  });
+
+  it("keeps `#tag` at line start as a normal paragraph rather than a heading", () => {
+    const src = "#标签 不是标题";
+    const doc = markdownToTiptapDoc(src);
+    expect(doc.content?.[0].type).toBe("paragraph");
+    expect(tiptapDocToMarkdown(doc)).toBe(src);
   });
 
   it("parses @memo:<ULID> into memoRef chip nodes and round-trips losslessly", () => {

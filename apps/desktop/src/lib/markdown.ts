@@ -11,13 +11,18 @@ export interface MemoRefMeta {
 }
 
 const INLINE_MEMO_REF_RE = /^@memo:([0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26})(?![A-Za-z0-9_])/;
+const HEADING_LINE_RE = /^(#{1,4})\s+(.*)$/;
+const HR_LINE_RE = /^ {0,3}(?:---+|\*\*\*+|___+)\s*$/;
+const BLOCKQUOTE_LINE_RE = /^ {0,3}> ?(.*)$/;
+const TASK_LINE_RE = /^( *)[-*+]\s+\[([ xX])\]\s+(.*)$/;
 const BULLET_LINE_RE = /^( *)([-*+])\s+(.*)$/;
 const ORDERED_LINE_RE = /^( *)(\d+)\.\s+(.*)$/;
 
 /**
  * Convert Markdown text into Tiptap ProseMirror JSONContent.
- * Preserves unsupported Markdown syntax (such as `# Heading` or `> quote`) as literal paragraph text
- * so round-trip editing never silently drops content (DESIGN.md 2.1).
+ * Supports headings (H1-H4), blockquotes, horizontal rules, task lists, bullet/ordered lists,
+ * fenced code blocks, GFM tables, and inline marks, while preserving any remaining unsupported
+ * Markdown syntax as literal paragraph text so round-trip editing never silently drops content.
  */
 export function markdownToTiptapDoc(
   markdown: string,
@@ -104,7 +109,56 @@ export function markdownToTiptapDoc(
       continue;
     }
 
-    // 3. Unordered or ordered list (with nested sublist support)
+    // 3. Horizontal rule (`---`, `***`, `___`)
+    if (HR_LINE_RE.test(line)) {
+      blocks.push({ type: "horizontalRule" });
+      i++;
+      continue;
+    }
+
+    // 4. ATX Heading (`#` to `####` followed by whitespace; `#tag` without space stays a paragraph)
+    const headingMatch = line.match(HEADING_LINE_RE);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const inlineContent = parseInlineMarkdown(headingMatch[2], refMetaMap);
+      blocks.push({
+        type: "heading",
+        attrs: { level },
+        content: inlineContent.length > 0 ? inlineContent : undefined,
+      });
+      i++;
+      continue;
+    }
+
+    // 5. Blockquote (`> ...`)
+    if (BLOCKQUOTE_LINE_RE.test(line)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length) {
+        const qm = lines[i].match(BLOCKQUOTE_LINE_RE);
+        if (!qm) break;
+        quoteLines.push(qm[1]);
+        i++;
+      }
+      const innerDoc = markdownToTiptapDoc(quoteLines.join("\n"), refMetaMap);
+      blocks.push({
+        type: "blockquote",
+        content:
+          innerDoc.content && innerDoc.content.length > 0
+            ? innerDoc.content
+            : [{ type: "paragraph" }],
+      });
+      continue;
+    }
+
+    // 6. Task list, unordered list, or ordered list (with nested sublist support)
+    const taskMatch = line.match(TASK_LINE_RE);
+    if (taskMatch && taskMatch[1].length <= 3) {
+      const parsed = parseListBlock(lines, i, taskMatch[1].length, "task", refMetaMap);
+      blocks.push(parsed.node);
+      i = parsed.nextIndex;
+      continue;
+    }
+
     const bulletMatch = line.match(BULLET_LINE_RE);
     if (bulletMatch && bulletMatch[1].length <= 3) {
       const parsed = parseListBlock(lines, i, bulletMatch[1].length, "bullet", refMetaMap);
@@ -121,7 +175,7 @@ export function markdownToTiptapDoc(
       continue;
     }
 
-    // 4. Paragraph (including preserved unknown syntax like `# Heading`, `> quote`, etc.)
+    // 7. Paragraph (preserving any remaining syntax verbatim)
     const inlineContent = parseInlineMarkdown(line, refMetaMap);
     blocks.push({
       type: "paragraph",
@@ -140,7 +194,7 @@ function parseListBlock(
   lines: string[],
   startIndex: number,
   baseIndent: number,
-  kind: "bullet" | "ordered",
+  kind: "task" | "bullet" | "ordered",
   refMetaMap?: Map<string, MemoRefMeta>
 ): { node: JSONContent; nextIndex: number } {
   const items: JSONContent[] = [];
@@ -150,7 +204,15 @@ function parseListBlock(
 
   while (i < lines.length) {
     const line = lines[i];
-    const match = kind === "bullet" ? line.match(BULLET_LINE_RE) : line.match(ORDERED_LINE_RE);
+    if (kind === "bullet" && TASK_LINE_RE.test(line)) {
+      break;
+    }
+    const match =
+      kind === "task"
+        ? line.match(TASK_LINE_RE)
+        : kind === "bullet"
+          ? line.match(BULLET_LINE_RE)
+          : line.match(ORDERED_LINE_RE);
     if (!match || match[1].length !== baseIndent) {
       break;
     }
@@ -158,15 +220,24 @@ function parseListBlock(
       startNumber = parseInt(match[2], 10) || 1;
       first = false;
     }
+    const checked = kind === "task" ? match[2].toLowerCase() === "x" : false;
     const text = match[3];
+    const inline = parseInlineMarkdown(text, refMetaMap);
     const itemContent: JSONContent[] = [
-      { type: "paragraph", content: parseInlineMarkdown(text, refMetaMap) },
+      { type: "paragraph", content: inline.length > 0 ? inline : undefined },
     ];
     i++;
 
     // Consume indented nested sublists belonging to this list item
     while (i < lines.length) {
       const nextLine = lines[i];
+      const nextTask = nextLine.match(TASK_LINE_RE);
+      if (nextTask && nextTask[1].length > baseIndent) {
+        const sub = parseListBlock(lines, i, nextTask[1].length, "task", refMetaMap);
+        itemContent.push(sub.node);
+        i = sub.nextIndex;
+        continue;
+      }
       const nextBullet = nextLine.match(BULLET_LINE_RE);
       if (nextBullet && nextBullet[1].length > baseIndent) {
         const sub = parseListBlock(lines, i, nextBullet[1].length, "bullet", refMetaMap);
@@ -184,12 +255,26 @@ function parseListBlock(
       break;
     }
 
-    items.push({
-      type: "listItem",
-      content: itemContent,
-    });
+    if (kind === "task") {
+      items.push({
+        type: "taskItem",
+        attrs: { checked },
+        content: itemContent,
+      });
+    } else {
+      items.push({
+        type: "listItem",
+        content: itemContent,
+      });
+    }
   }
 
+  if (kind === "task") {
+    return {
+      node: { type: "taskList", content: items },
+      nextIndex: i,
+    };
+  }
   if (kind === "bullet") {
     return {
       node: { type: "bulletList", content: items },
@@ -590,7 +675,7 @@ export function tiptapDocToMarkdown(doc: JSONContent): string {
 }
 
 /** Blocks that swallow directly following text (list item / blockquote lazy continuation, extra table row). */
-const ABSORBING_BLOCKS = new Set(["bulletList", "orderedList", "table", "blockquote"]);
+const ABSORBING_BLOCKS = new Set(["bulletList", "orderedList", "taskList", "table", "blockquote"]);
 
 function isEmptyParagraph(node: JSONContent): boolean {
   return node.type === "paragraph" && (node.content ?? []).length === 0;
@@ -599,10 +684,13 @@ function isEmptyParagraph(node: JSONContent): boolean {
 /**
  * Whether two adjacent blocks need a blank line between them so Markdown renders them as separate
  * blocks again. Fences, headings, quotes and lists interrupt the previous block on their own; plain
- * text, table rows and an ordered list not starting at 1 do not.
+ * text, table rows and an ordered list not starting at 1 do not. A `horizontalRule` (`---`)
+ * immediately after a paragraph also needs a blank line so CommonMark does not treat it as an H2
+ * setext underline.
  */
 function needsBlankLineBetween(prev: JSONContent, next: JSONContent): boolean {
   if (isEmptyParagraph(prev) || isEmptyParagraph(next)) return false;
+  if (next.type === "horizontalRule" && prev.type === "paragraph") return true;
   const lateOrderedList = next.type === "orderedList" && Number(next.attrs?.start ?? 1) !== 1;
   const absorbable = next.type === "paragraph" || next.type === "table" || lateOrderedList;
   if (!absorbable) return false;
@@ -616,7 +704,11 @@ function serializeListItem(item: JSONContent, prefix: string, indent: string): s
   const subIndent = `${indent}  `;
 
   children.forEach((child, idx) => {
-    if (child.type === "bulletList" || child.type === "orderedList") {
+    if (
+      child.type === "bulletList" ||
+      child.type === "orderedList" ||
+      child.type === "taskList"
+    ) {
       const nested = serializeBlock(child, subIndent);
       if (nested) lines.push(nested);
     } else {
@@ -657,13 +749,19 @@ function serializeBlock(node: JSONContent, indent = ""): string | null {
     }
 
     case "blockquote": {
-      const inner = (node.content ?? [])
-        .map((c) => serializeBlock(c, "") ?? "")
-        .join("\n")
+      const inner = tiptapDocToMarkdown({ type: "doc", content: node.content ?? [] })
         .split("\n")
-        .map((line) => `> ${line}`)
+        .map((line) => (line.length > 0 ? `> ${line}` : ">"))
         .join("\n");
       return inner;
+    }
+
+    case "taskList": {
+      const items = (node.content ?? []).map((item) => {
+        const marker = item.attrs?.checked ? "- [x] " : "- [ ] ";
+        return serializeListItem(item, marker, indent);
+      });
+      return items.join("\n");
     }
 
     case "bulletList": {

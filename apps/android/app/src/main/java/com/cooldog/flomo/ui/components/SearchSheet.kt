@@ -132,6 +132,7 @@ fun SearchSheet(
     onTagClick: (String) -> Unit,
     onUrlClick: (String) -> Unit,
     onOpenLightbox: (List<FfiAttachment>, Int) -> Unit,
+    onOpenDetail: ((FfiMemoDetail) -> Unit)? = null,
     onEdit: (FfiMemoDetail) -> Unit,
     onAnnotate: (FfiMemoDetail) -> Unit,
     onTogglePin: (String) -> Unit,
@@ -546,6 +547,12 @@ fun SearchSheet(
                             },
                             onUrlClick = onUrlClick,
                             onOpenLightbox = onOpenLightbox,
+                            onOpenDetail = onOpenDetail?.let { handler ->
+                                { m ->
+                                    onDismiss()
+                                    handler(m)
+                                }
+                            },
                             onEdit = { m ->
                                 onDismiss()
                                 onEdit(m)

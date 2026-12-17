@@ -3,6 +3,7 @@
   import { api, type SettingsBundle, type SyncStatusSnapshot } from "../lib/api";
   import {
     applyTypographyPrefs,
+    CONTENT_WIDTH_PRESETS,
     DEFAULT_TYPOGRAPHY_PREFS,
     isDefaultTypographyPrefs,
     loadTypographyPrefs,
@@ -13,6 +14,7 @@
     saveTypographyPrefs,
     UI_FONT_SIZE_MAX,
     UI_FONT_SIZE_MIN,
+    type ContentWidthPresetId,
     type MemoFontPresetId,
     type TypographyPrefs,
   } from "../lib/typography";
@@ -445,6 +447,26 @@
               />
             </div>
           {/if}
+
+          <div class="field">
+            <span class="field-label">内容列宽度</span>
+            <div class="width-segmented" role="radiogroup" aria-label="内容列宽度">
+              {#each CONTENT_WIDTH_PRESETS as opt (opt.id)}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={typography.contentWidth === opt.id}
+                  class="width-opt-btn"
+                  class:active={typography.contentWidth === opt.id}
+                  title={opt.desc}
+                  onclick={() => updateTypography({ contentWidth: opt.id as ContentWidthPresetId })}
+                >
+                  <span class="width-opt-label">{opt.label}</span>
+                  <span class="width-opt-sub">{opt.id === "full" ? "100%" : opt.cssValue}</span>
+                </button>
+              {/each}
+            </div>
+          </div>
 
           <div
             class="typo-preview"
@@ -917,6 +939,52 @@
   .field input:focus,
   .field select:focus {
     border-color: var(--accent);
+  }
+
+  .field-label {
+    font-size: calc(12.5px * var(--ui-scale));
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .width-segmented {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .width-opt-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+    padding: 7px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--border-light);
+    background: #fff;
+    color: var(--text-secondary);
+    transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+  }
+  .width-opt-btn:hover {
+    border-color: #cfd5dc;
+    color: var(--text-primary);
+  }
+  .width-opt-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+  }
+
+  .width-opt-label {
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 600;
+    line-height: 1.3;
+  }
+
+  .width-opt-sub {
+    font-size: calc(11px * var(--ui-scale));
+    opacity: 0.78;
+    font-variant-numeric: tabular-nums;
   }
 
   .field-row {

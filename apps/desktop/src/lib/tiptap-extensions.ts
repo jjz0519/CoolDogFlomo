@@ -128,8 +128,9 @@ export const TableSingleLineGuard = Extension.create({
 const trailingNodePluginKey = new PluginKey("cooldogTrailingParagraph");
 
 /**
- * Ensures there is always a clickable trailing paragraph after a `table` or `codeBlock`
- * at the end of the document, so the user can always click below a table or press Down to type.
+ * Ensures there is always a clickable trailing paragraph after a `table`, `codeBlock`,
+ * or `horizontalRule` at the end of the document, so the user can always click below it
+ * or press Down to keep typing.
  * (Trailing empty paragraphs are stripped automatically by `tiptapDocToMarkdown`.)
  */
 export const TrailingParagraphExtension = Extension.create({
@@ -141,7 +142,11 @@ export const TrailingParagraphExtension = Extension.create({
         appendTransaction(_transactions, _oldState, newState) {
           const lastNode = newState.doc.lastChild;
           if (!lastNode) return null;
-          if (lastNode.type.name === "table" || lastNode.type.name === "codeBlock") {
+          if (
+            lastNode.type.name === "table" ||
+            lastNode.type.name === "codeBlock" ||
+            lastNode.type.name === "horizontalRule"
+          ) {
             const paragraph = newState.schema.nodes.paragraph;
             if (!paragraph) return null;
             const endPos = newState.doc.content.size;

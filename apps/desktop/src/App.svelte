@@ -50,6 +50,8 @@
   import RandomWalkView from "./components/RandomWalkView.svelte";
   import SettingsModal from "./components/SettingsModal.svelte";
   import StatsModal from "./components/StatsModal.svelte";
+  import FocusMemoModal, { type FocusModalMode } from "./components/FocusMemoModal.svelte";
+  import type { EditorSnapshot } from "./lib/editor-utils";
 
   const SORT_OPTIONS: { value: MemoSortOrder; label: string }[] = [
     { value: "created_desc", label: "创建时间，从新到旧" },
@@ -211,14 +213,84 @@
     pending_count: 0,
   });
 
-  // Modals & Lightbox & Rename dialog
+  // Modals & Lightbox & Rename dialog & Focus reader/editor
   let searchOpen = $state(false);
   let settingsOpen = $state(false);
   let statsModalOpen = $state(false);
   let lightboxState = $state<{ attachments: Attachment[]; index: number } | null>(null);
   let renameState = $state<{ oldPath: string; newPath: string } | null>(null);
+  let focusModalState = $state<{
+    mode: FocusModalMode;
+    memo?: MemoDetail | null;
+    initialSnapshot?: EditorSnapshot | null;
+  } | null>(null);
+  let captureEditorRef = $state<{
+    getSnapshot: () => EditorSnapshot;
+    applyExternalSnapshot: (snapshot: EditorSnapshot) => void;
+    resetToEmpty: () => void;
+  } | null>(null);
+  let dirtyInlineEditIds = $state<string[]>([]);
   let toastMsg = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function handleEditDirtyChange(memoId: string, dirty: boolean) {
+    if (dirty) {
+      if (!dirtyInlineEditIds.includes(memoId)) {
+        dirtyInlineEditIds = [...dirtyInlineEditIds, memoId];
+      }
+    } else if (dirtyInlineEditIds.includes(memoId)) {
+      dirtyInlineEditIds = dirtyInlineEditIds.filter((id) => id !== memoId);
+    }
+  }
+
+  async function confirmLeaveDirtyInlineEdits(): Promise<boolean> {
+    if (dirtyInlineEditIds.length === 0) return true;
+    const ok = await confirm(
+      "当前有卡片处于未保存的编辑状态。切换视图后会收起行内编辑框（修改草稿已自动暂存，下次编辑可恢复），确定继续切换吗？",
+      { title: "存在未保存编辑", kind: "warning" }
+    );
+    if (ok) {
+      dirtyInlineEditIds = [];
+    }
+    return ok;
+  }
+
+  function openFocusCapture(snapshot?: EditorSnapshot) {
+    const snap = snapshot ?? captureEditorRef?.getSnapshot() ?? null;
+    focusModalState = {
+      mode: "capture",
+      memo: null,
+      initialSnapshot: snap,
+    };
+  }
+
+  function openFocusMemo(
+    memo: MemoDetail,
+    initialMode: "read" | "edit",
+    snapshot?: EditorSnapshot
+  ) {
+    focusModalState = {
+      mode: initialMode,
+      memo,
+      initialSnapshot: snapshot ?? null,
+    };
+  }
+
+  function handleFocusModalClose(captureSnapshot?: EditorSnapshot) {
+    const wasCapture = focusModalState?.mode === "capture";
+    focusModalState = null;
+    if (wasCapture && captureSnapshot) {
+      if (
+        !captureSnapshot.content &&
+        captureSnapshot.attachments.length === 0 &&
+        captureSnapshot.source === "manual"
+      ) {
+        captureEditorRef?.resetToEmpty();
+      } else {
+        captureEditorRef?.applyExternalSnapshot(captureSnapshot);
+      }
+    }
+  }
 
   function showToast(msg: string) {
     toastMsg = msg;
@@ -683,9 +755,21 @@
 
   function handleGlobalKeydown(e: KeyboardEvent) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-      if (settingsOpen || statsModalOpen || lightboxState || renameState) return;
+      if (settingsOpen || statsModalOpen || lightboxState || renameState || focusModalState) return;
       e.preventDefault();
       searchOpen = !searchOpen;
+    } else if (
+      !e.isComposing &&
+      (e.ctrlKey || e.metaKey) &&
+      e.shiftKey &&
+      !e.altKey &&
+      e.key.toLowerCase() === "f"
+    ) {
+      if (settingsOpen || statsModalOpen || lightboxState || renameState || focusModalState) return;
+      if (activeView === "all" || activeView === "pinned_starred") {
+        e.preventDefault();
+        openFocusCapture();
+      }
     } else if (
       !e.isComposing &&
       (e.ctrlKey || e.metaKey) &&
@@ -693,10 +777,11 @@
       !e.altKey &&
       (e.key === "\\" || e.code === "Backslash")
     ) {
-      if (settingsOpen || statsModalOpen || lightboxState || renameState) return;
+      if (settingsOpen || statsModalOpen || lightboxState || renameState || focusModalState) return;
       e.preventDefault();
       toggleSidebar();
     } else if (e.key === "Escape") {
+      if (focusModalState) return;
       if (renameState) {
         e.preventDefault();
         renameState = null;
@@ -715,7 +800,8 @@
     });
   }
 
-  function handleSelectView(view: NavView) {
+  async function handleSelectView(view: NavView) {
+    if (!(await confirmLeaveDirtyInlineEdits())) return;
     const switchingTrashBoundary =
       (activeView === "trash") !== (view === "trash");
     activeView = view;
@@ -733,7 +819,8 @@
     void loadCurrentViewData();
   }
 
-  function handleSelectDate(date: string | null) {
+  async function handleSelectDate(date: string | null) {
+    if (!(await confirmLeaveDirtyInlineEdits())) return;
     selectedDate = date;
     if (date) {
       const match = /^(\d{4})-(\d{2})-\d{2}$/.exec(date);
@@ -762,7 +849,8 @@
     void loadCurrentViewData();
   }
 
-  function handleSelectTag(path: string, multi: boolean) {
+  async function handleSelectTag(path: string, multi: boolean) {
+    if (!(await confirmLeaveDirtyInlineEdits())) return;
     if (activeView === "daily_review" || activeView === "random_walk" || activeView === "trash") {
       activeView = "all";
     }
@@ -1288,10 +1376,13 @@
           hidden={activeView !== "all" && activeView !== "pinned_starred"}
         >
           <MemoEditor
+            bind:this={captureEditorRef}
             draftKey="cooldog.captureDraft"
+            expandable={true}
             placeholder="现在的想法是..."
             timezone={displayTimezone}
             onSubmit={handleCreateMemo}
+            onExpand={openFocusCapture}
             onToast={showToast}
           />
         </section>
@@ -1301,18 +1392,22 @@
             review={dailyReview}
             timezone={displayTimezone}
             onOpenSettings={openSettings}
-            onTagClick={(tag) => handleSelectTag(tag, false)}
+            onTagClick={(tag) => void handleSelectTag(tag, false)}
             onJumpMemo={handleJumpMemo}
             onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
+            onOpenFocus={openFocusMemo}
+            onEditDirtyChange={handleEditDirtyChange}
             onChanged={() => loadAll(false)}
             onToast={showToast}
           />
         {:else if activeView === "random_walk"}
           <RandomWalkView
             timezone={displayTimezone}
-            onTagClick={(tag) => handleSelectTag(tag, false)}
+            onTagClick={(tag) => void handleSelectTag(tag, false)}
             onJumpMemo={handleJumpMemo}
             onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
+            onOpenFocus={openFocusMemo}
+            onEditDirtyChange={handleEditDirtyChange}
             onChanged={() => loadAll(false)}
             onToast={showToast}
           />
@@ -1344,9 +1439,11 @@
                   isTrash={loadedView === "trash"}
                   {highlightKeyword}
                   focused={focusedMemoId === memo.id}
-                  onTagClick={(tag) => handleSelectTag(tag, false)}
+                  onTagClick={(tag) => void handleSelectTag(tag, false)}
                   onJumpMemo={handleJumpMemo}
                   onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
+                  onOpenFocus={openFocusMemo}
+                  onEditDirtyChange={handleEditDirtyChange}
                   onChanged={() => loadAll(false)}
                   onMemoUpdated={handleMemoUpdated}
                   onToast={showToast}
@@ -1415,6 +1512,25 @@
     attachments={lightboxState.attachments}
     initialIndex={lightboxState.index}
     onClose={() => (lightboxState = null)}
+  />
+{/if}
+
+<!-- Focus Write / Immersive Read Overlay -->
+{#if focusModalState}
+  <FocusMemoModal
+    mode={focusModalState.mode}
+    memo={focusModalState.memo ?? null}
+    initialSnapshot={focusModalState.initialSnapshot ?? null}
+    timezone={displayTimezone}
+    {highlightKeyword}
+    onClose={handleFocusModalClose}
+    onCaptureSubmitted={handleCreateMemo}
+    onMemoUpdated={handleMemoUpdated}
+    onChanged={() => loadAll(false)}
+    onTagClick={(tag) => void handleSelectTag(tag, false)}
+    onLocateInStream={(id) => void handleJumpMemo(id)}
+    onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
+    onToast={showToast}
   />
 {/if}
 
@@ -1933,6 +2049,8 @@
 
   .content-column {
     width: 100%;
+    max-width: var(--content-max-width);
+    margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 16px;

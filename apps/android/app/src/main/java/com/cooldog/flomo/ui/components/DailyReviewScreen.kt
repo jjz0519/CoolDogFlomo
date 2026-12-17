@@ -72,6 +72,7 @@ fun DailyReviewScreen(
     onJumpMemo: (String) -> Unit,
     onUrlClick: (String) -> Unit,
     onOpenLightbox: (List<FfiAttachment>, Int) -> Unit,
+    onOpenDetail: ((FfiMemoDetail) -> Unit)? = null,
     onToast: (String) -> Unit,
 ) {
     LazyColumn(
@@ -231,6 +232,7 @@ fun DailyReviewScreen(
                         onJumpMemo = onJumpMemo,
                         onUrlClick = onUrlClick,
                         onOpenLightbox = onOpenLightbox,
+                        onOpenDetail = onOpenDetail,
                         onEdit = onEdit,
                         onAnnotate = onAnnotate,
                         onTogglePin = onTogglePin,

@@ -7,6 +7,8 @@
   import Placeholder from "@tiptap/extension-placeholder";
   import Table from "@tiptap/extension-table";
   import TableRow from "@tiptap/extension-table-row";
+  import TaskList from "@tiptap/extension-task-list";
+  import TaskItem from "@tiptap/extension-task-item";
   import {
     Hash,
     Image as ImageIcon,
@@ -17,6 +19,7 @@
     Code,
     List,
     ListOrdered,
+    ListTodo,
     Table as TableIcon,
     AtSign,
     FileCode2,
@@ -31,8 +34,12 @@
     Columns3,
     CornerDownLeft,
     Quote,
+    TextQuote,
+    Minus,
     ChevronDown,
     Check,
+    Maximize2,
+    RotateCcw,
   } from "lucide-svelte";
 
   import {
@@ -44,6 +51,14 @@
     type MemoSource,
     type MemoSummary,
   } from "../lib/api";
+  import {
+    countMemoCharacters,
+    isValidMemoSource,
+    loadDraftFromStorage,
+    removeDraftFromStorage,
+    type EditorSnapshot,
+    type StoredDraft,
+  } from "../lib/editor-utils";
   import {
     isSafeUrl,
     markdownToTiptapDoc,
@@ -63,9 +78,16 @@
   interface Props {
     initialContent?: string;
     initialAttachments?: Attachment[];
+    initialAddedAttachmentIds?: string[];
+    initialRemovedAttachmentIds?: string[];
     initialReferences?: MemoSummary[];
     initialSource?: MemoSource;
+    initialSourceMode?: boolean;
     draftKey?: string;
+    isEditingExisting?: boolean;
+    focusMode?: boolean;
+    expandable?: boolean;
+    autoFocus?: boolean;
     placeholder?: string;
     submitLabel?: string;
     showCancel?: boolean;
@@ -78,15 +100,25 @@
       source: MemoSource;
     }) => Promise<void> | void;
     onCancel?: () => void;
+    onExpand?: (snapshot: EditorSnapshot) => void;
+    onDirtyChange?: (dirty: boolean) => void;
+    onCharCountChange?: (count: number) => void;
     onToast?: (msg: string) => void;
   }
 
   let {
     initialContent = "",
     initialAttachments = [],
+    initialAddedAttachmentIds = [],
+    initialRemovedAttachmentIds = [],
     initialReferences = [],
     initialSource = "manual",
+    initialSourceMode = false,
     draftKey = undefined,
+    isEditingExisting = false,
+    focusMode = false,
+    expandable = false,
+    autoFocus = false,
     placeholder = "现在的想法是...",
     submitLabel = "发送",
     showCancel = false,
@@ -94,6 +126,9 @@
     timezone = undefined,
     onSubmit,
     onCancel,
+    onExpand,
+    onDirtyChange,
+    onCharCountChange,
     onToast,
   }: Props = $props();
 
@@ -103,10 +138,6 @@
     { value: "ai", label: "AI", shortLabel: "AI" },
     { value: "api", label: "API", shortLabel: "API" },
   ];
-
-  function isValidMemoSource(v: unknown): v is MemoSource {
-    return v === "manual" || v === "excerpt" || v === "ai" || v === "api";
-  }
 
   let editorEl = $state<HTMLDivElement | null>(null);
   let editor = $state<Editor | null>(null);
@@ -118,6 +149,11 @@
   let isDragOver = $state(false);
   let showFormatBar = $state(false);
   let isInTable = $state(false);
+  let charCount = $state(0);
+  let dirtyState = $state(false);
+  let restoredEditDraft = $state(false);
+  let dirtyPromptOpen = $state(false);
+  let preserveStagedOnDestroy = false;
 
   // Resizable editor height state (~30% of the 780px initial window height by default)
   const DEFAULT_EDITOR_HEIGHT = 234;
@@ -141,6 +177,9 @@
   let activeCode = $state(false);
   let activeBullet = $state(false);
   let activeOrdered = $state(false);
+  let activeTaskList = $state(false);
+  let activeHeading = $state<0 | 1 | 2 | 3 | 4>(0);
+  let activeBlockquote = $state(false);
 
   // Attachments state
   let attachments = $state<Attachment[]>([]);
@@ -165,12 +204,6 @@
   let draftTimer: ReturnType<typeof setTimeout> | null = null;
   let isComponentDestroyed = false;
 
-  interface StoredDraft {
-    content: string;
-    attachmentIds: string[];
-    source?: MemoSource;
-  }
-
   let currentSourceMeta = $derived(
     MEMO_SOURCE_OPTIONS.find((o) => o.value === memoSource) ?? MEMO_SOURCE_OPTIONS[0]
   );
@@ -178,38 +211,30 @@
   function selectMemoSource(next: MemoSource) {
     memoSource = next;
     sourceMenuOpen = false;
+    updateDerivedMetrics();
     scheduleSaveDraft();
   }
 
   function loadStoredDraft(): StoredDraft | null {
     if (!draftKey) return null;
-    try {
-      const raw = localStorage.getItem(draftKey);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as Partial<StoredDraft> | string;
-      if (typeof parsed === "string") {
-        return { content: parsed, attachmentIds: [] };
+    const loaded = loadDraftFromStorage(draftKey);
+    if (!loaded) return null;
+    if (isEditingExisting) {
+      const sameContent = loaded.content.trim() === initialContent.trim();
+      const sameSource = (loaded.source ?? "manual") === initialSource;
+      const noAdded = loaded.attachmentIds.length === 0;
+      const noRemoved = (loaded.removedAttachmentIds ?? []).length === 0;
+      if (sameContent && sameSource && noAdded && noRemoved) {
+        return null;
       }
-      if (parsed && typeof parsed === "object") {
-        const content = typeof parsed.content === "string" ? parsed.content : "";
-        const attachmentIds = Array.isArray(parsed.attachmentIds)
-          ? parsed.attachmentIds.filter((id): id is string => typeof id === "string" && id.length > 0)
-          : [];
-        const source = isValidMemoSource(parsed.source) ? parsed.source : "manual";
-        if (content.trim().length > 0 || attachmentIds.length > 0 || source !== "manual") {
-          return { content, attachmentIds, source };
-        }
-      }
-    } catch {
-      // Fallback if a legacy raw string was stored
-      try {
-        const raw = localStorage.getItem(draftKey);
-        if (raw && raw.trim().length > 0) {
-          return { content: raw, attachmentIds: [] };
-        }
-      } catch {
-        // ignore
-      }
+      return loaded;
+    }
+    if (
+      loaded.content.trim().length > 0 ||
+      loaded.attachmentIds.length > 0 ||
+      (loaded.source && loaded.source !== "manual")
+    ) {
+      return loaded;
     }
     return null;
   }
@@ -220,20 +245,92 @@
     return tiptapDocToMarkdown(editor.getJSON());
   }
 
+  function computeDirty(content?: string): boolean {
+    const curContent = (content ?? getDraftMarkdown()).trim();
+    if (isEditingExisting) {
+      return (
+        curContent !== initialContent.trim() ||
+        memoSource !== initialSource ||
+        addedAttachmentIds.length > 0 ||
+        removedAttachmentIds.length > 0
+      );
+    }
+    return (
+      curContent.length > 0 ||
+      addedAttachmentIds.length > 0 ||
+      memoSource !== initialSource
+    );
+  }
+
+  function updateDerivedMetrics(content?: string) {
+    const md = content ?? getDraftMarkdown();
+    const nextCount = countMemoCharacters(md);
+    if (nextCount !== charCount) {
+      charCount = nextCount;
+      onCharCountChange?.(nextCount);
+    }
+    const nextDirty = computeDirty(md);
+    if (nextDirty !== dirtyState) {
+      dirtyState = nextDirty;
+      onDirtyChange?.(nextDirty);
+    }
+  }
+
+  export function isDirty(): boolean {
+    return computeDirty();
+  }
+
+  export function getSnapshot(): EditorSnapshot {
+    return {
+      content: getDraftMarkdown(),
+      attachments: [...attachments],
+      addedAttachmentIds: [...addedAttachmentIds],
+      removedAttachmentIds: [...removedAttachmentIds],
+      source: memoSource,
+      sourceMode,
+    };
+  }
+
+  export function applyExternalSnapshot(snapshot: EditorSnapshot) {
+    rawMarkdown = snapshot.content;
+    sourceMode = snapshot.sourceMode;
+    memoSource = snapshot.source;
+    attachments = [...snapshot.attachments];
+    addedAttachmentIds = [...snapshot.addedAttachmentIds];
+    removedAttachmentIds = [...snapshot.removedAttachmentIds];
+    if (editor && !editor.isDestroyed) {
+      editor.commands.setContent(markdownToTiptapDoc(snapshot.content, refMetaCache), false);
+      void hydrateUnresolvedRefs(editor);
+    }
+    updateDerivedMetrics(snapshot.content);
+    saveDraftNow();
+  }
+
+  export function resetToEmpty() {
+    rawMarkdown = "";
+    sourceMode = false;
+    attachments = [];
+    addedAttachmentIds = [];
+    removedAttachmentIds = [];
+    memoSource = "manual";
+    sourceMenuOpen = false;
+    restoredEditDraft = false;
+    clearStoredDraft();
+    editor?.commands.clearContent();
+    closePopup();
+    updateDerivedMetrics("");
+  }
+
   function clearStoredDraft() {
     if (draftTimer) {
       clearTimeout(draftTimer);
       draftTimer = null;
     }
     if (!draftKey) return;
-    try {
-      localStorage.removeItem(draftKey);
-    } catch {
-      // ignore
-    }
+    removeDraftFromStorage(draftKey);
   }
 
-  function saveDraftNow() {
+  export function saveDraftNow() {
     if (!draftKey) return;
     if (draftTimer) {
       clearTimeout(draftTimer);
@@ -242,10 +339,16 @@
     const content = getDraftMarkdown();
     const attachmentIds = addedAttachmentIds;
     try {
-      if (content.trim().length === 0 && attachmentIds.length === 0 && memoSource === "manual") {
-        localStorage.removeItem(draftKey);
+      if (!computeDirty(content)) {
+        removeDraftFromStorage(draftKey);
       } else {
-        const payload: StoredDraft = { content, attachmentIds, source: memoSource };
+        const payload: StoredDraft = {
+          content,
+          attachmentIds,
+          removedAttachmentIds: isEditingExisting ? [...removedAttachmentIds] : undefined,
+          source: memoSource,
+          updatedAt: Date.now(),
+        };
         localStorage.setItem(draftKey, JSON.stringify(payload));
       }
     } catch {
@@ -254,6 +357,7 @@
   }
 
   function scheduleSaveDraft() {
+    updateDerivedMetrics();
     if (!draftKey) return;
     if (draftTimer) clearTimeout(draftTimer);
     draftTimer = setTimeout(() => {
@@ -358,16 +462,65 @@
     activeCode = ed.isActive("code");
     activeBullet = ed.isActive("bulletList");
     activeOrdered = ed.isActive("orderedList");
+    activeTaskList = ed.isActive("taskList");
+    activeBlockquote = ed.isActive("blockquote");
+    if (ed.isActive("heading", { level: 1 })) activeHeading = 1;
+    else if (ed.isActive("heading", { level: 2 })) activeHeading = 2;
+    else if (ed.isActive("heading", { level: 3 })) activeHeading = 3;
+    else if (ed.isActive("heading", { level: 4 })) activeHeading = 4;
+    else activeHeading = 0;
     isInTable = ed.isActive("table");
   }
 
+  function restoreSavedBaseline() {
+    clearStoredDraft();
+    restoredEditDraft = false;
+    for (const id of addedAttachmentIds) {
+      void api.cancelStagedAttachment(id).catch(() => {});
+    }
+    addedAttachmentIds = [];
+    removedAttachmentIds = [];
+    attachments = [...initialAttachments];
+    memoSource = initialSource;
+    rawMarkdown = initialContent;
+    if (editor && !editor.isDestroyed) {
+      editor.commands.setContent(markdownToTiptapDoc(initialContent, refMetaCache), false);
+      void hydrateUnresolvedRefs(editor);
+    }
+    updateDerivedMetrics(initialContent);
+    onToast?.("已还原为已保存版本");
+  }
+
   onMount(() => {
-    const restoredDraft = !initialContent && initialAttachments.length === 0 ? loadStoredDraft() : null;
+    const hasExplicitDraftTransfer =
+      initialAddedAttachmentIds.length > 0 ||
+      initialRemovedAttachmentIds.length > 0 ||
+      initialSourceMode;
+    const shouldCheckDraft =
+      Boolean(draftKey) &&
+      !hasExplicitDraftTransfer &&
+      (isEditingExisting || (!initialContent && initialAttachments.length === 0));
+    const restoredDraft = shouldCheckDraft ? loadStoredDraft() : null;
+    if (isEditingExisting && restoredDraft) {
+      restoredEditDraft = true;
+    }
+
     const startContent = restoredDraft ? restoredDraft.content : initialContent;
     rawMarkdown = startContent;
+    sourceMode = initialSourceMode;
     memoSource = restoredDraft?.source ?? initialSource;
-    attachments = [...initialAttachments];
-    initialAttachmentIdSet = new Set(initialAttachments.map((a) => a.id));
+
+    const initialAddedSet = new Set(initialAddedAttachmentIds);
+    const baseInitialAttachments = initialAttachments.filter((a) => !initialAddedSet.has(a.id));
+    initialAttachmentIdSet = new Set(baseInitialAttachments.map((a) => a.id));
+
+    const removedSet = new Set<string>([
+      ...initialRemovedAttachmentIds,
+      ...(restoredDraft?.removedAttachmentIds ?? []),
+    ]);
+    removedAttachmentIds = Array.from(removedSet);
+    addedAttachmentIds = [...initialAddedAttachmentIds];
+    attachments = initialAttachments.filter((a) => !removedSet.has(a.id));
 
     if (restoredDraft && restoredDraft.attachmentIds.length > 0) {
       void api
@@ -378,13 +531,14 @@
             const existingIds = new Set(attachments.map((a) => a.id));
             const merged = validAtts.filter((a) => !existingIds.has(a.id));
             if (merged.length > 0) {
-              attachments = [...merged, ...attachments];
-              addedAttachmentIds = [...merged.map((a) => a.id), ...addedAttachmentIds];
+              attachments = [...attachments, ...merged];
+              addedAttachmentIds = [...addedAttachmentIds, ...merged.map((a) => a.id)];
             }
           }
           if (validAtts.length !== restoredDraft.attachmentIds.length) {
             saveDraftNow();
           }
+          updateDerivedMetrics();
         })
         .catch(() => {
           // ignore if staged attachment lookup fails
@@ -410,10 +564,10 @@
       element: editorEl!,
       extensions: [
         StarterKit.configure({
-          heading: false,
-          blockquote: false,
-          horizontalRule: false,
+          heading: { levels: [1, 2, 3, 4] },
         }),
+        TaskList,
+        TaskItem.configure({ nested: true }),
         Highlight,
         Link.configure({
           autolink: true,
@@ -446,6 +600,18 @@
           if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
             event.preventDefault();
             void handleSubmit();
+            return true;
+          }
+          // Ctrl+Shift+F expands into Focus Mode when available
+          if (
+            expandable &&
+            onExpand &&
+            (event.ctrlKey || event.metaKey) &&
+            event.shiftKey &&
+            event.key.toLowerCase() === "f"
+          ) {
+            event.preventDefault();
+            triggerExpand();
             return true;
           }
           // Autocomplete keyboard navigation
@@ -582,7 +748,15 @@
 
     editor = ed;
     syncToolbarState(ed);
+    updateDerivedMetrics(startContent);
     void hydrateUnresolvedRefs(ed);
+    if (autoFocus && !sourceMode) {
+      requestAnimationFrame(() => {
+        if (!ed.isDestroyed) {
+          ed.commands.focus("end");
+        }
+      });
+    }
   });
 
   onDestroy(() => {
@@ -596,12 +770,15 @@
     if (draftKey) {
       window.removeEventListener("beforeunload", handleWindowBeforeUnload);
       window.removeEventListener("pagehide", handleWindowBeforeUnload);
-      saveDraftNow();
-    } else {
+      if (!preserveStagedOnDestroy) {
+        saveDraftNow();
+      }
+    } else if (!preserveStagedOnDestroy) {
       for (const id of addedAttachmentIds) {
         void api.cancelStagedAttachment(id).catch(() => {});
       }
     }
+    onDirtyChange?.(false);
     editor?.destroy();
   });
 
@@ -794,7 +971,12 @@
     if (!editor) return;
     const { state } = editor;
     const lastNode = state.doc.lastChild;
-    if (lastNode && (lastNode.type.name === "table" || lastNode.type.name === "codeBlock")) {
+    if (
+      lastNode &&
+      (lastNode.type.name === "table" ||
+        lastNode.type.name === "codeBlock" ||
+        lastNode.type.name === "horizontalRule")
+    ) {
       const endPos = state.doc.content.size;
       editor
         .chain()
@@ -805,6 +987,26 @@
     } else {
       editor.commands.focus("end");
     }
+  }
+
+  function triggerExpand() {
+    if (!onExpand) return;
+    preserveStagedOnDestroy = true;
+    saveDraftNow();
+    onExpand(getSnapshot());
+  }
+
+  function toggleHeading(level: 1 | 2 | 3) {
+    editor?.chain().focus().toggleHeading({ level }).run();
+  }
+
+  function insertHorizontalRule() {
+    if (sourceMode) {
+      rawMarkdown += (rawMarkdown && !rawMarkdown.endsWith("\n") ? "\n\n" : "") + "---\n\n";
+      scheduleSaveDraft();
+      return;
+    }
+    editor?.chain().focus().setHorizontalRule().run();
   }
 
   function handleEditorSurfaceMouseDown(e: MouseEvent) {
@@ -950,16 +1152,18 @@
       // Mark staged attachments as committed so onDestroy does not cancel them.
       addedAttachmentIds = [];
       removedAttachmentIds = [];
-      // Reset if this is the top capture composer (not inline edit)
-      if (!showCancel) {
+      restoredEditDraft = false;
+      clearStoredDraft();
+      // Reset if this is the top capture composer (not inline/modal edit)
+      if (!showCancel && !focusMode) {
         rawMarkdown = "";
         attachments = [];
         memoSource = "manual";
         sourceMenuOpen = false;
-        clearStoredDraft();
         editor?.commands.clearContent();
         closePopup();
       }
+      updateDerivedMetrics(showCancel || focusMode ? content : "");
     } catch (e) {
       onToast?.(`保存失败：${String(e)}`);
     } finally {
@@ -967,7 +1171,18 @@
     }
   }
 
-  async function handleCancel() {
+  export function requestCancel() {
+    if (!computeDirty()) {
+      void finishDiscardAndCancel();
+      return;
+    }
+    dirtyPromptOpen = true;
+  }
+
+  async function finishDiscardAndCancel() {
+    dirtyPromptOpen = false;
+    preserveStagedOnDestroy = false;
+    clearStoredDraft();
     const pendingIds = [...addedAttachmentIds];
     addedAttachmentIds = [];
     for (const id of pendingIds) {
@@ -977,6 +1192,16 @@
         // ignore
       }
     }
+    onDirtyChange?.(false);
+    onCancel?.();
+  }
+
+  function keepDraftAndCancel() {
+    dirtyPromptOpen = false;
+    preserveStagedOnDestroy = true;
+    saveDraftNow();
+    onDirtyChange?.(false);
+    onToast?.("已保留修改草稿，下次编辑将自动恢复");
     onCancel?.();
   }
 
@@ -985,16 +1210,35 @@
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
       void handleSubmit();
+      return;
+    }
+    if (
+      expandable &&
+      onExpand &&
+      (e.ctrlKey || e.metaKey) &&
+      e.shiftKey &&
+      e.key.toLowerCase() === "f"
+    ) {
+      e.preventDefault();
+      triggerExpand();
     }
   }
 </script>
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && sourceMenuOpen) {
-      e.preventDefault();
-      e.stopPropagation();
-      sourceMenuOpen = false;
+    if (e.key === "Escape") {
+      if (dirtyPromptOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        dirtyPromptOpen = false;
+        return;
+      }
+      if (sourceMenuOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        sourceMenuOpen = false;
+      }
     }
   }}
 />
@@ -1003,6 +1247,7 @@
   bind:this={containerEl}
   class="editor-card"
   class:compact
+  class:focus-mode={focusMode}
   class:drag-over={isDragOver}
   role="region"
   aria-label="笔记编辑器"
@@ -1017,6 +1262,27 @@
   }}
   ondrop={handleDrop}
 >
+  {#if restoredEditDraft}
+    <div class="draft-restored-bar">
+      <span>已恢复上次未保存的草稿</span>
+      <button type="button" class="draft-revert-btn" onclick={restoreSavedBaseline}>
+        <RotateCcw size={12} /> 还原为已保存版本
+      </button>
+    </div>
+  {/if}
+
+  {#if expandable && onExpand && !focusMode}
+    <button
+      type="button"
+      class="expand-focus-btn"
+      title="放大至专注写作 (Ctrl+Shift+F)"
+      aria-label="放大至专注写作"
+      onclick={triggerExpand}
+    >
+      <Maximize2 size={14} />
+    </button>
+  {/if}
+
   <!-- Floating Table Row/Col Toolbar -->
   {#if isInTable && !sourceMode && editor}
     <div class="table-floating-bar">
@@ -1055,7 +1321,8 @@
   <div
     class="editor-body"
     class:hidden={sourceMode}
-    style="height: {editorHeight}px"
+    class:focus-body={focusMode}
+    style={focusMode ? undefined : `height: ${editorHeight}px`}
     bind:this={editorEl}
     onmousedown={handleEditorSurfaceMouseDown}
   ></div>
@@ -1063,7 +1330,8 @@
   {#if sourceMode}
     <textarea
       class="source-textarea"
-      style="height: {editorHeight}px"
+      class:focus-body={focusMode}
+      style={focusMode ? undefined : `height: ${editorHeight}px`}
       bind:value={rawMarkdown}
       {placeholder}
       oninput={scheduleSaveDraft}
@@ -1071,17 +1339,19 @@
     ></textarea>
   {/if}
 
-  <!-- Vertical height drag-resize handle -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="resize-handle"
-    class:resizing={isResizing}
-    title="上下拖拽调节输入框高度（双击重置）"
-    onpointerdown={startResize}
-    ondblclick={resetResizeHeight}
-  >
-    <span class="resize-grip"></span>
-  </div>
+  {#if !focusMode}
+    <!-- Vertical height drag-resize handle -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="resize-handle"
+      class:resizing={isResizing}
+      title="上下拖拽调节输入框高度（双击重置）"
+      onpointerdown={startResize}
+      ondblclick={resetResizeHeight}
+    >
+      <span class="resize-grip"></span>
+    </div>
+  {/if}
 
   <!-- Autocomplete Popup (`#` Tag or `@` Memo Ref) -->
   {#if popupKind === "tag" && tagSuggestions.length > 0}
@@ -1152,6 +1422,53 @@
   <!-- Collapsible Aa format sub-bar -->
   {#if showFormatBar && !sourceMode && editor}
     <div class="format-subbar">
+      <button
+        type="button"
+        class="tool-btn text-btn"
+        class:active={activeHeading === 1}
+        title="一级标题 (# 空格)"
+        onclick={() => toggleHeading(1)}
+      >
+        H1
+      </button>
+      <button
+        type="button"
+        class="tool-btn text-btn"
+        class:active={activeHeading === 2}
+        title="二级标题 (## 空格)"
+        onclick={() => toggleHeading(2)}
+      >
+        H2
+      </button>
+      <button
+        type="button"
+        class="tool-btn text-btn"
+        class:active={activeHeading === 3}
+        title="三级标题 (### 空格)"
+        onclick={() => toggleHeading(3)}
+      >
+        H3
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        class:active={activeBlockquote}
+        title="引用块 (> 空格)"
+        onclick={() => editor?.chain().focus().toggleBlockquote().run()}
+      >
+        <TextQuote size={14} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        title="分割线 (---)"
+        onclick={insertHorizontalRule}
+      >
+        <Minus size={14} />
+      </button>
+
+      <span class="tool-divider"></span>
+
       <button
         type="button"
         class="tool-btn"
@@ -1256,6 +1573,17 @@
       <button
         type="button"
         class="tool-btn"
+        class:active={activeTaskList}
+        title="任务清单 (- [ ] )"
+        aria-label="任务清单"
+        disabled={sourceMode}
+        onclick={() => editor?.chain().focus().toggleTaskList().run()}
+      >
+        <ListTodo size={15} />
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
         class:active={isInTable}
         title="插入极简表格 (3×2)"
         aria-label="插入表格"
@@ -1282,6 +1610,10 @@
     </div>
 
     <div class="toolbar-right">
+      {#if charCount > 0 && (focusMode || charCount >= 200)}
+        <span class="char-count" title="当前正文字符数（不含空白）">{charCount.toLocaleString()} 字</span>
+      {/if}
+
       <div class="source-picker-wrap">
         <button
           type="button"
@@ -1325,7 +1657,7 @@
       </div>
 
       {#if showCancel}
-        <button type="button" class="cancel-btn" onclick={handleCancel}>取消</button>
+        <button type="button" class="cancel-btn" onclick={requestCancel}>取消</button>
       {/if}
       <button
         type="button"
@@ -1340,6 +1672,43 @@
     </div>
   </div>
 </div>
+
+{#if dirtyPromptOpen}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="dirty-backdrop"
+    role="dialog"
+    aria-modal="true"
+    tabindex="-1"
+    onclick={() => (dirtyPromptOpen = false)}
+  >
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="dirty-modal" onclick={(e) => e.stopPropagation()}>
+      <h4>有未保存的修改</h4>
+      <p>
+        {#if isEditingExisting}
+          你可以保留修改草稿（下次打开该卡片编辑时自动恢复），或放弃本次改动。
+        {:else}
+          关闭后将丢弃本次尚未发送的内容。
+        {/if}
+      </p>
+      <div class="dirty-actions">
+        <button type="button" class="dirty-btn" onclick={() => (dirtyPromptOpen = false)}>
+          继续编辑
+        </button>
+        {#if isEditingExisting && draftKey}
+          <button type="button" class="dirty-btn accent" onclick={keepDraftAndCancel}>
+            保留草稿关闭
+          </button>
+        {/if}
+        <button type="button" class="dirty-btn danger" onclick={finishDiscardAndCancel}>
+          放弃修改
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <style>
   .editor-card {
@@ -1366,10 +1735,91 @@
     padding: 10px 12px 8px;
   }
 
+  .editor-card.focus-mode {
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0;
+    background: transparent;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+  }
+
+  .editor-card.focus-mode:focus-within {
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  .draft-restored-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 11px;
+    margin-bottom: 10px;
+    border-radius: 8px;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    color: #92400e;
+    font-size: calc(12px * var(--ui-scale));
+  }
+
+  .draft-revert-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid #fcd34d;
+    background: #fff;
+    color: #92400e;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: calc(11.5px * var(--ui-scale));
+    font-weight: 500;
+  }
+  .draft-revert-btn:hover {
+    background: #fef3c7;
+  }
+
+  .expand-focus-btn {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 6;
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: rgba(255, 255, 255, 0.86);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0.55;
+    transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+  .editor-card:hover .expand-focus-btn,
+  .editor-card:focus-within .expand-focus-btn {
+    opacity: 1;
+  }
+  .expand-focus-btn:hover {
+    background: var(--accent-soft);
+    border-color: rgba(48, 207, 121, 0.35);
+    color: var(--accent-deep);
+  }
+
   .editor-body {
     overflow-y: auto;
-    padding-right: 4px;
+    padding-right: 28px;
     cursor: text;
+  }
+
+  .editor-body.focus-body {
+    flex: 1;
+    min-height: 0;
+    padding: 4px 8px 24px 0;
   }
 
   .editor-body.hidden {
@@ -1386,8 +1836,14 @@
     line-height: 1.65;
     background: #fafbfc;
     border-radius: 6px;
-    padding: 8px 10px;
+    padding: 8px 32px 8px 10px;
     overflow-y: auto;
+  }
+
+  .source-textarea.focus-body {
+    flex: 1;
+    min-height: 0;
+    padding: 12px 14px;
   }
 
   .resize-handle {
@@ -1591,12 +2047,87 @@
   .format-subbar {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 3px;
     margin-top: 8px;
     padding: 4px 6px;
     background: #f8f9fa;
     border-radius: 7px;
     width: fit-content;
+    max-width: 100%;
+  }
+
+  .char-count {
+    font-size: calc(11.5px * var(--ui-scale));
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .dirty-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1100;
+    background: rgba(15, 23, 42, 0.38);
+    backdrop-filter: blur(2px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dirty-modal {
+    width: 390px;
+    max-width: 92vw;
+    background: #fff;
+    border-radius: 12px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow-popover);
+  }
+  .dirty-modal h4 {
+    margin: 0 0 6px;
+    font-size: calc(15px * var(--ui-scale));
+    color: var(--text-primary);
+  }
+  .dirty-modal p {
+    margin: 0 0 16px;
+    font-size: calc(13px * var(--ui-scale));
+    color: var(--text-secondary);
+    line-height: 1.55;
+  }
+  .dirty-actions {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .dirty-btn {
+    border: 1px solid var(--border-light);
+    background: #fff;
+    color: var(--text-secondary);
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 500;
+  }
+  .dirty-btn:hover {
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+  }
+  .dirty-btn.accent {
+    border-color: rgba(48, 207, 121, 0.45);
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+  }
+  .dirty-btn.accent:hover {
+    background: var(--accent-soft-hover);
+  }
+  .dirty-btn.danger {
+    border-color: #fca5a5;
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .dirty-btn.danger:hover {
+    background: #fee2e2;
   }
 
   .editor-toolbar {

@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.StarBorder
@@ -84,6 +85,7 @@ fun MemoCard(
     onJumpMemo: (String) -> Unit,
     onUrlClick: (String) -> Unit,
     onOpenLightbox: (List<FfiAttachment>, Int) -> Unit,
+    onOpenDetail: ((FfiMemoDetail) -> Unit)? = null,
     onEdit: (FfiMemoDetail) -> Unit,
     onAnnotate: (FfiMemoDetail) -> Unit,
     onTogglePin: (String) -> Unit,
@@ -105,8 +107,9 @@ fun MemoCard(
     var confirmPurge by remember { mutableStateOf(false) }
 
     val shouldOfferCollapse = remember(memo.id, memo.content, collapsible) {
-        collapsible && (memo.content.length > 380 || memo.content.count { it == '\n' } >= 10)
+        collapsible && isLongMemoContent(memo.content)
     }
+    val charCount = remember(memo.id, memo.content) { countMemoChars(memo.content) }
     var expanded by remember(memo.id, focused) { mutableStateOf(focused) }
     val isCollapsed = shouldOfferCollapse && !expanded
 
@@ -194,6 +197,20 @@ fun MemoCard(
 
                 Spacer(Modifier.weight(1f))
 
+                if (onOpenDetail != null) {
+                    IconButton(
+                        onClick = { onOpenDetail(memo) },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.OpenInFull,
+                            contentDescription = "沉浸阅读",
+                            tint = FlomoColors.TextMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+
                 Box {
                     IconButton(
                         onClick = { menuExpanded = true },
@@ -270,6 +287,22 @@ fun MemoCard(
                                     onEdit(memo)
                                 },
                             )
+                            if (onOpenDetail != null) {
+                                DropdownMenuItem(
+                                    text = { Text("沉浸阅读") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Outlined.OpenInFull,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onOpenDetail(memo)
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("复制纯文本") },
                                 leadingIcon = {
@@ -414,24 +447,56 @@ fun MemoCard(
                 if (shouldOfferCollapse) {
                     Row(
                         modifier = Modifier
-                            .padding(top = 4.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { expanded = !expanded }
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text(
-                            text = if (expanded) "收起" else "展开全文",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = FlomoColors.AccentDeep,
-                        )
-                        Icon(
-                            imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = null,
-                            tint = FlomoColors.AccentDeep,
-                            modifier = Modifier.size(16.dp),
-                        )
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { expanded = !expanded }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (expanded) "收起" else "展开全文 · 约 $charCount 字",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = FlomoColors.AccentDeep,
+                            )
+                            Icon(
+                                imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                contentDescription = null,
+                                tint = FlomoColors.AccentDeep,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        if (onOpenDetail != null) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(FlomoColors.BgCanvas)
+                                    .border(1.dp, FlomoColors.BorderLight, RoundedCornerShape(99.dp))
+                                    .clickable { onOpenDetail(memo) }
+                                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.OpenInFull,
+                                    contentDescription = null,
+                                    tint = FlomoColors.TextSecondary,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "沉浸阅读",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = FlomoColors.TextSecondary,
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -7,6 +7,7 @@
     type MemoDetail,
     type WalkCandidate,
   } from "../lib/api";
+  import type { EditorSnapshot } from "../lib/editor-utils";
   import MemoCard from "./MemoCard.svelte";
 
   interface Props {
@@ -14,6 +15,12 @@
     onTagClick: (tag: string) => void;
     onJumpMemo: (id: string) => void;
     onOpenLightbox: (attachments: Attachment[], index: number) => void;
+    onOpenFocus?: (
+      memo: MemoDetail,
+      initialMode: "read" | "edit",
+      snapshot?: EditorSnapshot
+    ) => void;
+    onEditDirtyChange?: (memoId: string, dirty: boolean) => void;
     onChanged: () => Promise<void> | void;
     onToast: (msg: string) => void;
   }
@@ -23,6 +30,8 @@
     onTagClick,
     onJumpMemo,
     onOpenLightbox,
+    onOpenFocus,
+    onEditDirtyChange,
     onChanged,
     onToast,
   }: Props = $props();
@@ -277,6 +286,8 @@
       {onTagClick}
       {onJumpMemo}
       {onOpenLightbox}
+      {onOpenFocus}
+      {onEditDirtyChange}
       onChanged={handleCardChanged}
       onMemoUpdated={handleCardUpdated}
       {onToast}

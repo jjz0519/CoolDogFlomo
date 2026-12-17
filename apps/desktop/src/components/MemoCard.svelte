@@ -16,6 +16,7 @@
     ChevronUp,
     ChevronRight,
     Check,
+    Maximize2,
   } from "lucide-svelte";
 
   import {
@@ -27,6 +28,11 @@
     type MemoDetail,
     type MemoSource,
   } from "../lib/api";
+  import {
+    countMemoCharacters,
+    editDraftStorageKey,
+    type EditorSnapshot,
+  } from "../lib/editor-utils";
   import { isSafeUrl, renderMemoCardHtml } from "../lib/markdown";
   import MemoEditor from "./MemoEditor.svelte";
 
@@ -40,6 +46,12 @@
     onTagClick: (tag: string) => void;
     onJumpMemo: (id: string) => void;
     onOpenLightbox: (attachments: Attachment[], index: number) => void;
+    onOpenFocus?: (
+      memo: MemoDetail,
+      initialMode: "read" | "edit",
+      snapshot?: EditorSnapshot
+    ) => void;
+    onEditDirtyChange?: (memoId: string, dirty: boolean) => void;
     onChanged: () => Promise<void> | void;
     onMemoUpdated?: (updated: MemoDetail) => Promise<void> | void;
     onToast: (msg: string) => void;
@@ -55,6 +67,8 @@
     onTagClick,
     onJumpMemo,
     onOpenLightbox,
+    onOpenFocus,
+    onEditDirtyChange,
     onChanged,
     onMemoUpdated,
     onToast,
@@ -145,7 +159,20 @@
 
   onDestroy(() => {
     if (copiedTimer) clearTimeout(copiedTimer);
+    onEditDirtyChange?.(memo.id, false);
   });
+
+  function startEdit() {
+    menuOpen = false;
+    // Long / collapsible overflowing cards jump directly into Focus Edit; short cards edit inline.
+    if (isOverflowing && onOpenFocus) {
+      onOpenFocus(memo, "edit");
+    } else {
+      editing = true;
+    }
+  }
+
+  let charCount = $derived(countMemoCharacters(memo.content));
 
   const SOURCE_LABELS: Record<string, string> = {
     ai: "AI",
@@ -309,6 +336,7 @@
       source: payload.source,
     });
     editing = false;
+    onEditDirtyChange?.(memo.id, false);
     onToast("已保存修改");
     await notifyUpdated(updated);
   }
@@ -355,11 +383,24 @@
       initialAttachments={memo.attachments}
       initialReferences={memo.references}
       initialSource={memo.source}
+      draftKey={editDraftStorageKey(memo.id)}
+      isEditingExisting={true}
+      expandable={Boolean(onOpenFocus)}
+      autoFocus={true}
       submitLabel="保存"
       showCancel={true}
       {timezone}
       onSubmit={handleSaveEdit}
-      onCancel={() => (editing = false)}
+      onCancel={() => {
+        editing = false;
+        onEditDirtyChange?.(memo.id, false);
+      }}
+      onExpand={(snapshot) => {
+        editing = false;
+        onEditDirtyChange?.(memo.id, false);
+        onOpenFocus?.(memo, "edit", snapshot);
+      }}
+      onDirtyChange={(dirty) => onEditDirtyChange?.(memo.id, dirty)}
       {onToast}
     />
   {:else}
@@ -403,6 +444,18 @@
             <MessageSquarePlus size={14} />
           </button>
 
+          {#if onOpenFocus}
+            <button
+              type="button"
+              class="icon-btn"
+              title="沉浸阅读"
+              aria-label="沉浸阅读"
+              onclick={() => onOpenFocus?.(memo, "read")}
+            >
+              <Maximize2 size={13.5} />
+            </button>
+          {/if}
+
           <div class="menu-wrap">
             <button
               type="button"
@@ -423,13 +476,21 @@
               <div class="dropdown-menu">
                 <button
                   type="button"
-                  onclick={() => {
-                    menuOpen = false;
-                    editing = true;
-                  }}
+                  onclick={startEdit}
                 >
                   <Pencil size={13} /> 编辑
                 </button>
+                {#if onOpenFocus}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      menuOpen = false;
+                      onOpenFocus?.(memo, "read");
+                    }}
+                  >
+                    <Maximize2 size={13} /> 沉浸阅读
+                  </button>
+                {/if}
                 <button type="button" onclick={handleTogglePin}>
                   <Pin size={13} /> {memo.is_pinned ? "取消置顶" : "置顶卡片"}
                 </button>
@@ -520,8 +581,22 @@
           {:else}
             <ChevronDown size={13} />
             <span>展开全文</span>
+            {#if charCount > 0}
+              <span class="expand-char-meta">· 约 {charCount.toLocaleString()} 字</span>
+            {/if}
           {/if}
         </button>
+
+        {#if onOpenFocus}
+          <button
+            type="button"
+            class="focus-read-pill"
+            onclick={() => onOpenFocus?.(memo, "read")}
+          >
+            <Maximize2 size={11.5} />
+            <span>沉浸阅读</span>
+          </button>
+        {/if}
       </div>
     {/if}
 
@@ -878,6 +953,34 @@
     margin-top: 6px;
     display: flex;
     align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .expand-char-meta {
+    color: var(--text-muted);
+    font-weight: 400;
+    font-size: calc(11.5px * var(--ui-scale));
+    margin-left: 2px;
+  }
+
+  .focus-read-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--border-light);
+    background: #fafbfc;
+    color: var(--text-secondary);
+    font-size: calc(11.5px * var(--ui-scale));
+    font-weight: 500;
+    padding: 2px 9px;
+    border-radius: 99px;
+    transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+  }
+  .focus-read-pill:hover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent-deep);
   }
 
   .expand-toggle-btn {
