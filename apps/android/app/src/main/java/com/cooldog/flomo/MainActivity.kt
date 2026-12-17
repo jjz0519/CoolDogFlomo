@@ -17,14 +17,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -102,6 +102,10 @@ import com.cooldog.flomo.ui.theme.CoolDogFlomoTheme
 import com.cooldog.flomo.ui.theme.FlomoColors
 import com.cooldog.flomo.ui.theme.ThemeMode
 import com.cooldog.flomo.ui.theme.isDarkThemeFor
+import com.cooldog.flomo.ui.theme.safeBottomWithImeWindowInsets
+import com.cooldog.flomo.ui.theme.safeHorizontalWindowInsets
+import com.cooldog.flomo.ui.theme.safeSystemWindowInsets
+import com.cooldog.flomo.ui.theme.safeTopHorizontalWindowInsets
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiAttachment
@@ -293,8 +297,10 @@ private fun CoolDogRootScreen(
         ) {
             Scaffold(
                 containerColor = FlomoColors.BgCanvas,
+                contentWindowInsets = safeSystemWindowInsets(),
                 topBar = {
                     TopAppBar(
+                        windowInsets = safeTopHorizontalWindowInsets(),
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = FlomoColors.BgCanvas,
                             titleContentColor = FlomoColors.TextPrimary,
@@ -391,7 +397,8 @@ private fun CoolDogRootScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding),
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding),
                 ) {
                     when (state.activeView) {
                         NavView.DAILY_REVIEW -> {
@@ -724,8 +731,8 @@ private fun CoolDogRootScreen(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .imePadding()
+                .windowInsetsPadding(safeHorizontalWindowInsets())
+                .windowInsetsPadding(safeBottomWithImeWindowInsets())
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) { data ->
             Surface(

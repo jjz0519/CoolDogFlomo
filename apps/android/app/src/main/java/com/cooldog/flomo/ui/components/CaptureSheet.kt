@@ -20,12 +20,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -104,6 +102,9 @@ import androidx.core.content.FileProvider
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.state.CaptureTarget
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.safeBottomWithImeWindowInsets
+import com.cooldog.flomo.ui.theme.safeHorizontalWindowInsets
+import com.cooldog.flomo.ui.theme.safeTopWindowInsets
 import com.cooldog.flomo.util.TimeFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -573,12 +574,23 @@ fun CaptureSheet(
                 ),
         )
 
+        val safeTopInsets = safeTopWindowInsets()
+        val safeHorizontalInsets = safeHorizontalWindowInsets()
+        val safeBottomImeInsets = safeBottomWithImeWindowInsets()
+
         Surface(
             modifier = Modifier
-                .fillMaxWidth()
-                .then(if (fullscreen) Modifier.fillMaxSize().statusBarsPadding() else Modifier)
-                .imePadding()
-                .navigationBarsPadding()
+                .then(
+                    if (fullscreen) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(safeTopInsets)
+                            .padding(top = 12.dp)
+                            .windowInsetsPadding(safeHorizontalInsets)
+                    }
+                )
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -589,7 +601,17 @@ fun CaptureSheet(
             shadowElevation = if (fullscreen) 0.dp else 8.dp,
         ) {
             Column(
-                modifier = if (fullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                modifier = if (fullscreen) {
+                    Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(safeTopInsets)
+                        .windowInsetsPadding(safeHorizontalInsets)
+                        .windowInsetsPadding(safeBottomImeInsets)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(safeBottomImeInsets)
+                },
             ) {
                 // Header bar
                 Row(
@@ -830,7 +852,8 @@ fun CaptureSheet(
                 } else {
                     Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 124.dp, max = 260.dp)
+                        .weight(1f, fill = false)
+                        .heightIn(min = 96.dp, max = 260.dp)
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 }
 

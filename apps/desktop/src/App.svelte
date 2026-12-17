@@ -766,7 +766,7 @@
       e.key.toLowerCase() === "f"
     ) {
       if (settingsOpen || statsModalOpen || lightboxState || renameState || focusModalState) return;
-      if (activeView === "all" || activeView === "pinned_starred") {
+      if (activeView === "all") {
         e.preventDefault();
         openFocusCapture();
       }
@@ -1373,7 +1373,7 @@
         <!-- Keep Quick Capture mounted (hidden when in other views) so drafts are never lost -->
         <section
           class="capture-section"
-          hidden={activeView !== "all" && activeView !== "pinned_starred"}
+          hidden={activeView !== "all"}
         >
           <MemoEditor
             bind:this={captureEditorRef}
@@ -1427,6 +1427,8 @@
                 {:else if hasActiveFilters}
                   <p>当前筛选条件下没有匹配的卡片</p>
                   <button type="button" class="reset-btn" onclick={clearAllFilters}>查看全部笔记</button>
+                {:else if activeView === "pinned_starred"}
+                  <p>还没有置顶或星标的卡片</p>
                 {:else}
                   <p>还没有任何卡片，在上方写下第一条想法吧 ✨</p>
                 {/if}

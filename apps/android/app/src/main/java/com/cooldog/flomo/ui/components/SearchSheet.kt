@@ -11,10 +11,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -55,6 +54,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.safeBottomWithImeWindowInsets
+import com.cooldog.flomo.ui.theme.safeHorizontalWindowInsets
+import com.cooldog.flomo.ui.theme.safeTopHorizontalWindowInsets
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import uniffi.core_uniffi.FfiAttachment
@@ -243,16 +245,18 @@ fun SearchSheet(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(FlomoColors.BgCanvas)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .background(FlomoColors.BgCanvas),
     ) {
         // Search top bar
         Surface(
             color = FlomoColors.BgCard,
             shadowElevation = 1.dp,
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(safeTopHorizontalWindowInsets()),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -480,24 +484,31 @@ fun SearchSheet(
         }
 
         // Results list
-        if (hits.isEmpty() && !searching) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "未找到符合条件的卡片",
-                    fontSize = 14.sp,
-                    color = FlomoColors.TextMuted,
-                )
-            }
-        } else {
-            val showBadges = query.trim().isNotEmpty()
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .windowInsetsPadding(safeHorizontalWindowInsets())
+                .windowInsetsPadding(safeBottomWithImeWindowInsets()),
+        ) {
+            if (hits.isEmpty() && !searching) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "未找到符合条件的卡片",
+                        fontSize = 14.sp,
+                        color = FlomoColors.TextMuted,
+                    )
+                }
+            } else {
+                val showBadges = query.trim().isNotEmpty()
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                 items(hits, key = { it.memo.id }) { hit ->
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (showBadges) {
@@ -571,6 +582,7 @@ fun SearchSheet(
                     }
                 }
             }
+        }
         }
     }
 }

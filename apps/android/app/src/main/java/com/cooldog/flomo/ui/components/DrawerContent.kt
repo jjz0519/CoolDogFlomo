@@ -11,10 +11,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,6 +52,7 @@ import com.cooldog.flomo.data.SyncUiStatus
 import com.cooldog.flomo.ui.state.MainUiState
 import com.cooldog.flomo.ui.state.NavView
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.safeDrawerWindowInsets
 
 @Composable
 fun DrawerContent(
@@ -75,13 +74,12 @@ fun DrawerContent(
     ModalDrawerSheet(
         drawerContainerColor = FlomoColors.BgCanvas,
         drawerContentColor = FlomoColors.TextPrimary,
+        windowInsets = safeDrawerWindowInsets(),
         modifier = Modifier.width(308.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxHeight()
-                .statusBarsPadding()
-                .navigationBarsPadding()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             // Brand Header

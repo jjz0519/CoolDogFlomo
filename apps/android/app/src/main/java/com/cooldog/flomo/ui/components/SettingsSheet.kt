@@ -11,12 +11,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -68,6 +66,9 @@ import com.cooldog.flomo.data.SyncStatusKind
 import com.cooldog.flomo.data.SyncUiStatus
 import com.cooldog.flomo.ui.theme.FlomoColors
 import com.cooldog.flomo.ui.theme.ThemeMode
+import com.cooldog.flomo.ui.theme.safeBottomWithImeWindowInsets
+import com.cooldog.flomo.ui.theme.safeHorizontalWindowInsets
+import com.cooldog.flomo.ui.theme.safeTopHorizontalWindowInsets
 import com.cooldog.flomo.util.TimeFormat
 import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiReviewRule
@@ -143,16 +144,14 @@ fun SettingsSheet(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(FlomoColors.BgCanvas)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding(),
+            .background(FlomoColors.BgCanvas),
     ) {
         // Top bar
         Surface(color = FlomoColors.BgCard, shadowElevation = 1.dp) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .windowInsetsPadding(safeTopHorizontalWindowInsets())
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -172,6 +171,9 @@ fun SettingsSheet(
         Column(
             modifier = Modifier
                 .weight(1f)
+                .fillMaxWidth()
+                .windowInsetsPadding(safeHorizontalWindowInsets())
+                .windowInsetsPadding(safeBottomWithImeWindowInsets())
                 .verticalScroll(rememberScrollState())
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),

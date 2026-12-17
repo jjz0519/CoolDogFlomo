@@ -14,9 +14,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -44,6 +43,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.safeBottomWindowInsets
+import com.cooldog.flomo.ui.theme.safeHorizontalWindowInsets
+import com.cooldog.flomo.ui.theme.safeTopHorizontalWindowInsets
 import uniffi.core_uniffi.FfiCalendarStatsBundle
 import java.time.LocalDate
 import java.util.Locale
@@ -70,15 +72,14 @@ fun CalendarStatsSheet(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(FlomoColors.BgCanvas)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .background(FlomoColors.BgCanvas),
     ) {
         // Top bar
         Surface(color = FlomoColors.BgCard, shadowElevation = 1.dp) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .windowInsetsPadding(safeTopHorizontalWindowInsets())
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -95,6 +96,13 @@ fun CalendarStatsSheet(
             }
         }
 
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .windowInsetsPadding(safeHorizontalWindowInsets())
+                .windowInsetsPadding(safeBottomWindowInsets()),
+        ) {
         when {
             bundle == null && isLoading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -227,6 +235,7 @@ fun CalendarStatsSheet(
                     }
                 }
             }
+        }
         }
     }
 }
