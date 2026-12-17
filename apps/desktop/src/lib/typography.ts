@@ -46,27 +46,27 @@ export const DEFAULT_TYPOGRAPHY_PREFS: TypographyPrefs = {
   memoFontSize: MEMO_FONT_SIZE_DEFAULT,
   memoFontPreset: "system",
   customMemoFont: "",
-  contentWidth: "reading",
+  contentWidth: "full",
 };
 
 export const CONTENT_WIDTH_PRESETS: readonly ContentWidthOption[] = [
   {
-    id: "reading",
-    label: "舒适阅读",
-    desc: "780px 居中，适合长文浏览与写作",
-    cssValue: "780px",
+    id: "full",
+    label: "自适应铺满",
+    desc: "随窗口宽度同步扩展（默认）",
+    cssValue: "100%",
   },
   {
     id: "wide",
-    label: "宽屏",
+    label: "宽屏居中",
     desc: "1060px 居中，兼顾宽表格与代码块",
     cssValue: "1060px",
   },
   {
-    id: "full",
-    label: "铺满窗口",
-    desc: "占满右侧全部工作区宽度",
-    cssValue: "100%",
+    id: "reading",
+    label: "窄栏阅读",
+    desc: "780px 居中，紧凑阅读行宽",
+    cssValue: "780px",
   },
 ] as const;
 
@@ -141,7 +141,7 @@ function isValidContentWidth(val: unknown): val is ContentWidthPresetId {
 }
 
 export function resolveContentMaxWidth(preset: ContentWidthPresetId): string {
-  return CONTENT_WIDTH_PRESETS.find((p) => p.id === preset)?.cssValue ?? "780px";
+  return CONTENT_WIDTH_PRESETS.find((p) => p.id === preset)?.cssValue ?? "100%";
 }
 
 /**

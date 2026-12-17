@@ -26,7 +26,7 @@ describe("typography preferences", () => {
     expect(normalized.memoFontSize).toBe(MEMO_FONT_SIZE_MIN);
     expect(normalized.memoFontPreset).toBe("system");
     expect(normalized.customMemoFont).toBe("LXGW WenKai");
-    expect(normalized.contentWidth).toBe("reading");
+    expect(normalized.contentWidth).toBe("full");
 
     const lowUi = normalizeTypographyPrefs({ uiFontSize: 2, memoFontSize: 40 });
     expect(lowUi.uiFontSize).toBe(UI_FONT_SIZE_MIN);
@@ -58,7 +58,7 @@ describe("typography preferences", () => {
       isDefaultTypographyPrefs({ ...DEFAULT_TYPOGRAPHY_PREFS, memoFontPreset: "serif" })
     ).toBe(false);
     expect(
-      isDefaultTypographyPrefs({ ...DEFAULT_TYPOGRAPHY_PREFS, contentWidth: "full" })
+      isDefaultTypographyPrefs({ ...DEFAULT_TYPOGRAPHY_PREFS, contentWidth: "reading" })
     ).toBe(false);
   });
 });

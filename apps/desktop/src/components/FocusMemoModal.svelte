@@ -718,7 +718,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 28px 24px;
+    padding: 20px 28px;
     animation: focusFadeIn 0.14s ease-out;
   }
 
@@ -732,8 +732,8 @@
   }
 
   .focus-sheet {
-    width: min(860px, 100%);
-    height: min(88vh, 860px);
+    width: min(1280px, 90vw);
+    height: min(90vh, 940px);
     background: #ffffff;
     border-radius: 16px;
     border: 1px solid rgba(15, 23, 42, 0.08);
@@ -892,9 +892,8 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    padding: 20px 36px 14px;
+    padding: 20px 38px 14px;
     width: 100%;
-    max-width: 792px;
     margin: 0 auto;
   }
 
@@ -902,12 +901,11 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 28px 36px 40px;
+    padding: 28px 38px 42px;
   }
 
   .focus-read-inner {
     width: 100%;
-    max-width: 720px;
     margin: 0 auto;
   }
 
