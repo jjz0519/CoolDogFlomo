@@ -2,8 +2,11 @@ package com.cooldog.flomo
 
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.data.SyncCoordinator
+import com.cooldog.flomo.util.TimeFormat
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -50,5 +53,17 @@ class DataLayerUnitTest {
         assertTrue(SyncCoordinator.isPermanentAuthOrConfigError("HTTP 401 Unauthorized"))
         assertTrue(SyncCoordinator.isPermanentAuthOrConfigError("Keystore 密钥不可用"))
         assertFalse(SyncCoordinator.isPermanentAuthOrConfigError("connection timed out"))
+    }
+
+    @Test
+    fun formatsBucketDateInPacificAucklandTimezone() {
+        // 2025-07-10T11:30:00Z is 2025-07-10 23:30 NZST (UTC+12)
+        assertEquals("2025-07-10", TimeFormat.formatBucketDate("2025-07-10T11:30:00Z"))
+        // 2025-07-10T12:30:00Z is 2025-07-11 00:30 NZST (UTC+12)
+        assertEquals("2025-07-11", TimeFormat.formatBucketDate("2025-07-10T12:30:00Z"))
+        // 2025-12-20T11:30:00Z is 2025-12-21 00:30 NZDT (UTC+13)
+        assertEquals("2025-12-21", TimeFormat.formatBucketDate("2025-12-20T11:30:00Z"))
+        assertNull(TimeFormat.formatBucketDate(null))
+        assertNull(TimeFormat.formatBucketDate("not-a-timestamp"))
     }
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import {
     ArrowLeft,
     Check,
@@ -72,6 +72,7 @@
   let currentMemo = $state<MemoDetail | null>(null);
   let editSnapshot = $state<EditorSnapshot | null>(null);
   let historyStack = $state<MemoDetail[]>([]);
+  let readScrollEl = $state<HTMLDivElement | null>(null);
   let loadingTarget = $state(false);
   let annotating = $state(false);
   let copied = $state(false);
@@ -144,6 +145,24 @@
     Boolean(currentMemo && (currentMemo.deleted_at || currentMemo.purged_at))
   );
 
+  let prevHistoryTooltip = $derived.by(() => {
+    if (historyStack.length === 0) return "";
+    const prev = historyStack[historyStack.length - 1];
+    const snippet = prev.content
+      .replace(/@memo:[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}/g, "引用")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 28);
+    return snippet ? `返回上一张：${snippet} (Alt+←)` : "返回上一张卡片 (Alt+←)";
+  });
+
+  async function resetReaderScroll() {
+    await tick();
+    if (readScrollEl) {
+      readScrollEl.scrollTop = 0;
+    }
+  }
+
   function closeCapturePreservingDraft() {
     const snap = editorRef?.getSnapshot();
     editorRef?.saveDraftNow();
@@ -196,6 +215,7 @@
       currentMemo = target;
       annotating = false;
       currentMode = "read";
+      void resetReaderScroll();
     } catch {
       onToast("未找到目标卡片");
     } finally {
@@ -210,6 +230,7 @@
     currentMemo = prev;
     annotating = false;
     currentMode = "read";
+    void resetReaderScroll();
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
@@ -412,10 +433,10 @@
           <button
             type="button"
             class="back-btn"
-            title="返回上一张卡片 (Alt+←)"
+            title={prevHistoryTooltip}
             onclick={goBackInHistory}
           >
-            <ArrowLeft size={14} /> 返回
+            <ArrowLeft size={14} /> 返回{#if historyStack.length > 1} ({historyStack.length}){/if}
           </button>
         {/if}
 
@@ -494,8 +515,8 @@
           <button
             type="button"
             class="hdr-btn"
-            title="在卡片流中定位"
-            aria-label="在卡片流中定位"
+            title="定位到当天卡片流"
+            aria-label="定位到当天卡片流"
             onclick={() => {
               const id = currentMemo?.id;
               onClose();
@@ -574,7 +595,7 @@
         />
       </div>
     {:else if currentMemo}
-      <div class="focus-read-scroll">
+      <div class="focus-read-scroll" bind:this={readScrollEl}>
         <div class="focus-read-inner">
           {#if currentMemo.annotation_parent}
             <button

@@ -8,6 +8,7 @@ import com.cooldog.flomo.CoolDogApp
 import com.cooldog.flomo.data.SyncSettingsConfig
 import com.cooldog.flomo.data.SyncUiStatus
 import com.cooldog.flomo.ui.theme.ThemeMode
+import com.cooldog.flomo.util.TimeFormat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -61,6 +62,7 @@ data class MainUiState(
     val hasMoreMemos: Boolean = false,
     val isLoadingMore: Boolean = false,
     val focusedMemoId: String? = null,
+    val focusRequestNonce: Long = 0L,
     val stats: FfiOverviewStats = FfiOverviewStats(0u, 0u, 0u, 0u),
     val monthHeatmap: FfiMonthStats? = null,
     val currentMonthYear: Int? = null,
@@ -461,32 +463,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAll()
     }
 
-    fun jumpToMemo(memoId: String) {
+    /**
+     * Fetch a target memo for instant in-place reading in [MemoDetailOverlay] (O(1) lookup,
+     * preserving the user's current view, active filters, and scroll position).
+     */
+    suspend fun fetchMemoForReader(memoId: String): FfiMemoDetail? {
+        val target = runCatching { repository.getMemo(memoId) }.getOrNull()
+        return when {
+            target == null -> {
+                showToast("未找到目标卡片")
+                null
+            }
+            target.purgedAt != null -> {
+                showToast("目标卡片已彻底删除")
+                null
+            }
+            target.deletedAt != null -> {
+                showToast("目标卡片位于回收站中")
+                null
+            }
+            else -> target
+        }
+    }
+
+    /**
+     * Locate a memo in the timeline stream without slow multi-hundred-card scrolling:
+     * - If the memo is already in the currently loaded list, focus & jump directly to it.
+     * - Otherwise, jump directly to its calendar day (`selectedDate` in Pacific/Auckland bucket TZ)
+     *   so even years-old memos load in a single fast query with authentic same-day context.
+     */
+    fun locateMemoInStream(memoId: String) {
         viewModelScope.launch {
-            runCatching { repository.getMemo(memoId) }.onSuccess { target ->
-                val isTrash = target.deletedAt != null
+            val target = runCatching { repository.getMemo(memoId) }.getOrNull()
+            if (target == null) {
+                showToast("未找到目标卡片")
+                return@launch
+            }
+            if (target.purgedAt != null) {
+                showToast("目标卡片已彻底删除")
+                return@launch
+            }
+
+            val isTrash = target.deletedAt != null
+            val cur = _uiState.value
+            val inMatchingFeedView = if (isTrash) {
+                cur.activeView == NavView.TRASH
+            } else {
+                cur.activeView == NavView.ALL || cur.activeView == NavView.PINNED_STARRED
+            }
+
+            // Fast path: target is already present in the current loaded stream — keep context intact.
+            if (inMatchingFeedView && cur.memos.any { it.id == memoId }) {
                 _uiState.update {
                     it.copy(
-                        activeView = if (isTrash) NavView.TRASH else NavView.ALL,
-                        selectedTags = emptyList(),
-                        selectedDate = null,
-                        dateFrom = null,
-                        dateTo = null,
-                        filterHasAttachments = false,
-                        filterStarred = false,
-                        searchQuery = "",
                         focusedMemoId = memoId,
+                        focusRequestNonce = it.focusRequestNonce + 1L,
                     )
                 }
-                loadMoreJob?.cancel()
-                refreshJob?.cancel()
+                return@launch
+            }
+
+            val bucketDate = if (!isTrash) TimeFormat.formatBucketDate(target.createdAt) else null
+            _uiState.update {
+                it.copy(
+                    activeView = if (isTrash) NavView.TRASH else NavView.ALL,
+                    selectedTags = emptyList(),
+                    selectedDate = bucketDate,
+                    dateFrom = null,
+                    dateTo = null,
+                    filterHasAttachments = false,
+                    filterStarred = false,
+                    searchQuery = "",
+                    focusedMemoId = memoId,
+                    focusRequestNonce = it.focusRequestNonce + 1L,
+                )
+            }
+            loadMoreJob?.cancel()
+            loadMoreJob = null
+            refreshJob?.cancel()
+            refreshJob = viewModelScope.launch {
                 val baseState = _uiState.value
                 try {
                     val accumulated = mutableListOf<FfiMemoDetail>()
                     var offset = 0u
                     var hasMore = false
                     var found = false
-                    // Load pages up to 1000 items so deep @memo references can still be scrolled to.
                     for (pageIdx in 0 until MAX_JUMP_PAGES) {
                         val page = repository.listMemos(buildCurrentQuery(baseState, limit = PAGE_SIZE + 1u, offset = offset))
                         hasMore = page.size > PAGE_SIZE.toInt()
@@ -502,26 +563,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (!found) {
                         accumulated.add(0, target)
                     }
-                    val stats = repository.getOverviewStats()
-                    val tagTree = repository.getTagTree()
-                    _uiState.update {
-                        it.copy(
+
+                    // Sync sidebar heatmap to the target card's month when jumping by date
+                    val parsedYm = bucketDate?.split("-")?.takeIf { it.size == 3 }?.let { parts ->
+                        val y = parts[0].toIntOrNull()
+                        val m = parts[1].toUIntOrNull()
+                        if (y != null && m != null) y to m else null
+                    }
+                    val (stats, tagTree, targetHeatmap) = coroutineScope {
+                        val statsDef = async { repository.getOverviewStats() }
+                        val tagTreeDef = async { repository.getTagTree() }
+                        val hmDef = parsedYm?.let { (y, m) ->
+                            async { runCatching { repository.getMonthHeatmap(y, m) }.getOrNull() }
+                        }
+                        Triple(statsDef.await(), tagTreeDef.await(), hmDef?.await())
+                    }
+
+                    _uiState.update { latest ->
+                        val isCurMonth = parsedYm != null &&
+                            latest.currentMonthYear == parsedYm.first &&
+                            latest.currentMonthNum == parsedYm.second
+                        latest.copy(
                             stats = stats,
                             tagTree = tagTree,
                             memos = accumulated,
                             hasMoreMemos = hasMore,
+                            viewingYear = when {
+                                targetHeatmap == null -> latest.viewingYear
+                                isCurMonth -> null
+                                else -> parsedYm?.first
+                            },
+                            viewingMonth = when {
+                                targetHeatmap == null -> latest.viewingMonth
+                                isCurMonth -> null
+                                else -> parsedYm?.second
+                            },
+                            monthHeatmap = targetHeatmap ?: latest.monthHeatmap,
                             isLoading = false,
                             isRefreshing = false,
                             isLoadingMore = false,
                         )
+                    }
+                    if (bucketDate != null) {
+                        showToast("已定位到 $bucketDate 的卡片流")
+                    } else if (isTrash) {
+                        showToast("已定位到回收站")
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     showToast("定位卡片失败：${e.message ?: e}")
                 }
-            }.onFailure {
-                showToast("无法定位该卡片（可能已彻底删除）")
             }
         }
     }

@@ -419,6 +419,30 @@ export function getLocalDisplayTimezone(): string {
   }
 }
 
+export const BUCKET_TIMEZONE = "Pacific/Auckland";
+
+export function formatBucketDate(isoUtc?: string | null): string | null {
+  if (!isoUtc) return null;
+  try {
+    const date = new Date(isoUtc);
+    if (Number.isNaN(date.getTime())) return null;
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: BUCKET_TIMEZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(date);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value;
+    const y = get("year");
+    const m = get("month");
+    const d = get("day");
+    if (!y || !m || !d) return null;
+    return `${y}-${m}-${d}`;
+  } catch {
+    return null;
+  }
+}
+
 export function formatMemoTimestamp(isoUtc: string, timezone?: string): string {
   if (!isoUtc) return "";
   try {

@@ -8,6 +8,20 @@ import java.time.temporal.ChronoUnit
 object TimeFormat {
     private val displayFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
     private val shortDateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd")
+    private val bucketDateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+    private val bucketZone: ZoneId = ZoneId.of("Pacific/Auckland")
+
+    /**
+     * Format a UTC ISO-8601 timestamp into the canonical bucket calendar date `YYYY-MM-DD`
+     * in Pacific/Auckland (matching core-rs `ListMemosQuery.date` and heatmap bucketing).
+     */
+    fun formatBucketDate(isoUtc: String?): String? {
+        if (isoUtc.isNullOrBlank()) return null
+        return runCatching {
+            val instant = Instant.parse(isoUtc)
+            bucketDateFmt.format(instant.atZone(bucketZone))
+        }.getOrNull()
+    }
 
     /**
      * Format a UTC ISO-8601 timestamp into the device's current local timezone for card display

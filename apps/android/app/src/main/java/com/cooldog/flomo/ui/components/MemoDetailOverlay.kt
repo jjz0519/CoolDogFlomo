@@ -28,11 +28,16 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Comment
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.outlined.SubdirectoryArrowRight
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -85,6 +90,7 @@ fun MemoDetailOverlay(
     fontScale: Float,
     highlightKeyword: String = "",
     onTagClick: (String) -> Unit,
+    onLocateInStream: (String) -> Unit,
     onUrlClick: (String) -> Unit,
     onOpenLightbox: (List<FfiAttachment>, Int) -> Unit,
     onEdit: (FfiMemoDetail) -> Unit,
@@ -96,9 +102,16 @@ fun MemoDetailOverlay(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val bodyScrollState = rememberScrollState()
     var currentMemo by remember(initialMemo.id) { mutableStateOf(initialMemo) }
     val historyStack = remember(initialMemo.id) { mutableStateListOf<FfiMemoDetail>() }
     var loadingTarget by remember { mutableStateOf(false) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
+
+    // Reset reading scroll to top when switching cards inside the reader
+    LaunchedEffect(currentMemo.id) {
+        bodyScrollState.scrollTo(0)
+    }
 
     // Keep current memo fresh after edits, stars, pins, or new annotations
     LaunchedEffect(dataRevision, currentMemo.id) {
@@ -168,7 +181,10 @@ fun MemoDetailOverlay(
                     .padding(horizontal = 6.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = { handleBack() }) {
+                IconButton(
+                    onClick = { handleBack() },
+                    modifier = Modifier.size(40.dp),
+                ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                         contentDescription = if (historyStack.isNotEmpty()) "返回上一张" else "关闭阅读",
@@ -176,7 +192,11 @@ fun MemoDetailOverlay(
                     )
                 }
 
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 4.dp),
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -207,7 +227,9 @@ fun MemoDetailOverlay(
                     }
                     Text(
                         text = buildString {
-                            if (historyStack.isNotEmpty()) append("返回上张 · ")
+                            if (historyStack.isNotEmpty()) {
+                                append("已连跳 ${historyStack.size + 1} 张 · ")
+                            }
                             append("约 $charCount 字")
                         },
                         fontSize = 11.5.sp,
@@ -216,55 +238,189 @@ fun MemoDetailOverlay(
                 }
 
                 if (!isDeleted) {
-                    IconButton(onClick = { onToggleStar(currentMemo.id) }) {
+                    IconButton(
+                        onClick = { onToggleStar(currentMemo.id) },
+                        modifier = Modifier.size(36.dp),
+                    ) {
                         Icon(
                             imageVector = if (currentMemo.isStarred) Icons.Filled.Star else Icons.Outlined.StarBorder,
                             contentDescription = if (currentMemo.isStarred) "取消星标" else "星标",
                             tint = if (currentMemo.isStarred) FlomoColors.Warning else FlomoColors.TextSecondary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    IconButton(onClick = { onTogglePin(currentMemo.id) }) {
-                        Icon(
-                            imageVector = if (currentMemo.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                            contentDescription = if (currentMemo.isPinned) "取消置顶" else "置顶",
-                            tint = if (currentMemo.isPinned) FlomoColors.AccentDeep else FlomoColors.TextSecondary,
                             modifier = Modifier.size(19.dp),
                         )
                     }
-                    IconButton(onClick = { onEdit(currentMemo) }) {
+                    IconButton(
+                        onClick = { onEdit(currentMemo) },
+                        modifier = Modifier.size(36.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Outlined.Edit,
                             contentDescription = "专注编辑",
                             tint = FlomoColors.AccentDeep,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }
                 IconButton(
                     onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("memo", currentMemo.content))
-                        onToast("已复制纯文本")
+                        val targetId = currentMemo.id
+                        onDismiss()
+                        onLocateInStream(targetId)
                     },
+                    modifier = Modifier.size(36.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.ContentCopy,
-                        contentDescription = "复制纯文本",
+                        imageVector = Icons.Outlined.MyLocation,
+                        contentDescription = "定位到当天卡片流",
                         tint = FlomoColors.TextSecondary,
                         modifier = Modifier.size(19.dp),
                     )
                 }
+                Box {
+                    IconButton(
+                        onClick = { moreMenuOpen = true },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.MoreHoriz,
+                            contentDescription = "更多操作",
+                            tint = FlomoColors.TextSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = moreMenuOpen,
+                        onDismissRequest = { moreMenuOpen = false },
+                        containerColor = FlomoColors.BgCard,
+                    ) {
+                        if (!isDeleted) {
+                            DropdownMenuItem(
+                                text = { Text(if (currentMemo.isPinned) "取消置顶" else "置顶") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (currentMemo.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                        contentDescription = null,
+                                        tint = if (currentMemo.isPinned) FlomoColors.AccentDeep else FlomoColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    onTogglePin(currentMemo.id)
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("定位到当天卡片流") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.MyLocation,
+                                    contentDescription = null,
+                                    tint = FlomoColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                moreMenuOpen = false
+                                val targetId = currentMemo.id
+                                onDismiss()
+                                onLocateInStream(targetId)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("复制纯文本") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = null,
+                                    tint = FlomoColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                moreMenuOpen = false
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("memo", currentMemo.content))
+                                onToast("已复制纯文本")
+                            },
+                        )
+                    }
+                }
             }
 
             HorizontalDivider(color = FlomoColors.BorderLight)
+
+            // Reference chain navigation strip when deeper than 1 level
+            if (historyStack.isNotEmpty()) {
+                val prevMemo = historyStack.last()
+                val prevSnippet = prevMemo.content
+                    .replace(MEMO_REF_TOKEN_RE, "引用")
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
+                    .ifBlank { TimeFormat.formatShortDate(prevMemo.createdAt) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FlomoColors.BgCanvas)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { handleBack() }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "← 返回上一张：",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = FlomoColors.AccentDeep,
+                        )
+                        Text(
+                            text = prevSnippet,
+                            fontSize = 11.5.sp,
+                            color = FlomoColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(FlomoColors.BgSubtle)
+                            .clickable { onDismiss() }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = "回到列表",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = FlomoColors.TextSecondary,
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "关闭全部阅读",
+                            tint = FlomoColors.TextMuted,
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
+                }
+                HorizontalDivider(color = FlomoColors.BorderLight)
+            }
 
             // Immersive reading body
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(bodyScrollState)
                     .padding(horizontal = 20.dp, vertical = 18.dp),
             ) {
                 if (currentMemo.annotationOf != null) {

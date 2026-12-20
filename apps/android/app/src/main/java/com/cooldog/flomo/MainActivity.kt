@@ -110,6 +110,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiAttachment
 import uniffi.core_uniffi.FfiMemoDetail
+import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -170,6 +171,7 @@ private fun CoolDogRootScreen(
 
     var captureTarget by remember { mutableStateOf<CaptureTarget?>(null) }
     var detailMemo by remember { mutableStateOf<FfiMemoDetail?>(null) }
+    var openingMemoRef by remember { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var statsOpen by remember { mutableStateOf(false) }
@@ -183,6 +185,21 @@ private fun CoolDogRootScreen(
             editingMemo = memo,
             initialFullscreen = forceFullscreen || isLongMemoContent(memo.content),
         )
+    }
+
+    fun openMemoById(memoId: String) {
+        if (openingMemoRef) return
+        openingMemoRef = true
+        scope.launch {
+            try {
+                val target = vm.fetchMemoForReader(memoId)
+                if (target != null) {
+                    detailMemo = target
+                }
+            } finally {
+                openingMemoRef = false
+            }
+        }
     }
 
     // Close drawer first on system back when open (and no fullscreen overlay is above it)
@@ -215,12 +232,16 @@ private fun CoolDogRootScreen(
         }
     }
 
-    // Scroll to focused memo when jumping from a @memo reference or backlink
-    LaunchedEffect(state.focusedMemoId, state.memos) {
+    // Jump to focused memo when locating in stream (instant snap when far, smooth scroll when nearby)
+    LaunchedEffect(state.focusedMemoId, state.focusRequestNonce, state.memos) {
         val targetId = state.focusedMemoId ?: return@LaunchedEffect
         val idx = state.memos.indexOfFirst { it.id == targetId }
         if (idx >= 0) {
-            listState.animateScrollToItem(idx)
+            if (abs(idx - listState.firstVisibleItemIndex) <= 12) {
+                listState.animateScrollToItem(idx)
+            } else {
+                listState.scrollToItem(idx)
+            }
             delay(2800)
             vm.clearFocusedMemo()
         }
@@ -415,7 +436,7 @@ private fun CoolDogRootScreen(
                                 onTogglePin = { id -> vm.togglePin(id) },
                                 onToggleStar = { id -> vm.toggleStar(id) },
                                 onTagClick = { tag -> vm.selectTag(tag) },
-                                onJumpMemo = { id -> vm.jumpToMemo(id) },
+                                onJumpMemo = ::openMemoById,
                                 onUrlClick = ::openExternalUrl,
                                 onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
                                 onOpenDetail = { m -> detailMemo = m },
@@ -446,7 +467,7 @@ private fun CoolDogRootScreen(
                                 onToggleStar = { id -> vm.toggleStar(id) },
                                 onSoftDelete = { id -> vm.softDeleteMemo(id) },
                                 onTagClick = { tag -> vm.selectTag(tag) },
-                                onJumpMemo = { id -> vm.jumpToMemo(id) },
+                                onJumpMemo = ::openMemoById,
                                 onUrlClick = ::openExternalUrl,
                                 onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
                                 onOpenDetail = { m -> detailMemo = m },
@@ -557,7 +578,7 @@ private fun CoolDogRootScreen(
                                                         focused = state.focusedMemoId == memo.id,
                                                         highlightKeyword = state.searchQuery,
                                                         onTagClick = { tag -> vm.selectTag(tag) },
-                                                        onJumpMemo = { id -> vm.jumpToMemo(id) },
+                                                        onJumpMemo = ::openMemoById,
                                                         onUrlClick = ::openExternalUrl,
                                                         onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
                                                         onOpenDetail = { m -> detailMemo = m },
@@ -616,7 +637,7 @@ private fun CoolDogRootScreen(
                 repository = vm.repository,
                 fontScale = state.memoFontScale,
                 onApplyToFeed = vm::applySearchFilters,
-                onJumpMemo = vm::jumpToMemo,
+                onJumpMemo = ::openMemoById,
                 onTagClick = { tag -> vm.selectTag(tag) },
                 onUrlClick = ::openExternalUrl,
                 onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
@@ -677,7 +698,14 @@ private fun CoolDogRootScreen(
                 repository = vm.repository,
                 fontScale = state.memoFontScale,
                 highlightKeyword = state.searchQuery,
-                onTagClick = { tag -> vm.selectTag(tag) },
+                onTagClick = { tag ->
+                    searchOpen = false
+                    vm.selectTag(tag)
+                },
+                onLocateInStream = { id ->
+                    searchOpen = false
+                    vm.locateMemoInStream(id)
+                },
                 onUrlClick = ::openExternalUrl,
                 onOpenLightbox = { atts, idx -> lightboxState = atts to idx },
                 onEdit = { m -> openEditForMemo(m, forceFullscreen = true) },

@@ -21,6 +21,7 @@
 
   import {
     api,
+    formatBucketDate,
     getLocalDisplayTimezone,
     type Attachment,
     type CalendarStatsBundle,
@@ -223,7 +224,9 @@
     mode: FocusModalMode;
     memo?: MemoDetail | null;
     initialSnapshot?: EditorSnapshot | null;
+    highlightKeyword?: string;
   } | null>(null);
+  let openingMemoRef = false;
   let captureEditorRef = $state<{
     getSnapshot: () => EditorSnapshot;
     applyExternalSnapshot: (snapshot: EditorSnapshot) => void;
@@ -267,12 +270,14 @@
   function openFocusMemo(
     memo: MemoDetail,
     initialMode: "read" | "edit",
-    snapshot?: EditorSnapshot
+    snapshot?: EditorSnapshot,
+    modalHighlightKeyword?: string
   ) {
     focusModalState = {
       mode: initialMode,
       memo,
       initialSnapshot: snapshot ?? null,
+      highlightKeyword: modalHighlightKeyword,
     };
   }
 
@@ -819,29 +824,32 @@
     void loadCurrentViewData();
   }
 
+  function syncHeatmapForDate(date: string) {
+    const match = /^(\d{4})-(\d{2})-\d{2}$/.exec(date);
+    if (!match) return;
+    const y = Number(match[1]);
+    const mo = Number(match[2]);
+    if (!monthHeatmap || monthHeatmap.year !== y || monthHeatmap.month !== mo) {
+      if (
+        currentMonthAnchor &&
+        currentMonthAnchor.year === y &&
+        currentMonthAnchor.month === mo
+      ) {
+        viewedMonth = null;
+        void loadMonthHeatmap(null);
+      } else {
+        const target = { year: y, month: mo };
+        viewedMonth = target;
+        void loadMonthHeatmap(target);
+      }
+    }
+  }
+
   async function handleSelectDate(date: string | null) {
     if (!(await confirmLeaveDirtyInlineEdits())) return;
     selectedDate = date;
     if (date) {
-      const match = /^(\d{4})-(\d{2})-\d{2}$/.exec(date);
-      if (match) {
-        const y = Number(match[1]);
-        const mo = Number(match[2]);
-        if (!monthHeatmap || monthHeatmap.year !== y || monthHeatmap.month !== mo) {
-          if (
-            currentMonthAnchor &&
-            currentMonthAnchor.year === y &&
-            currentMonthAnchor.month === mo
-          ) {
-            viewedMonth = null;
-            void loadMonthHeatmap(null);
-          } else {
-            const target = { year: y, month: mo };
-            viewedMonth = target;
-            void loadMonthHeatmap(target);
-          }
-        }
-      }
+      syncHeatmapForDate(date);
       if (activeView === "daily_review" || activeView === "random_walk" || activeView === "trash") {
         activeView = "all";
       }
@@ -964,44 +972,15 @@
     }
   }
 
-  async function handleJumpMemo(id: string, keyword = "") {
-    if (activeView === "trash") {
-      memos = [];
-    }
-    activeView = "all";
-    selectedTags = [];
-    selectedDate = null;
-    filterStarred = false;
-    filterHasImages = false;
-    filterSource = null;
-    highlightKeyword = keyword;
-    await loadCurrentViewData();
-
-    // If the target card is older than the first page, fetch it directly and prepend so jump always lands.
-    if (!memos.some((m) => m.id === id)) {
-      try {
-        const target = await api.getMemo(id);
-        if (target.purged_at) {
-          showToast("目标卡片已彻底删除");
-          return;
-        }
-        if (target.deleted_at) {
-          showToast("目标卡片位于回收站中");
-          return;
-        }
-        memos = [target, ...memos];
-        pinnedJumpId = target.id;
-      } catch {
-        showToast("未找到目标卡片");
-        return;
-      }
-    }
-
+  async function focusAndScrollToMemoCard(id: string) {
     focusedMemoId = id;
     await tick();
     requestAnimationFrame(() => {
       const el = document.getElementById(`memo-${id}`);
-      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const isFar = Math.abs(rect.top - window.innerHeight * 0.4) > window.innerHeight * 2.5;
+      el.scrollIntoView({ behavior: isFar ? "auto" : "smooth", block: "center" });
     });
     if (focusTimer) clearTimeout(focusTimer);
     focusTimer = setTimeout(() => {
@@ -1009,9 +988,106 @@
     }, 2600);
   }
 
-  async function handleSearchSelect(memo: MemoDetail, kw: string) {
+  /**
+   * Open a referenced memo instantly in the immersive Focus Reader modal (O(1) lookup),
+   * preserving the current view, active filters, and scroll position.
+   */
+  async function handleOpenMemoRef(id: string) {
+    if (openingMemoRef) return;
+    openingMemoRef = true;
+    try {
+      const target = await api.getMemo(id);
+      if (target.purged_at) {
+        showToast("目标卡片已彻底删除");
+        return;
+      }
+      if (target.deleted_at) {
+        showToast("目标卡片位于回收站中");
+        return;
+      }
+      openFocusMemo(target, "read");
+    } catch {
+      showToast("未找到目标卡片");
+    } finally {
+      openingMemoRef = false;
+    }
+  }
+
+  /**
+   * Locate a memo in the timeline stream without long scrolling or out-of-order prepending:
+   * - Fast path: if already in the current loaded stream, jump directly to it.
+   * - Otherwise: filter to its calendar day (`Pacific/Auckland` bucket date) and highlight it
+   *   in its authentic same-day context.
+   */
+  async function handleLocateMemoInStream(id: string) {
+    let target: MemoDetail;
+    try {
+      target = await api.getMemo(id);
+    } catch {
+      showToast("未找到目标卡片");
+      return;
+    }
+    if (target.purged_at) {
+      showToast("目标卡片已彻底删除");
+      return;
+    }
+
+    const isTrash = Boolean(target.deleted_at);
+    const inMatchingView = isTrash
+      ? activeView === "trash"
+      : activeView === "all" || activeView === "pinned_starred";
+
+    if (inMatchingView && memos.some((m) => m.id === id)) {
+      await focusAndScrollToMemoCard(id);
+      return;
+    }
+
+    if (!(await confirmLeaveDirtyInlineEdits())) return;
+
+    const switchingTrashBoundary = (activeView === "trash") !== isTrash;
+    if (switchingTrashBoundary) {
+      memos = [];
+      hasMore = false;
+    }
+
+    const bucketDate = !isTrash ? formatBucketDate(target.created_at) : null;
+    activeView = isTrash ? "trash" : "all";
+    selectedTags = [];
+    selectedDate = bucketDate;
+    filterStarred = false;
+    filterHasImages = false;
+    filterSource = null;
+    highlightKeyword = "";
+
+    if (bucketDate) {
+      syncHeatmapForDate(bucketDate);
+    }
+
+    await loadCurrentViewData();
+
+    // Handle unusually busy days or large trash lists cleanly
+    let extraPages = 0;
+    while (!memos.some((m) => m.id === id) && hasMore && extraPages < 5) {
+      extraPages += 1;
+      await loadMoreMemos();
+    }
+
+    if (!memos.some((m) => m.id === id)) {
+      memos = [target, ...memos];
+      pinnedJumpId = target.id;
+    }
+
+    await focusAndScrollToMemoCard(id);
+    if (bucketDate) {
+      showToast(`已定位到 ${bucketDate} 的卡片流`);
+    } else if (isTrash) {
+      showToast("已定位到回收站");
+    }
+  }
+
+  function handleSearchSelect(memo: MemoDetail, kw: string) {
     searchOpen = false;
-    await handleJumpMemo(memo.id, kw);
+    openFocusMemo(memo, "read", undefined, kw);
   }
 </script>
 
@@ -1393,7 +1469,7 @@
             timezone={displayTimezone}
             onOpenSettings={openSettings}
             onTagClick={(tag) => void handleSelectTag(tag, false)}
-            onJumpMemo={handleJumpMemo}
+            onJumpMemo={handleOpenMemoRef}
             onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
             onOpenFocus={openFocusMemo}
             onEditDirtyChange={handleEditDirtyChange}
@@ -1404,7 +1480,7 @@
           <RandomWalkView
             timezone={displayTimezone}
             onTagClick={(tag) => void handleSelectTag(tag, false)}
-            onJumpMemo={handleJumpMemo}
+            onJumpMemo={handleOpenMemoRef}
             onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
             onOpenFocus={openFocusMemo}
             onEditDirtyChange={handleEditDirtyChange}
@@ -1442,7 +1518,7 @@
                   {highlightKeyword}
                   focused={focusedMemoId === memo.id}
                   onTagClick={(tag) => void handleSelectTag(tag, false)}
-                  onJumpMemo={handleJumpMemo}
+                  onJumpMemo={handleOpenMemoRef}
                   onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
                   onOpenFocus={openFocusMemo}
                   onEditDirtyChange={handleEditDirtyChange}
@@ -1524,13 +1600,13 @@
     memo={focusModalState.memo ?? null}
     initialSnapshot={focusModalState.initialSnapshot ?? null}
     timezone={displayTimezone}
-    {highlightKeyword}
+    highlightKeyword={focusModalState.highlightKeyword ?? highlightKeyword}
     onClose={handleFocusModalClose}
     onCaptureSubmitted={handleCreateMemo}
     onMemoUpdated={handleMemoUpdated}
     onChanged={() => loadAll(false)}
     onTagClick={(tag) => void handleSelectTag(tag, false)}
-    onLocateInStream={(id) => void handleJumpMemo(id)}
+    onLocateInStream={(id) => void handleLocateMemoInStream(id)}
     onOpenLightbox={(attachments, index) => (lightboxState = { attachments, index })}
     onToast={showToast}
   />

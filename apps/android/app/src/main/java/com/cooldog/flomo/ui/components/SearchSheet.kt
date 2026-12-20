@@ -552,18 +552,10 @@ fun SearchSheet(
                                 onDismiss()
                                 onTagClick(tag)
                             },
-                            onJumpMemo = { id ->
-                                onDismiss()
-                                onJumpMemo(id)
-                            },
+                            onJumpMemo = onJumpMemo,
                             onUrlClick = onUrlClick,
                             onOpenLightbox = onOpenLightbox,
-                            onOpenDetail = onOpenDetail?.let { handler ->
-                                { m ->
-                                    onDismiss()
-                                    handler(m)
-                                }
-                            },
+                            onOpenDetail = onOpenDetail,
                             onEdit = { m ->
                                 onDismiss()
                                 onEdit(m)
