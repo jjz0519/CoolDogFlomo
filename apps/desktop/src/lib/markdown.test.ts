@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   isSafeUrl,
   markdownToTiptapDoc,
+  PURIFY_CONFIG,
   renderMemoCardHtml,
   tiptapDocToMarkdown,
 } from "./markdown";
@@ -265,5 +266,14 @@ describe("bidirectional Markdown <-> Tiptap serializer", () => {
     const fencedMd = tiptapDocToMarkdown(fencedDoc);
     expect(fencedMd.startsWith("````md\n")).toBe(true);
     expect(tiptapDocToMarkdown(markdownToTiptapDoc(fencedMd))).toBe(fencedMd);
+  });
+
+  it("marks data-memo-ref and data-tag as URI-safe in PURIFY_CONFIG while keeping href/src guarded", () => {
+    expect(PURIFY_CONFIG.ALLOW_DATA_ATTR).toBe(false);
+    expect(PURIFY_CONFIG.ADD_URI_SAFE_ATTR).toContain("data-memo-ref");
+    expect(PURIFY_CONFIG.ADD_URI_SAFE_ATTR).toContain("data-tag");
+    expect(PURIFY_CONFIG.ADD_URI_SAFE_ATTR).toContain("type");
+    expect(PURIFY_CONFIG.ADD_URI_SAFE_ATTR).not.toContain("href");
+    expect(PURIFY_CONFIG.ADD_URI_SAFE_ATTR).not.toContain("src");
   });
 });

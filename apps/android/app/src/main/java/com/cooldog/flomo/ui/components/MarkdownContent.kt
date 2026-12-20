@@ -18,7 +18,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -225,7 +227,7 @@ fun parseMarkdownBlocks(raw: String): List<MdBlock> {
 
 // Bare URLs match only RFC 3986 ASCII URL characters so adjacent CJK text is never swallowed.
 private val INLINE_TOKEN_RE = Regex(
-    """(`[^`\n]+`)|(\[[^\]\n]+\]\((https?://[^\s)]+)\))|(https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)|(@memo:[0-9A-HJKMNP-TV-Z]{26})|(\*\*[^*\n]+?\*\*)|(~~[^~\n]+?~~)|(==[^=\n]+?==)|(\*[^*\n]+?\*)|(#[A-Za-z0-9_\-\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF][A-Za-z0-9_\-/\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]*)"""
+    """(`[^`\n]+`)|(\[[^\]\n]+\]\((https?://[^\s)]+)\))|(https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)|(@memo:[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26})|(\*\*[^*\n]+?\*\*)|(~~[^~\n]+?~~)|(==[^=\n]+?==)|(\*[^*\n]+?\*)|(#[A-Za-z0-9_\-\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF][A-Za-z0-9_\-/\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]*)"""
 )
 
 fun normalizeParsedTag(rawHashTag: String): String? {
@@ -364,8 +366,8 @@ fun buildMemoInlineText(
             }
             // @memo:<26-ULID>
             m.groups[5] != null -> {
-                val memoId = raw.removePrefix("@memo:")
-                val ref = references[memoId]
+                val memoId = raw.removePrefix("@memo:").uppercase()
+                val ref = references[memoId] ?: references[raw.removePrefix("@memo:")]
                 val isDeleted = ref == null || ref.isDeleted || ref.isPurged
                 val chipLabel = if (isDeleted) {
                     " @ 原卡片已删除 "
@@ -481,7 +483,13 @@ fun MarkdownMemoContent(
     highlightKeyword: String = "",
 ) {
     val blocks = remember(content) { parseMarkdownBlocks(content) }
-    val refMap = remember(references) { references.associateBy { it.id } }
+    val refMap = remember(references) { references.associateBy { it.id.uppercase() } }
+    val currentOnTagClick by rememberUpdatedState(onTagClick)
+    val currentOnMemoRefClick by rememberUpdatedState(onMemoRefClick)
+    val currentOnUrlClick by rememberUpdatedState(onUrlClick)
+    val stableTagClick = remember { { tag: String -> currentOnTagClick(tag) } }
+    val stableMemoRefClick = remember { { id: String -> currentOnMemoRefClick(id) } }
+    val stableUrlClick = remember { { url: String -> currentOnUrlClick(url) } }
     val palette = LocalFlomoColors.current
     val bodySize: TextUnit = (15f * fontScale).sp
     val bodyLineHeight: TextUnit = (24f * fontScale).sp
@@ -501,7 +509,7 @@ fun MarkdownMemoContent(
                     }
                     val annotated = remember(block.text, refMap, highlightKeyword, palette) {
                         buildMemoInlineText(
-                            block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
+                            block.text, refMap, highlightKeyword, stableTagClick, stableMemoRefClick, stableUrlClick, palette
                         )
                     }
                     Text(
@@ -518,7 +526,7 @@ fun MarkdownMemoContent(
                 is MdBlock.Paragraph -> {
                     val annotated = remember(block.text, refMap, highlightKeyword, palette) {
                         buildMemoInlineText(
-                            block.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
+                            block.text, refMap, highlightKeyword, stableTagClick, stableMemoRefClick, stableUrlClick, palette
                         )
                     }
                     Text(
@@ -552,7 +560,7 @@ fun MarkdownMemoContent(
                                 )
                                 val annotated = remember(item.text, refMap, highlightKeyword, palette) {
                                     buildMemoInlineText(
-                                        item.text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
+                                        item.text, refMap, highlightKeyword, stableTagClick, stableMemoRefClick, stableUrlClick, palette
                                     )
                                 }
                                 Text(
@@ -586,7 +594,7 @@ fun MarkdownMemoContent(
                                 )
                                 val annotated = remember(text, refMap, highlightKeyword, palette) {
                                     buildMemoInlineText(
-                                        text, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
+                                        text, refMap, highlightKeyword, stableTagClick, stableMemoRefClick, stableUrlClick, palette
                                     )
                                 }
                                 Text(
@@ -648,7 +656,7 @@ fun MarkdownMemoContent(
                             block.lines.forEach { qLine ->
                                 val annotated = remember(qLine, refMap, highlightKeyword, palette) {
                                     buildMemoInlineText(
-                                        qLine, refMap, highlightKeyword, onTagClick, onMemoRefClick, onUrlClick, palette
+                                        qLine, refMap, highlightKeyword, stableTagClick, stableMemoRefClick, stableUrlClick, palette
                                     )
                                 }
                                 Text(
@@ -671,9 +679,9 @@ fun MarkdownMemoContent(
                         references = refMap,
                         fontScale = fontScale,
                         highlightKeyword = highlightKeyword,
-                        onTagClick = onTagClick,
-                        onMemoRefClick = onMemoRefClick,
-                        onUrlClick = onUrlClick,
+                        onTagClick = stableTagClick,
+                        onMemoRefClick = stableMemoRefClick,
+                        onUrlClick = stableUrlClick,
                     )
                 }
 

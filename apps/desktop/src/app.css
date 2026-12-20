@@ -489,8 +489,7 @@ select {
 }
 
 .memo-ref-chip {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   border: 1px solid #dbeafe;
   background: #eff6ff;
   color: #1d4ed8;
@@ -499,11 +498,12 @@ select {
   font-size: 0.89em;
   line-height: 1.5;
   margin: 0 2px;
-  max-width: 240px;
+  max-width: min(320px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  vertical-align: baseline;
+  vertical-align: bottom;
+  cursor: pointer;
   transition: background 0.14s ease;
 }
 .memo-ref-chip:hover {

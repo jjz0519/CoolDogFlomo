@@ -995,7 +995,7 @@ const cardMarked = new Marked({
   },
 });
 
-const PURIFY_CONFIG = {
+export const PURIFY_CONFIG = {
   ALLOWED_TAGS: [
     "p",
     "br",
@@ -1042,6 +1042,19 @@ const PURIFY_CONFIG = {
     "type",
     "data-tag",
     "data-memo-ref",
+    "disabled",
+    "checked",
+    "start",
+    "align",
+  ],
+  // Non-URI attributes must be marked URI-safe so DOMPurify does not strip them
+  // against the strict ALLOWED_URI_REGEXP when ALLOW_DATA_ATTR is false.
+  ADD_URI_SAFE_ATTR: [
+    "data-tag",
+    "data-memo-ref",
+    "type",
+    "target",
+    "rel",
     "disabled",
     "checked",
     "start",
