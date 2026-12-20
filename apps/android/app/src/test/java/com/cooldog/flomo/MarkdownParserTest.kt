@@ -1,7 +1,15 @@
 package com.cooldog.flomo
 
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import com.cooldog.flomo.ui.components.MarkdownEditorVisualTransformation
 import com.cooldog.flomo.ui.components.MdBlock
+import com.cooldog.flomo.ui.components.buildMarkdownEditorAnnotatedString
 import com.cooldog.flomo.ui.components.buildMemoInlineText
+import com.cooldog.flomo.ui.theme.LightFlomoPalette
 import com.cooldog.flomo.ui.components.countMemoChars
 import com.cooldog.flomo.ui.components.formatCompactChars
 import com.cooldog.flomo.ui.components.isLongMemoContent
@@ -152,5 +160,54 @@ class MarkdownParserTest {
         assertFalse(isLongMemoContent("简短灵感卡片"))
         assertTrue(isLongMemoContent("a".repeat(381)))
         assertTrue(isLongMemoContent((1..11).joinToString("\n") { "第 $it 行" }))
+    }
+
+    @Test
+    fun editorVisualTransformationStylesMarkdownWithIdentityMapping() {
+        val md = """
+            ## 回顾标题
+            > 灵感引用 **加粗** *斜体* ==高亮== ~~删除~~ `code` #思考/复盘
+            - [x] 已完成任务
+            - [ ] 待办任务
+            ```kotlin
+            // #not_a_tag
+            val ok = true
+            ```
+        """.trimIndent()
+
+        val transformation = MarkdownEditorVisualTransformation(LightFlomoPalette, 15.5f)
+        val transformed = transformation.filter(AnnotatedString(md))
+
+        // Exact 1-to-1 text identity guarantees safe cursor & IME editing
+        assertEquals(md, transformed.text.text)
+        assertEquals(md.length, transformed.offsetMapping.originalToTransformed(md.length))
+        assertEquals(0, transformed.offsetMapping.transformedToOriginal(0))
+
+        val spans = transformed.text.spanStyles
+        assertTrue(spans.any { it.item.fontWeight == FontWeight.Bold })
+        assertTrue(spans.any { it.item.fontStyle == FontStyle.Italic })
+        assertTrue(spans.any { it.item.background == LightFlomoPalette.highlightBg })
+        assertTrue(spans.any { it.item.textDecoration == TextDecoration.LineThrough })
+        assertTrue(spans.any { it.item.fontFamily == FontFamily.Monospace && it.item.color == LightFlomoPalette.codeText })
+        assertTrue(spans.any { it.item.color == LightFlomoPalette.accentDeep && it.item.background == LightFlomoPalette.accentSoft })
+
+        // Code block contents should stay monospace and never be styled as tags
+        val notATagIdx = md.indexOf("#not_a_tag")
+        assertTrue(notATagIdx > 0)
+        assertFalse(
+            spans.any {
+                it.start <= notATagIdx && it.end >= notATagIdx + "#not_a_tag".length &&
+                    it.item.background == LightFlomoPalette.accentSoft
+            }
+        )
+    }
+
+    @Test
+    fun editorMarkdownHandlesCrLfAndEmptyInputSafely() {
+        assertEquals("", buildMarkdownEditorAnnotatedString("").text)
+        val crlf = "# 标题\r\n**重点** [官网](https://example.com)"
+        val styled = buildMarkdownEditorAnnotatedString(crlf)
+        assertEquals(crlf, styled.text)
+        assertTrue(styled.spanStyles.all { it.start in 0..crlf.length && it.end in it.start..crlf.length })
     }
 }

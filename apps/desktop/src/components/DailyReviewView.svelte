@@ -169,6 +169,7 @@
                 submitLabel="保存批注"
                 showCancel={true}
                 compact={true}
+                autoFocus={true}
                 {timezone}
                 onSubmit={(p) => submitAnnotation(item.memo.id, p)}
                 onCancel={() => (annotatingId = null)}

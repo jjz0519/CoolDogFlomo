@@ -91,14 +91,18 @@
     placeholder?: string;
     submitLabel?: string;
     showCancel?: boolean;
+    showToolbar?: boolean;
+    allowAttachments?: boolean;
+    allowEmptySubmit?: boolean;
     compact?: boolean;
     timezone?: string;
-    onSubmit: (payload: {
+    onSubmit?: (payload: {
       content: string;
       addedAttachmentIds: string[];
       removedAttachmentIds: string[];
       source: MemoSource;
     }) => Promise<void> | void;
+    onChange?: (markdown: string) => void;
     onCancel?: () => void;
     onExpand?: (snapshot: EditorSnapshot) => void;
     onDirtyChange?: (dirty: boolean) => void;
@@ -122,9 +126,13 @@
     placeholder = "现在的想法是...",
     submitLabel = "发送",
     showCancel = false,
+    showToolbar = true,
+    allowAttachments = true,
+    allowEmptySubmit = false,
     compact = false,
     timezone = undefined,
     onSubmit,
+    onChange,
     onCancel,
     onExpand,
     onDirtyChange,
@@ -318,6 +326,7 @@
     clearStoredDraft();
     editor?.commands.clearContent();
     closePopup();
+    onChange?.("");
     updateDerivedMetrics("");
   }
 
@@ -647,17 +656,19 @@
         handlePaste: (_view, event) => {
           const items = event.clipboardData?.items;
           if (!items) return false;
-          const imageFiles: File[] = [];
-          for (const item of items) {
-            if (item.type.startsWith("image/")) {
-              const f = item.getAsFile();
-              if (f) imageFiles.push(f);
+          if (allowAttachments) {
+            const imageFiles: File[] = [];
+            for (const item of items) {
+              if (item.type.startsWith("image/")) {
+                const f = item.getAsFile();
+                if (f) imageFiles.push(f);
+              }
             }
-          }
-          if (imageFiles.length > 0) {
-            event.preventDefault();
-            void stageFiles(imageFiles);
-            return true;
+            if (imageFiles.length > 0) {
+              event.preventDefault();
+              void stageFiles(imageFiles);
+              return true;
+            }
           }
           // Convert pasted `@memo:<26-char ULID>` outside code/URLs straight into rich memoRef chips,
           // preserving newlines as separate paragraphs.
@@ -738,6 +749,7 @@
       onUpdate: ({ editor: e }) => {
         syncToolbarState(e);
         scheduleAutocomplete(e);
+        onChange?.(getDraftMarkdown());
         scheduleSaveDraft();
       },
       onSelectionUpdate: ({ editor: e }) => {
@@ -1117,6 +1129,7 @@
   }
 
   function handleDrop(e: DragEvent) {
+    if (!allowAttachments) return;
     e.preventDefault();
     isDragOver = false;
     const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
@@ -1137,9 +1150,9 @@
   }
 
   async function handleSubmit() {
-    if (isSubmitting) return;
+    if (isSubmitting || !onSubmit) return;
     const content = getCurrentMarkdown();
-    if (!content && attachments.length === 0) return;
+    if (!allowEmptySubmit && !content && attachments.length === 0) return;
 
     isSubmitting = true;
     try {
@@ -1154,16 +1167,17 @@
       removedAttachmentIds = [];
       restoredEditDraft = false;
       clearStoredDraft();
-      // Reset if this is the top capture composer (not inline/modal edit)
-      if (!showCancel && !focusMode) {
+      // Reset if this is the top capture composer (not inline/modal/toolbar-less edit)
+      if (showToolbar && !showCancel && !focusMode) {
         rawMarkdown = "";
         attachments = [];
         memoSource = "manual";
         sourceMenuOpen = false;
         editor?.commands.clearContent();
         closePopup();
+        onChange?.("");
       }
-      updateDerivedMetrics(showCancel || focusMode ? content : "");
+      updateDerivedMetrics(!showToolbar || showCancel || focusMode ? content : "");
     } catch (e) {
       onToast?.(`保存失败：${String(e)}`);
     } finally {
@@ -1247,15 +1261,18 @@
   bind:this={containerEl}
   class="editor-card"
   class:compact
+  class:no-toolbar={!showToolbar}
   class:focus-mode={focusMode}
   class:drag-over={isDragOver}
   role="region"
   aria-label="笔记编辑器"
   ondragover={(e) => {
+    if (!allowAttachments) return;
     e.preventDefault();
     isDragOver = true;
   }}
   ondragleave={(e) => {
+    if (!allowAttachments) return;
     if (!containerEl?.contains(e.relatedTarget as Node | null)) {
       isDragOver = false;
     }
@@ -1322,7 +1339,8 @@
     class="editor-body"
     class:hidden={sourceMode}
     class:focus-body={focusMode}
-    style={focusMode ? undefined : `height: ${editorHeight}px`}
+    class:auto-height={!showToolbar && !focusMode}
+    style={focusMode || !showToolbar ? undefined : `height: ${editorHeight}px`}
     bind:this={editorEl}
     onmousedown={handleEditorSurfaceMouseDown}
   ></div>
@@ -1334,12 +1352,15 @@
       style={focusMode ? undefined : `height: ${editorHeight}px`}
       bind:value={rawMarkdown}
       {placeholder}
-      oninput={scheduleSaveDraft}
+      oninput={() => {
+        onChange?.(rawMarkdown);
+        scheduleSaveDraft();
+      }}
       onkeydown={handleSourceKeydown}
     ></textarea>
   {/if}
 
-  {#if !focusMode}
+  {#if !focusMode && showToolbar}
     <!-- Vertical height drag-resize handle -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
@@ -1420,7 +1441,7 @@
   {/if}
 
   <!-- Collapsible Aa format sub-bar -->
-  {#if showFormatBar && !sourceMode && editor}
+  {#if showToolbar && showFormatBar && !sourceMode && editor}
     <div class="format-subbar">
       <button
         type="button"
@@ -1526,6 +1547,7 @@
   {/if}
 
   <!-- Bottom Toolbar (DESIGN.md 2.8) -->
+  {#if showToolbar}
   <div class="editor-toolbar">
     <div class="toolbar-left">
       <button type="button" class="tool-btn" title="插入标签 (#)" aria-label="插入标签" onclick={triggerHash}>
@@ -1671,6 +1693,7 @@
       </button>
     </div>
   </div>
+  {/if}
 </div>
 
 {#if dirtyPromptOpen}
@@ -1733,6 +1756,26 @@
 
   .editor-card.compact {
     padding: 10px 12px 8px;
+  }
+
+  .editor-card.no-toolbar {
+    padding: 10px 12px;
+    border-width: 1px;
+    border-radius: 8px;
+    box-shadow: none;
+  }
+
+  .editor-card.no-toolbar .editor-body {
+    padding-right: 4px;
+  }
+
+  .editor-card.no-toolbar :global(.ProseMirror) {
+    padding-bottom: 6px;
+  }
+
+  .editor-body.auto-height {
+    min-height: 82px;
+    max-height: 260px;
   }
 
   .editor-card.focus-mode {

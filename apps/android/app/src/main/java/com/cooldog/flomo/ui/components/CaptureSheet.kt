@@ -102,6 +102,7 @@ import androidx.core.content.FileProvider
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.state.CaptureTarget
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.LocalFlomoColors
 import com.cooldog.flomo.ui.theme.safeBottomWithImeWindowInsets
 import com.cooldog.flomo.ui.theme.safeHorizontalWindowInsets
 import com.cooldog.flomo.ui.theme.safeTopWindowInsets
@@ -879,6 +880,14 @@ fun CaptureSheet(
                         }
                     }
                 } else {
+                    val palette = LocalFlomoColors.current
+                    val editorFontSizeSp = 15.5f * fontScale
+                    val markdownVisualTransformation = remember(palette, editorFontSizeSp) {
+                        MarkdownEditorVisualTransformation(
+                            palette = palette,
+                            baseFontSizeSp = editorFontSizeSp,
+                        )
+                    }
                     Box(
                         modifier = editorAreaModifier.verticalScroll(rememberScrollState()),
                     ) {
@@ -886,10 +895,11 @@ fun CaptureSheet(
                             value = textField,
                             onValueChange = { textField = it },
                             textStyle = TextStyle(
-                                fontSize = (15.5f * fontScale).sp,
+                                fontSize = editorFontSizeSp.sp,
                                 lineHeight = (24f * fontScale).sp,
                                 color = FlomoColors.TextPrimary,
                             ),
+                            visualTransformation = markdownVisualTransformation,
                             cursorBrush = SolidColor(FlomoColors.Accent),
                             modifier = Modifier
                                 .fillMaxWidth()

@@ -49,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cooldog.flomo.data.CoolDogRepository
 import com.cooldog.flomo.ui.theme.FlomoColors
+import com.cooldog.flomo.ui.theme.LocalFlomoColors
 import com.cooldog.flomo.util.TimeFormat
 import kotlinx.coroutines.launch
 import uniffi.core_uniffi.FfiAttachment
@@ -94,6 +96,14 @@ fun RandomWalkScreen(
     onToast: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val palette = LocalFlomoColors.current
+    val reflectionFontSizeSp = 14.5f * fontScale
+    val reflectionVisualTransformation = remember(palette, reflectionFontSizeSp) {
+        MarkdownEditorVisualTransformation(
+            palette = palette,
+            baseFontSizeSp = reflectionFontSizeSp,
+        )
+    }
     var reflection by remember { mutableStateOf("") }
     var savingPostcard by remember { mutableStateOf(false) }
     val currentMemo = trail.lastOrNull()
@@ -331,9 +341,15 @@ fun RandomWalkScreen(
                             OutlinedTextField(
                                 value = reflection,
                                 onValueChange = { reflection = it },
+                                textStyle = TextStyle(
+                                    fontSize = reflectionFontSizeSp.sp,
+                                    lineHeight = (22.5f * fontScale).sp,
+                                    color = FlomoColors.TextPrimary,
+                                ),
+                                visualTransformation = reflectionVisualTransformation,
                                 placeholder = {
                                     Text(
-                                        "写下这次灵感碰撞带来的新思考（可选），一键存为带双向引用的新卡片...",
+                                        "写下这次灵感碰撞带来的新思考（可选），支持 Markdown，一键存为带双向引用的新卡片...",
                                         fontSize = 13.sp,
                                         color = FlomoColors.TextMuted,
                                     )

@@ -9,6 +9,7 @@
   } from "../lib/api";
   import type { EditorSnapshot } from "../lib/editor-utils";
   import MemoCard from "./MemoCard.svelte";
+  import MemoEditor from "./MemoEditor.svelte";
 
   interface Props {
     timezone: string;
@@ -43,6 +44,7 @@
   let finished = $state(false);
   let exhausted = $state(false);
   let reflection = $state("");
+  let reflectionEditorRef = $state<{ getSnapshot: () => EditorSnapshot } | null>(null);
   let loading = $state(false);
   let saving = $state(false);
   let candSeq = 0;
@@ -149,9 +151,10 @@
     if (saving || trail.length === 0) return;
     saving = true;
     try {
+      const latestReflection = (reflectionEditorRef?.getSnapshot().content ?? reflection).trim();
       const refs = trail.map((m) => `- @memo:${m.id}`).join("\n");
       const body = [
-        reflection.trim() ? reflection.trim() : "本次随机漫步的灵感串联：",
+        latestReflection ? latestReflection : "本次随机漫步的灵感串联：",
         "",
         `漫步轨迹（共 ${trail.length} 张卡片）：`,
         refs,
@@ -258,11 +261,21 @@
         {/each}
       </div>
 
-      <textarea
-        bind:value={reflection}
-        rows={3}
-        placeholder="写下这次灵感碰撞带来的新思考（可选），一键存为带双向引用的新卡片..."
-      ></textarea>
+      <div class="postcard-editor">
+        <MemoEditor
+          bind:this={reflectionEditorRef}
+          initialContent={reflection}
+          placeholder="写下这次灵感碰撞带来的新思考（可选），支持 Markdown，一键存为带双向引用的新卡片..."
+          compact={true}
+          showToolbar={false}
+          allowAttachments={false}
+          allowEmptySubmit={true}
+          {timezone}
+          onChange={(md) => (reflection = md)}
+          onSubmit={() => saveSummaryMemo()}
+          {onToast}
+        />
+      </div>
 
       <div class="postcard-actions">
         <button type="button" class="secondary-btn" onclick={() => (finished = false)}>继续漫步</button>
@@ -721,18 +734,8 @@
     white-space: nowrap;
   }
 
-  .postcard textarea {
+  .postcard-editor {
     width: 100%;
-    border: 1px solid var(--border-light);
-    border-radius: 8px;
-    padding: 10px 12px;
-    font-family: var(--memo-font-family);
-    font-size: var(--memo-font-size);
-    resize: vertical;
-    outline: none;
-  }
-  .postcard textarea:focus {
-    border-color: var(--accent);
   }
 
   .postcard-actions {
